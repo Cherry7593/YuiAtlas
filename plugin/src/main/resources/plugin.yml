@@ -1,0 +1,7 @@
+name: YuiAtlas
+version: ${version}
+main: org.tsl.yuiatlas.plugin.YuiAtlasPlugin
+api-version: "26.2"
+folia-supported: true
+author: Chryui
+description: Lightweight, high-definition 3D voxel web map for Minecraft servers.

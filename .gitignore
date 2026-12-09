@@ -1,0 +1,15 @@
+.gradle/
+build/
+out/
+.idea/
+*.iml
+.DS_Store
+.kotlin/
+.local-fixtures/
+web/node_modules/
+web/dist/
+addons/rust/target/
+*.vmap
+*.mca
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
