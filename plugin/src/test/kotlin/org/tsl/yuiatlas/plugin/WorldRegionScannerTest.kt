@@ -1,6 +1,5 @@
 package org.tsl.yuiatlas.plugin
 
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.tsl.yuiatlas.core.extract.Dimension
 import org.tsl.yuiatlas.core.extract.ExtractConfig
 import org.tsl.yuiatlas.core.extract.SuperChunkData
@@ -147,18 +146,5 @@ class WorldRegionScannerTest {
         assertEquals(1, r.withheld)
         assertTrue(r.superChunks.isEmpty())
         assertFailsWith<IOException> { scanner(root).scanRegion(-1, 0) }
-    }
-
-    @Test fun `real region fixture scans when installed`() {
-        val fixture = Path.of("../.local-fixtures/r.0.0.mca") // Gradle test working directory = plugin
-        assumeTrue(Files.isRegularFile(fixture), "local region fixture not installed")
-        val world = root.resolve("real")
-        Files.createDirectories(world.resolve("region"))
-        Files.copy(fixture, world.resolve("region").resolve("r.0.0.mca"))
-        val r = scanner(world).scanRegion(0, 0)
-        assertEquals(1024, r.chunks)
-        assertEquals(64, r.superChunks.size)
-        assertTrue(r.superChunks.all { it.lods.size == 4 })
-        assertTrue(r.superChunks.any { it.sections.isNotEmpty() })
     }
 }

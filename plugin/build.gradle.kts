@@ -24,8 +24,8 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
-    inputs.files(rootProject.fileTree(".local-fixtures") { include("r.0.0.mca", "mc_client.jar") })
-        .withPathSensitivity(PathSensitivity.RELATIVE)
+    // ProtocolDetailsTest 会回连刚释放的端口；不要让并行的 HTTP 用例抢到同一端口。
+    maxParallelForks = 1
     maxHeapSize = "2g"
     val scratch = layout.buildDirectory.dir("test-work").get().asFile
     systemProperty("java.io.tmpdir", scratch.absolutePath)

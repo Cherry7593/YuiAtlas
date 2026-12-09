@@ -18,8 +18,6 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
-    inputs.files(rootProject.fileTree(".local-fixtures") { include("r.0.0.mca", "mc_client.jar") })
-        .withPathSensitivity(PathSensitivity.RELATIVE)
     val scratch = layout.buildDirectory.dir("test-work").get().asFile
     systemProperty("java.io.tmpdir", scratch.absolutePath)
     doFirst { scratch.mkdirs() }

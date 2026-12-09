@@ -2,6 +2,9 @@ package org.tsl.yuiatlas.plugin
 
 import com.google.gson.JsonParser
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.TestInstance
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -22,25 +25,45 @@ import kotlin.test.assertTrue
  * 目录与 LOD 只通过 HTTP Range 拉取，再和本地 [VmapReader] 对比。
  * start 必须根据已有 store 自动烘焙，期望与 core fixture 一致的 1472 个状态。
  */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AtlasFixtureTest {
+    private lateinit var folder: Path
+
+    @BeforeAll fun setupWorld(@TempDir root: Path) { folder = root.resolve("world") }
+
+    // 两个独立用例只读同一次 1024 区块扫描；没有客户端 jar 仍能验证扫描器。
+    private val scan by lazy {
+        val mca = fixture("r.0.0.mca")
+        assumeTrue(Files.isRegularFile(mca), "local region fixture not installed")
+        Files.createDirectories(folder.resolve("region"))
+        Files.copy(mca, folder.resolve("region/r.0.0.mca"), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        WorldRegionScanner(folder, ExtractConfig()).scanRegion(0, 0)
+    }
+
     @TempDir lateinit var temp: Path
     private var runtime: AtlasRuntime? = null
 
     @AfterEach fun tearDown() {
         runtime?.close()
+        runtime = null
     }
 
+    @Test fun `real region fixture scans when installed`() {
+        val r = scan
+        assertEquals(1024, r.chunks)
+        assertEquals(64, r.superChunks.size)
+        assertTrue(r.superChunks.all { it.lods.size == 4 })
+        assertTrue(r.superChunks.any { it.sections.isNotEmpty() })
+    }
+
+    // 保留异步烘焙原有的 180 秒等待预算，另留扫描、读回和关闭时间。
+    @Timeout(240)
     @Test fun `http range matches reader and baked states are 1472`() {
-        val mca = fixture("r.0.0.mca")
         val jar = fixture("mc_client.jar")
-        assumeTrue(Files.isRegularFile(mca) && Files.isRegularFile(jar), "local region/client fixtures not installed")
+        assumeTrue(Files.isRegularFile(jar), "local client fixture not installed")
 
         val worldId = "overworld"
-        val folder = temp.resolve("world")
-        Files.createDirectories(folder.resolve("region"))
-        Files.copy(mca, folder.resolve("region").resolve("r.0.0.mca"))
         val store = VmapStore(java.nio.file.Files.createDirectories(temp.resolve("maps")).resolve("$worldId.vmap"), Dimension.OVERWORLD)
-        val scan = WorldRegionScanner(folder, ExtractConfig()).scanRegion(0, 0)
         assertEquals(1024, scan.chunks, scan.errors.joinToString())
         assertEquals(64, scan.superChunks.size)
         store.putAll(scan.superChunks, 1, scan.sourceStates)
