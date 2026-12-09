@@ -1,0 +1,337 @@
+package org.tsl.yuiatlas.plugin
+
+import org.tsl.yuiatlas.core.extract.ChunkData
+import org.tsl.yuiatlas.core.extract.Dimension
+import org.tsl.yuiatlas.core.vmap.VmapStore
+import org.tsl.yuiatlas.plugin.TestRegions.GOLD
+import org.tsl.yuiatlas.plugin.TestRegions.STONE
+import org.tsl.yuiatlas.plugin.TestRegions.blocks
+import org.tsl.yuiatlas.plugin.TestRegions.chunk
+import org.tsl.yuiatlas.plugin.TestRegions.chunkNbt
+import org.tsl.yuiatlas.plugin.TestRegions.writeFlat
+import org.tsl.yuiatlas.plugin.TestRegions.writeRegion
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class MapPipelineTest {
+    private lateinit var root: Path
+    private val warnings = CopyOnWriteArrayList<String>()
+    private val updates = CopyOnWriteArrayList<Pair<String, List<Pair<Int, Int>>>>()
+    private val pipelines = ArrayList<MapPipeline>()
+
+    @BeforeTest fun setUp() { root = TestRegions.workDir("pipeline") }
+
+    @AfterTest fun tearDown() {
+        pipelines.forEach { it.close() }
+        root.toFile().deleteRecursively()
+    }
+
+    private val inner4 = (0..3).flatMap { x -> (0..3).map { z -> x to z } }
+    private val inner8 = (0..7).flatMap { x -> (0..7).map { z -> x to z } }
+
+    private fun world(chunks: List<Pair<Int, Int>>, id: String = "world"): AtlasWorld {
+        val folder = root.resolve(id)
+        writeFlat(folder.resolve("region"), chunks)
+        val store = VmapStore(root.resolve("$id.vmap"), Dimension.OVERWORLD)
+        return AtlasWorld(id, "Overworld", Dimension.OVERWORLD, listOf(0.0, 64.0, 0.0), folder, store, false, 120)
+    }
+
+    private fun pipeline(
+        w: AtlasWorld,
+        ratio: Double = 0.0,
+        flushSeconds: Long = 3600,
+        capture: (String, Int, Int) -> CompletableFuture<ChunkData?> = { _, _, _ -> CompletableFuture.completedFuture(null) },
+    ) = MapPipeline(
+        mapOf(w.id to w), 2, flushSeconds, ratio, capture,
+        { id, list -> updates += id to list }, { warnings += it },
+        captureTimeoutMillis = 300,
+    ).also { pipelines += it }
+
+    @Test fun `full scan writes every superchunk and reports path-free progress`() {
+        val w = world(inner8)
+        val p = pipeline(w)
+        assertFalse(p.scan("nowhere"))
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+
+        val progress = p.progress()
+        val wp = progress.worlds.single()
+        assertEquals("done", wp.scanState)
+        assertEquals(1, wp.scanRegionsTotal)
+        assertEquals(1, wp.scanRegionsDone)
+        assertEquals(100.0, wp.scanPercent)
+        assertEquals(4L, wp.scanSuperChunks)
+        assertEquals("overworld", wp.dimension)
+        assertFalse(progress.toString().contains(root.fileName.toString()), progress.toString())
+
+        val expected = setOf(0 to 0, 1 to 0, 0 to 1, 1 to 1)
+        for ((x, z) in expected) assertNotNull(w.store.readSuperChunk(x, z))
+        assertNull(w.store.readSuperChunk(2, 2))
+        assertEquals(expected, updates.filter { it.first == "world" }.flatMap { it.second }.toSet())
+        assertTrue(warnings.isEmpty(), warnings.joinToString())
+    }
+
+    @Test fun `dirty superchunks render from captures with mca fallback`() {
+        val calls = AtomicInteger()
+        val w = world(inner4)
+        val p = pipeline(w) { _, cx, cz ->
+            calls.incrementAndGet()
+            when {
+                cx == 0 && cz == 0 -> CompletableFuture.completedFuture<ChunkData?>(chunk(0, 0, GOLD))
+                cx == 1 && cz == 0 -> CompletableFuture.failedFuture<ChunkData?>(IllegalStateException("capture failed"))
+                cx == 2 && cz == 0 -> throw IllegalStateException("capture threw")
+                cx == 3 && cz == 0 -> CompletableFuture<ChunkData?>() // never completes: times out
+                else -> CompletableFuture.completedFuture<ChunkData?>(null)
+            }
+        }
+        p.dirty("world", 0, 0)
+        p.dirty("world", 0, 0)
+        p.dirty("nowhere", 0, 0)
+        assertEquals(1, p.queueSize)
+
+        p.flushNow()
+        assertEquals(0, p.queueSize)
+        assertEquals(36, calls.get(), "the 4x4 superchunk plus its 1-chunk halo are captured")
+
+        val bs = blocks(assertNotNull(w.store.readSuperChunk(0, 0)))
+        assertTrue(bs.any { it.state == GOLD && it.x < 16 && it.z < 16 })
+        for (cx in 1..3) assertTrue(bs.any { it.x / 16 == cx && it.z < 16 && it.y == 15 && it.state == STONE }, "fallback for chunk $cx")
+        assertEquals(listOf("world" to listOf(0 to 0)), updates.toList())
+
+        val wp = p.progress().worlds.single()
+        assertEquals(1L, wp.liveSuperChunks)
+        assertEquals(0, wp.pendingDirty)
+        assertNotNull(wp.lastFlushAtMs)
+    }
+
+    @Test fun `scan keeps fresher live renders`() {
+        val w = world(inner4)
+        val p = pipeline(w) { _, cx, cz ->
+            CompletableFuture.completedFuture<ChunkData?>(if (cx == 0 && cz == 0) chunk(0, 0, GOLD) else null)
+        }
+        p.dirty("world", 0, 0)
+        p.flushNow()
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+
+        val wp = p.progress().worlds.single()
+        assertEquals(1L, wp.scanSkippedLive)
+        assertEquals(0L, wp.scanSuperChunks)
+        assertTrue(blocks(assertNotNull(w.store.readSuperChunk(0, 0))).any { it.state == GOLD })
+    }
+
+    @Test fun `auto compaction reclaims rewritten superchunks`() {
+        val w = world(inner4)
+        val p = pipeline(w, ratio = 0.3)
+        repeat(4) {
+            p.dirty("world", 0, 0)
+            p.flushNow()
+        }
+        val wp = p.progress().worlds.single()
+        assertTrue(wp.compactions >= 1, wp.toString())
+        assertTrue(assertNotNull(wp.storeLiveBytes) <= assertNotNull(wp.storeBytes))
+        assertNotNull(w.store.readSuperChunk(0, 0))
+        assertTrue(warnings.isEmpty(), warnings.joinToString())
+    }
+
+    @Test fun `manual compaction`() {
+        val w = world(inner4)
+        val p = pipeline(w) // ratio 0 disables automatic compaction
+        assertFalse(p.compactBlocking("world"), "nothing stored yet")
+        repeat(2) {
+            p.dirty("world", 0, 0)
+            p.flushNow()
+        }
+        assertEquals(0L, p.progress().worlds.single().compactions)
+
+        assertTrue(p.compactBlocking("world"))
+        val wp = p.progress().worlds.single()
+        assertEquals(1L, wp.compactions)
+        assertEquals(wp.storeBytes, wp.storeLiveBytes)
+        assertNotNull(w.store.readSuperChunk(0, 0))
+        assertFalse(p.compact("nowhere"))
+        assertTrue(p.compact("world"))
+    }
+
+    @Test fun `periodic flush renders without manual trigger`() {
+        val w = world(inner4)
+        val p = pipeline(w, flushSeconds = 1)
+        p.start()
+        p.start() // idempotent
+        assertTrue(p.progress().running)
+        p.dirty("world", 0, 0)
+        val end = System.currentTimeMillis() + 15_000
+        while (updates.isEmpty() && System.currentTimeMillis() < end) Thread.sleep(20)
+        assertEquals(listOf("world" to listOf(0 to 0)), updates.toList())
+        assertNotNull(w.store.readSuperChunk(0, 0))
+    }
+
+    @Test fun `close does not start new writes and rejects new work`() {
+        val w = world(inner4)
+        val p = pipeline(w)
+        p.start()
+        p.dirty("world", 0, 0)
+        p.close()
+
+        assertNull(runCatching { w.store.readSuperChunk(0, 0) }.getOrNull(), "queued mark is not rendered at shutdown")
+        assertEquals(1, p.queueSize)
+        assertTrue(warnings.any { "not rendered" in it }, warnings.joinToString())
+        p.dirty("world", 1, 1)
+        assertEquals(1, p.queueSize)
+        assertFalse(p.scan("world"))
+        assertFalse(p.compact("world"))
+        assertFalse(p.progress().running)
+        assertFailsWith<IllegalStateException> { p.start() }
+        p.close() // idempotent
+    }
+
+    @Test fun `scan writes each region as one batch with one update`() {
+        val w = world(inner8)
+        val p = pipeline(w)
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+        assertEquals(1, updates.size)
+        assertEquals(4, updates.single().second.size)
+    }
+
+    @Test fun `live flush works in small batches`() {
+        val w = world(inner8)
+        val p = pipeline(w)
+        for (x in 0..1) for (z in 0..1) p.dirty("world", x, z)
+        p.flushNow()
+        assertEquals(0, p.queueSize)
+        assertEquals(1, updates.size.coerceAtLeast(1))
+        assertEquals(setOf(0 to 0, 1 to 0, 0 to 1, 1 to 1), updates.flatMap { it.second }.toSet())
+    }
+
+    private fun region(id: String = "world"): Path = root.resolve(id).resolve("region")
+
+    /** Rewrites region (0,0) with [chunks]; [corrupt] slots get undecodable bytes. */
+    private fun rewrite(chunks: List<Pair<Int, Int>>, state: String, corrupt: Pair<Int, Int>) {
+        writeRegion(region(), 0, 0, chunks.associateWith { if (it == corrupt) byteArrayOf(1, 2, 3, 4) else chunkNbt(it.first, it.second, state) })
+    }
+
+    @Test fun `live render keeps the previous map when the mca is unreadable and retries next flush`() {
+        val calls = AtomicInteger()
+        val w = world(inner4)
+        val p = pipeline(w) { _, _, _ -> calls.incrementAndGet(); CompletableFuture.completedFuture<ChunkData?>(null) }
+        p.dirty("world", 0, 0)
+        p.flushNow()
+        val before = blocks(assertNotNull(w.store.readSuperChunk(0, 0))).toSet()
+        assertTrue(before.any { it.x / 16 == 1 && it.z < 16 }, "chunk (1,0) is part of the first render")
+
+        rewrite(inner4, GOLD, corrupt = 1 to 0)
+        updates.clear(); calls.set(0)
+        p.dirty("world", 0, 0)
+        p.flushNow()
+        assertEquals(36, calls.get(), "a failing key is rendered once per flush")
+        assertEquals(1, p.queueSize, "the failed key waits for the next flush")
+        assertEquals(before, blocks(assertNotNull(w.store.readSuperChunk(0, 0))).toSet(), "previous render kept")
+        assertTrue(updates.isEmpty(), updates.toString())
+        assertEquals(1L, p.progress().worlds.single().liveFailures)
+        assertTrue(warnings.any { "previous render kept" in it }, warnings.joinToString())
+
+        // Next flush retries; once the region is readable again the key renders and leaves the queue.
+        writeFlat(region(), inner4, GOLD)
+        p.flushNow()
+        assertEquals(0, p.queueSize)
+        assertTrue(blocks(assertNotNull(w.store.readSuperChunk(0, 0))).all { it.state == GOLD })
+        assertEquals(listOf("world" to listOf(0 to 0)), updates.toList())
+    }
+
+    @Test fun `scan keeps previous renders for unreadable chunks and skips unreadable regions`() {
+        val east = (32..35).flatMap { x -> (0..3).map { z -> x to z } } // region (1,0), superchunk (8,0)
+        val w = world(inner8 + east)
+        val p = pipeline(w)
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+        val before00 = blocks(assertNotNull(w.store.readSuperChunk(0, 0))).toSet()
+        val before80 = blocks(assertNotNull(w.store.readSuperChunk(8, 0))).toSet()
+
+        rewrite(inner8, GOLD, corrupt = 1 to 0)
+        Files.write(region().resolve("r.1.0.mca"), ByteArray(100)) // truncated: shorter than the header
+        updates.clear(); warnings.clear()
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+
+        val wp = p.progress().worlds.single()
+        assertEquals("done", wp.scanState)
+        assertEquals(2, wp.scanRegionsTotal)
+        assertEquals(2, wp.scanRegionsDone, "skipped regions still count as handled")
+        assertEquals(100.0, wp.scanPercent)
+        assertEquals(3L, wp.scanSuperChunks)
+        assertEquals(before00, blocks(assertNotNull(w.store.readSuperChunk(0, 0))).toSet(), "corrupt chunk keeps the old render")
+        assertEquals(before80, blocks(assertNotNull(w.store.readSuperChunk(8, 0))).toSet(), "unreadable region keeps the old render")
+        for ((x, z) in listOf(1 to 0, 0 to 1, 1 to 1)) {
+            assertTrue(blocks(assertNotNull(w.store.readSuperChunk(x, z))).all { it.state == GOLD }, "($x,$z) rescanned")
+        }
+        assertEquals(setOf(1 to 0, 0 to 1, 1 to 1), updates.flatMap { it.second }.toSet())
+        assertTrue(warnings.any { "region (1,0) skipped" in it }, warnings.joinToString())
+        assertTrue(warnings.any { "1 superchunks keep their previous render" in it }, warnings.joinToString())
+        assertTrue(warnings.any { "1 regions skipped and 1 superchunks withheld" in it }, warnings.joinToString())
+    }
+
+    @Test fun `failed writes are retried next flush, not within the same flush, and close returns`() {
+        Files.createDirectories(root.resolve("world.vmap")) // a directory: every store write fails
+        val calls = AtomicInteger()
+        val w = world(inner4)
+        val p = pipeline(w) { _, _, _ -> calls.incrementAndGet(); CompletableFuture.completedFuture<ChunkData?>(null) }
+        p.dirty("world", 0, 0)
+        p.flushNow()
+        assertEquals(36, calls.get(), "one render attempt per flush")
+        assertEquals(1, p.queueSize)
+        assertEquals(1L, p.progress().worlds.single().liveFailures)
+        p.flushNow()
+        assertEquals(72, calls.get(), "retried by the next flush")
+        assertEquals(1, p.queueSize)
+        assertTrue(updates.isEmpty())
+
+        val t0 = System.nanoTime()
+        p.close()
+        assertTrue(System.nanoTime() - t0 < 10_000_000_000L, "close is bounded")
+        assertEquals(1, p.queueSize)
+        assertTrue(warnings.any { "not rendered" in it }, warnings.joinToString())
+    }
+
+    @Test fun `auto compaction measures live bytes instead of trusting a stale estimate`() {
+        val inner16 = (0..15).flatMap { x -> (0..15).map { z -> x to z } }
+        val w = world(inner16)
+        val p = pipeline(w, ratio = 0.3)
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+        assertEquals(0L, p.progress().worlds.single().compactions, "a freshly written store has no waste")
+
+        // The store is replaced by a much smaller one: the live size measured above no longer applies.
+        Files.delete(root.resolve("world.vmap"))
+        repeat(2) {
+            p.dirty("world", 0, 0)
+            p.flushNow()
+        }
+        // Second write: the first copy of (0,0) plus its palette and index are garbage, well above 30%.
+        val wp = p.progress().worlds.single()
+        assertEquals(1L, wp.compactions, wp.toString())
+        assertEquals(wp.storeBytes, wp.storeLiveBytes)
+        assertNotNull(w.store.readSuperChunk(0, 0))
+        assertNull(w.store.readSuperChunk(1, 1))
+        assertTrue(warnings.isEmpty(), warnings.joinToString())
+    }
+
+    @Test fun `rejects invalid settings`() {
+        val w = world(inner4)
+        val noCapture: (String, Int, Int) -> CompletableFuture<ChunkData?> = { _, _, _ -> CompletableFuture.completedFuture(null) }
+        assertFailsWith<IllegalArgumentException> { MapPipeline(mapOf(w.id to w), 0, 5, 0.5, noCapture, { _, _ -> }, {}) }
+        assertFailsWith<IllegalArgumentException> { MapPipeline(mapOf(w.id to w), 1, 0, 0.5, noCapture, { _, _ -> }, {}) }
+    }
+}

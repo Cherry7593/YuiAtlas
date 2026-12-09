@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>YuiAtlas · 服务器状态</title>
+  <link rel="stylesheet" href="assets/app.css">
+  <script src="assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <header class="topbar">
+    <div class="wrap topbar__inner">
+      <div class="brand">
+        <svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+          <path d="M16 3 28 10v12l-12 7-12-7V10z" fill="currentColor" opacity=".18"/>
+          <path d="M16 3 28 10 16 17 4 10z" fill="currentColor" opacity=".55"/>
+          <path d="M16 17v12M4 10l12 7 12-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <p class="brand__name">YuiAtlas</p>
+          <p class="brand__sub">服务器地图状态</p>
+        </div>
+      </div>
+
+      <div class="sync">
+        <p class="sync__status" id="sync-status" role="status" aria-live="polite" data-state="loading">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="sync-text">正在连接…</span>
+        </p>
+        <button type="button" class="btn" id="refresh-btn" aria-describedby="sync-status">
+          <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M16 10a6 6 0 1 1-1.76-4.24M16 4v3.5h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>刷新</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="wrap" tabindex="-1">
+    <noscript>
+      <p class="notice notice--error">此页面需要启用 JavaScript 才能显示实时状态。你仍可直接访问下方列出的 API 地址。</p>
+    </noscript>
+
+    <section class="stats" aria-label="概览">
+      <div class="stat">
+        <p class="stat__label">在线玩家</p>
+        <p class="stat__value" id="stat-players">—</p>
+      </div>
+      <div class="stat">
+        <p class="stat__label">世界</p>
+        <p class="stat__value" id="stat-worlds">—</p>
+      </div>
+      <div class="stat">
+        <p class="stat__label">插件版本</p>
+        <p class="stat__value stat__value--text" id="stat-version">—</p>
+      </div>
+      <div class="stat">
+        <p class="stat__label">最近更新</p>
+        <p class="stat__value stat__value--text" id="stat-updated">—</p>
+      </div>
+    </section>
+
+    <div class="grid">
+      <section class="panel" aria-labelledby="worlds-title" aria-busy="true" id="worlds-panel">
+        <header class="panel__head">
+          <h2 id="worlds-title">世界列表</h2>
+          <span class="badge" id="worlds-badge" hidden></span>
+        </header>
+        <div class="panel__body" id="worlds-body">
+          <p class="placeholder">正在加载世界列表…</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="players-title" aria-busy="true" id="players-panel">
+        <header class="panel__head">
+          <h2 id="players-title">在线玩家</h2>
+          <span class="badge" id="players-badge" hidden></span>
+        </header>
+        <div class="panel__body" id="players-body">
+          <p class="placeholder">正在加载在线玩家…</p>
+        </div>
+      </section>
+
+      <section class="panel panel--wide" aria-labelledby="api-title" id="api-panel">
+        <header class="panel__head">
+          <h2 id="api-title">API 入口</h2>
+          <span class="panel__hint">只读 · JSON</span>
+        </header>
+        <div class="panel__body">
+          <ul class="api" id="api-list">
+            <li class="api__item">
+              <span class="method">GET</span>
+              <a class="api__path" href="api/v1/meta"><code>/api/v1/meta</code></a>
+              <span class="api__desc">服务器信息、世界与在线人数</span>
+            </li>
+            <li class="api__item">
+              <span class="method">GET</span>
+              <a class="api__path" href="api/v1/players"><code>/api/v1/players</code></a>
+              <span class="api__desc">在线玩家名单</span>
+            </li>
+            <li class="api__item">
+              <span class="method">GET</span>
+              <a class="api__path" href="api/v1/status"><code>/api/v1/status</code></a>
+              <span class="api__desc">管线状态（配置 token 时需 Bearer 鉴权）</span>
+            </li>
+            <li class="api__item">
+              <span class="method">GET</span>
+              <a class="api__path" href="api/v1/resources/baked.json"><code>/api/v1/resources/baked.json</code></a>
+              <span class="api__desc">烘焙方块资源</span>
+            </li>
+          </ul>
+          <ul class="api" id="api-worlds" aria-label="各世界数据入口"></ul>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="wrap footer">
+    <p>YuiAtlas · MIT © Chryui · 页面每 15 秒自动刷新，切到后台时暂停</p>
+  </footer>
+</body>
+</html>

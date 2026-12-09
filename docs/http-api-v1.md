@@ -1,0 +1,408 @@
+# YuiAtlas HTTP / WebSocket v1
+
+前后端唯一契约。传输实现为插件内置的 HTTP/1.1 + RFC 6455，不依赖第三方 HTTP 库。二进制地图容器见 [`vmap-spec-v1.md`](vmap-spec-v1.md)。本文只描述线上可见的方法、路径、头、状态码和 JSON；服务端磁盘路径、缓存文件名和进程内句柄不是契约，响应里也不会出现。
+
+基址由部署决定（`bind` + `port`，或反向代理后的公开源）。下文路径均相对该源。
+
+## 1. 通用规则
+
+- 只接受 `GET`、`HEAD`、`OPTIONS`，以及 HTTP/1.0、HTTP/1.1。其它方法 `405`，`Allow: GET, HEAD, OPTIONS`。`HTTP/2` 及以上 `505`。请求行不是三段、目标含空白或 DEL、路径百分号解码失败、路径段含 ISO 控制字符、HTTP/1.1 缺 `Host`、重复 `Host`、过时的续行折叠，均为 `400`。
+- **不接受请求体**。`Transfer-Encoding` 为 `501`；`Content-Length` 大于 0 为 `413`；非法 `Content-Length` 为 `400`。客户端不要发 body，也不要指望用 POST/PUT/PATCH/DELETE 改地图或标记。
+- `HEAD` 保留条件请求语义但忽略 `Range` / `If-Range`；正常返回全长 `Content-Length`，不写实体。
+- 请求行最长 8 KiB，否则 `414`。头部合计最长 16 KiB 或超过 100 个，否则 `431`。从首字节到头读完限 10 秒。keep-alive 空闲 15 秒后关闭；单连接最多 1000 个请求。
+- 同时连接上限 256（含 WebSocket）。超出立即 `503`，`Retry-After: 5`，`Connection: close`。写阻塞超过 20 秒的连接会被掐断。
+- 每个成功或错误响应都带：`Date`（IMF-fixdate / GMT）、`Server: YuiAtlas`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Connection: keep-alive` 或 `close`。
+- JSON 的 `Content-Type` 为 `application/json; charset=utf-8`。错误体固定为 ASCII：
+
+```json
+{"status":404,"error":"Not Found"}
+```
+
+`error` 与原因短语一致：`Bad Request`、`Unauthorized`、`Forbidden`、`Not Found`、`Method Not Allowed`、`Precondition Failed`、`Content Too Large`、`URI Too Long`、`Range Not Satisfiable`、`Upgrade Required`、`Request Header Fields Too Large`、`Internal Server Error`、`Not Implemented`、`Service Unavailable`、`HTTP Version Not Supported`。未捕获的处理异常为 `500` 并关闭连接。`204` / `304` 无实体。
+
+- 条件标签均为**强 ETag**，带双引号，例如 `"ab12…"`。比较见第 5 节。弱标签 `W/"…"` 不能通过 `If-Match` 或 ETag 形式的 `If-Range`。
+- 世界 id 出现在路径时是一个已百分号解码的段，不能为空。含 `/`、`?`、`#` 或非 ASCII 时客户端必须按路径段编码。未知世界为 `404`。
+
+## 2. 路由
+
+| 方法 | 路径 | 鉴权 | 缓存 | 说明 |
+|---|---|---|---|---|
+| `GET`/`HEAD` | `/` | 无 | 内置 `no-cache`，覆盖 `no-store` | 地图页 `index.html` |
+| `GET`/`HEAD` | `/assets/…` | 无 | 内置 `no-cache`，覆盖 `no-store` | 前端静态文件，单文件名须带扩展名 |
+| `GET`/`HEAD` | `/api/v1/meta` | 无 | `no-cache` + 强 ETag | 公开元数据 |
+| `GET`/`HEAD` | `/api/v1/status` | Bearer（token 非空时） | `no-store` | 管线与运维快照 |
+| `GET`/`HEAD` | `/api/v1/players` | 无 | `no-store` | 在线玩家 |
+| `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；**唯一**会协商 gzip 的路由 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
+| `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
+| `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
+
+其余路径 `404`。静态资源只允许 `/` 与 `/assets/{段…}`：拒绝 `.` / `..`、点开头文件名、空段、`\`、`:`、NUL 和控制字符。不在白名单内的扩展名仍可返回，类型为 `application/octet-stream`。已知类型包括 `text/html`、`text/javascript`、`text/css`、`application/json`、`application/wasm`、常见图片与字体。
+
+静态覆盖目录中的文件不提供 ETag 或 `Last-Modified`，返回 `Accept-Ranges: none`；内置资源以内容摘要作为强 ETag。
+
+**鉴权只覆盖 `/api/v1/status`。** token 配置为空时该路由也不鉴权。token 非空时必须：
+
+```http
+Authorization: Bearer <token>
+```
+
+`Bearer` 大小写不敏感，token 与配置值做定长摘要比较。不接受 query、Cookie 或 WebSocket 子协议里的 token。失败：
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer realm="YuiAtlas"
+Cache-Control: no-store
+Content-Type: application/json; charset=utf-8
+
+{"status":401,"error":"Unauthorized"}
+```
+
+## 3. CORS
+
+配置里的源会去掉首尾空白、转小写、去掉末尾 `/`。列表含 `*` 时任意 `Origin` 都允许，否则必须精确命中。
+
+允许时，响应回显请求的 `Origin`（不是 `*`），并：
+
+```http
+Access-Control-Expose-Headers: ETag, Content-Range, Accept-Ranges, Content-Length, Content-Encoding, Last-Modified
+Vary: Origin
+```
+
+浏览器跨源读 ETag / Range 必须依赖上述 expose。未列入白名单的 `Origin` **不会**带 `Access-Control-Allow-Origin`（普通 GET 仍返回 200，但浏览器会拦截）。
+
+预检：`OPTIONS` 且同时有 `Origin` 与 `Access-Control-Request-Method`。
+
+- 源不允许：`403`，无 allow-origin。
+- 源允许：`204`，`Access-Control-Allow-Methods: GET, HEAD, OPTIONS`，`Access-Control-Allow-Headers: Authorization, Range, If-Match, If-None-Match, If-Range, If-Modified-Since, Content-Type`，`Access-Control-Max-Age: 600`。`Vary` 还含 `Access-Control-Request-Method` 与 `Access-Control-Request-Headers`。
+- 没有预检那两个头的 `OPTIONS`（含 `OPTIONS *`）：`204`，带 `Allow`，不带预检专用的 Allow-Methods、Allow-Headers、Max-Age。若携带允许的 Origin，仍回显该源。
+
+WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须等于 CORS 白名单，或为与 `Host` 主机和有效端口均相同的 `http` 源（默认端口 80；HTTPS 反向代理应显式配置公开源）。否则握手 `403`，不升级。没有 `Origin` 时允许（非浏览器客户端）。
+
+## 4. JSON 路由
+
+字段名即 JSON 名。整数为 JSON number；布尔为 `true`/`false`；可空时间戳缺省为 `null`。不返回文件路径。
+
+### 4.1 `GET /api/v1/meta`
+
+`Cache-Control: no-cache`。强 ETag 为正文 UTF-8 字节的 SHA-256 **前 32 个**十六进制字符，加引号。`If-None-Match` 弱比较命中则 `304`（仍带 `ETag` 与 `Cache-Control`，无 body）。
+
+```json
+{
+  "version": "0.1.0",
+  "serverName": "示例服",
+  "resourcesHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "onlinePlayers": 1,
+  "timeMs": 1710000000000,
+  "worlds": [
+    {
+      "id": "world",
+      "displayName": "主世界",
+      "dimension": "overworld",
+      "spawn": [0.5, 64.0, 0.5],
+      "etag": "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"",
+      "generation": 3,
+      "superChunkCount": 12,
+      "fileSize": 1048576,
+      "updatedAt": 1710000000000
+    }
+  ]
+}
+```
+
+- `dimension`：`overworld` | `nether` | `end`。
+- `spawn`：三个 JSON number，世界坐标。
+- `etag`：该世界当前 VMAP 快照的强 ETag **字符串值（含引号）**，与 `map.vmap` 响应头 `ETag` 相同。
+- `generation`：该快照头里的代数，从 0 起，每次发布加 1。不能单独当缓存键。
+- `superChunkCount`：`indexCount / 5`（每个超区块 5 条 LOD 索引）。
+- `fileSize`：当前快照逻辑长度（头 + 活动载荷区直到索引末尾），不是磁盘上可能更长的未回收尾部。
+- `updatedAt`：快照捕获时文件修改时间，epoch 毫秒。它不是并发版本号。
+- `timeMs`：响应生成时的墙钟毫秒，不是游戏刻。
+- `resourcesHash`：当前烘焙 JSON 的完整 SHA-256 十六进制；与 `baked.json` 的 ETag 不透明值相同（见 4.4）。
+
+### 4.2 `GET /api/v1/status`
+
+仅此路由鉴权。`Cache-Control: no-store`，**没有 ETag**，忽略条件头。`resourcePacks` 只有文件名，没有目录。
+
+```json
+{
+  "running": true,
+  "version": "0.1.0",
+  "queueSize": 2,
+  "wsCount": 3,
+  "resourcePacks": ["pack.zip"],
+  "worlds": [],
+  "pipeline": {
+    "running": true,
+    "queueSize": 2,
+    "worlds": [
+      {
+        "id": "world",
+        "displayName": "主世界",
+        "dimension": "overworld",
+        "scanState": "scanning",
+        "scanRegionsTotal": 10,
+        "scanRegionsDone": 4,
+        "scanPercent": 40.0,
+        "scanSuperChunks": 80,
+        "scanSkippedLive": 1,
+        "chunkErrors": 0,
+        "scanStartedAtMs": 1710000000000,
+        "scanFinishedAtMs": null,
+        "pendingDirty": 2,
+        "liveSuperChunks": 15,
+        "liveFailures": 0,
+        "lastFlushAtMs": 1710000001000,
+        "storeBytes": 900000,
+        "storeLiveBytes": 800000,
+        "compacting": false,
+        "compactions": 1,
+        "lastCompactAtMs": 1710000000500
+      }
+    ]
+  }
+}
+```
+
+`scanState`：`idle` | `scanning` | `done` | `cancelled` | `failed`。`scanPercent` 为 0..100。`storeBytes` / `storeLiveBytes` 在尚未测量或文件不存在时为 `null`。顶层 `running` 与 `pipeline.running` 相同；顶层 `queueSize` 与 `pipeline.queueSize` 相同（所有世界等待重绘的超区块数）。
+
+### 4.3 `GET /api/v1/players`
+
+`Cache-Control: no-store`，无 ETag。只含已配置世界中的玩家，按 `uuid` 排序。无人时为 `[]`。
+
+```json
+[
+  {
+    "uuid": "853c80ef-3c37-49fd-aa49-938b674adae6",
+    "name": "Steve",
+    "world": "world",
+    "x": 10.5,
+    "y": 64.0,
+    "z": -3.25,
+    "yaw": 90.0,
+    "pitch": 0.0
+  }
+]
+```
+
+### 4.4 `GET /api/v1/resources/baked.json`
+
+烘焙资源。可选 query：`v`。`Vary: Accept-Encoding`（以及启用 CORS 时的 `Origin`）。
+
+- 强 ETag 不透明值默认是 JSON 字节的**完整** SHA-256 十六进制（64 字符）。gzip 与否不改变 ETag。
+- `If-None-Match` 命中：`304`。
+- `Accept-Encoding` 接受 `gzip` 或 `x-gzip`（遵守 `q=0` 与 `*`；缺省不压缩）且服务端持有 gzip 副本时，`Content-Encoding: gzip`，实体是 gzip 字节。否则实体是原始 JSON，无 `Content-Encoding`。
+- `?v=` **精确等于**当前 hash 时：`Cache-Control: public, max-age=31536000, immutable`。否则 `no-cache`。hash 变化后旧 `?v=` 不再 immutable。
+
+正文由 `BakedResourcesJson` 生成，`format` 固定 `yuiatlas-baked-v1`：
+
+```json
+{
+  "format": "yuiatlas-baked-v1",
+  "pngs": ["iVBORw0KGgo..."],
+  "textures": {
+    "minecraft:block/stone": {
+      "png": 0,
+      "w": 16,
+      "h": 16,
+      "present": true,
+      "anim": { "order": [0], "times": [1], "interp": false }
+    }
+  },
+  "quads": [[0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1, "tex", 0, -1, -1, 0, 0, 0, -1, 0, 1]],
+  "blocks": {
+    "minecraft:stone": { "state": "minecraft:stone", "t": "solid", "o": 1, "a": [[1, [0]]] }
+  }
+}
+```
+
+- `pngs`：按字节去重的 base64 PNG。
+- `textures`：`png` 为下标；`anim` 仅动画贴图出现。
+- `quads`：跨状态复用的扁平面。分量依次为 12 个位置 float、8 个 uv float、纹理 id、方向序号、剔除面序号或 -1、tintIndex、tintKind 序号、tintRgb、layer 序号、shade 覆盖序号或 -1、发光、环境光遮蔽（布尔编码为 0/1）。
+- `blocks` 的键是输入状态串。`t` 为轨道名小写。`o: 1` 表示不透明实心。`fl` 为流体名小写。`u: 0` 表示未解析。multipart 只有 `m`（每部分一组 `[weight, [quadIndex…]]`）；否则非空气、非流体轨道有 `a`。不重复像素数组。
+
+原版资源缺失时可能是空贴图/空方块表，格式仍合法。客户端应把 `resourcesHash` 或 ETag 当作整包版本，不要按文件路径缓存。
+
+### 4.5 `GET /api/v1/worlds/{world}/markers`
+
+未知世界 `404`。已知世界无标记时 `200` 且正文 `[]`。缓存与 ETag 算法同 `/meta`（对应该 JSON 正文）。
+
+```json
+[
+  {"id": "a1b2c3d4", "label": "出生点", "x": 0.5, "y": 64.0, "z": 0.5}
+]
+```
+
+`id` 为标记标识（新标记为 UUID 前 8 位）。坐标为有限双精度。HTTP **不能**增删标记；变更只来自游戏内命令，并通过 `markers_updated` 推送（第 6 节）。单世界最多 10000 条；标签去空白后 1..64 字符且不含 CR/LF。
+
+## 5. `GET /api/v1/worlds/{world}/map.vmap`
+
+未知世界 `404`。成功时：
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Content-Encoding: identity
+Cache-Control: no-cache, no-transform
+Accept-Ranges: bytes
+ETag: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```
+
+要点：
+
+- **始终** `Content-Encoding: identity`。Range 按文件原字节计算。禁止中间层 gzip/br 转码（`no-transform`）。本路由不看 `Accept-Encoding`。
+- 逻辑长度是当前代的 `indexOffset + 40*indexCount`，不是磁盘文件可能更长的尾部。`Content-Range` 的总长用这个长度。
+- 强 ETag = SHA-256( `实例id:文件身份:创建时间:generation` ) 的 64 位十六进制，加引号。generation、文件被替换（含 compact 的原子替换）或新 store 实例都会变。**不要**用 `updatedAt`、秒级时间或单独的 generation 当版本。响应头没有 `Last-Modified`，`If-Modified-Since` 在此路由无效。
+- 一次 `snapshot` 内的 ETag、长度和字节来自同一代。compact 替换路径后，已打开的旧读仍读旧字节；新请求看到新 ETag 和新偏移。
+
+### 5.1 条件请求顺序
+
+对 VMAP 与静态文件，服务端顺序为：
+
+1. `If-Match`：强比较。`*` 表示资源存在即通过。不匹配 → `412`，带当前 `ETag`、`Accept-Ranges`，VMAP 还带 `Content-Encoding: identity`。错误响应会把 `Cache-Control` 改成 `no-store`。body 为 `{"status":412,"error":"Precondition Failed"}`。
+2. `If-None-Match`：弱比较（去掉 `W/` 后比不透明值）。`*` 或命中 → `304`。有此头时不再看 `If-Modified-Since`。
+3. `If-Modified-Since`：仅当没有 `If-None-Match` **且**响应会带 `Last-Modified` 时。v1 路由均未提供此头，忽略日期条件。
+4. `If-Range`：仅当本次 `Range` 会被采用。ETag 形式必须与当前强 ETag 全等；`W/` 失败；日期形式必须与 `Last-Modified` 精确到秒。失败则忽略 Range，回完整 `200`。
+5. 再处理 Range。
+
+`/meta`、`/markers`、`baked.json` 只实现 `If-None-Match` → `304`，没有 Range。
+
+### 5.2 Range
+
+只支持单段 `Range: bytes=start-end`、`bytes=start-`、`bytes=-suffix`。
+
+VMAP 为严格模式：
+
+- 无 `Range`：`200`，全文（逻辑长度）。
+- 合法单段：`206`，`Content-Range: bytes start-end/length`（闭区间）。`end` 越过末尾会截到 `length-1`。
+- 起点 ≥ 长度，或后缀长度为 0，或长度为 0 又要后缀：`416`，`Content-Range: bytes */length`，`Cache-Control: no-store`，JSON 错误体。
+- 多段、单位不是 `bytes`、语法错误、`end < start`：同样 `416`，**不会**退回 `200`。
+
+```http
+Range: bytes=0-127
+
+HTTP/1.1 206 Partial Content
+Content-Type: application/octet-stream
+Content-Encoding: identity
+Accept-Ranges: bytes
+Content-Range: bytes 0-127/1048576
+Content-Length: 128
+ETag: "…"
+```
+
+内置静态文件忽略格式非法的 Range（不可满足的单段仍为 `416`）；覆盖目录内的静态文件忽略全部 Range。地图客户端不要依赖这点。
+
+分块读取每块最多 64 KiB。客户端应自己合并 Range，不要并发依赖同一连接上的半截响应。
+
+### 5.3 客户端启动与错误恢复
+
+与 [`vmap-spec-v1.md`](vmap-spec-v1.md) 第 6 节一致，并固定到本服务端：
+
+1. `GET` `bytes=0-127`，记下响应 `ETag` 与 `Content-Range` 总长。解码两个头槽，选代数最大且 CRC 通过的槽。
+2. 用**同一个** `If-Match: <该 ETag>` 拉取 `[indexOffset, indexOffset+40*indexCount)`，校验 `indexCrc32`。空目录（`indexCount=0`）不发零字节 Range 请求。
+3. 同样带 `If-Match` 拉取调色板 `[paletteOffset, paletteOffset+paletteSize)`，校验 CRC 再解压。
+4. 二分目录后，只请求条目上的 `[dataOffset, dataOffset+compressedSize)`，闭区间写成 `Range: bytes=start-(endExclusive-1)`，仍带同一 `If-Match`。校验压缩 CRC 再解压。
+5. 任一步 `412`：丢弃已缓存的头、目录、调色板、载荷和偏移，从步骤 1 重来。禁止把旧目录的偏移套到新 ETag 上。
+6. `416`：不要用同一 Range 重试。重新读头；若 ETag 变了，按 412 处理。
+7. `404`：该世界 id 不在服务器配置中，不要当临时故障重试。
+8. 连接被重置、`503`（`Retry-After: 5`）或写中途断开：可对**同一 ETag** 重试未完成的 Range。若重试时 ETag 已变，回到步骤 1。
+9. 收到 WebSocket `map_updated` 且 `superChunks` 为 `[]`（compact）：**强制丢弃**该世界全部已缓存偏移与目录，即使用 generation 看起来连续。compact 会重排 `dataOffset`，旧偏移指向别的帧。然后按新消息里的 `etag` 从步骤 1 重建。非空 `superChunks` 只使列出的 `(scX, scZ)` 失效；未列出的超区块偏移在 ETag 未变时仍有效。ETag 与本地不一致时整文件作废。
+
+`generation` 只用于解释头槽，不能代替 `If-Match`。
+
+## 6. WebSocket `GET /ws/v1/live`
+
+握手要求 `GET`、`Upgrade: websocket`、`Connection` 含 `upgrade`、`Sec-WebSocket-Version: 13`、`Sec-WebSocket-Key` 为 16 字节的标准 Base64。不协商扩展和子协议。不接受 URL token。
+
+失败：缺升级语义或版本不是 13 → `426`（带 `Upgrade: websocket` 与/或 `Sec-WebSocket-Version: 13`）；key 非法 → `400`；`Origin` 不允许 → `403`；服务器正在关闭或 WebSocket 已达 128 → `503` + `Retry-After: 5`。
+
+成功 `101 Switching Protocols`，`Sec-WebSocket-Accept` 按 RFC 6455。服务端帧不掩码；客户端帧必须掩码。
+
+握手后服务端**先**发送一条文本 `snapshot`（插到写队列头），再转发期间积压的广播。快照生成失败则关闭码 `1011`，原因 `snapshot unavailable`，此时没有可用快照，客户端应重连。
+
+### 6.1 服务端文本消息
+
+均为一条完整 UTF-8 文本帧（实现侧不把业务消息分片）。未知 `type` 应忽略。客户端发来的文本/二进制帧会被校验后**丢弃**，没有订阅或 RPC。
+
+**snapshot**（仅连接建立后的首条业务消息）：
+
+```json
+{
+  "type": "snapshot",
+  "version": "0.1.0",
+  "players": [],
+  "worlds": {
+    "world": {"time": 6000, "raining": false, "thundering": false}
+  },
+  "markers": {
+    "world": [{"id": "a1b2c3d4", "label": "出生点", "x": 0.5, "y": 64.0, "z": 0.5}]
+  }
+}
+```
+
+`worlds` 的键是全部已配置世界。尚未收到动态更新时 `time` 为 `0`，天气为 `false`。`time` 是游戏刻，不是 `meta.timeMs`。
+
+**players**（名单相对上次推送有变化才发）：
+
+```json
+{"type": "players", "players": [{"uuid": "…", "name": "Steve", "world": "world", "x": 1.0, "y": 64.0, "z": 2.0, "yaw": 0.0, "pitch": 0.0}]}
+```
+
+整体替换本地玩家表，不要按 uuid 合并漏删。
+
+**world_state**（该世界的时间或天气与上次不同才发）：
+
+```json
+{"type": "world_state", "world": "world", "time": 6100, "raining": true, "thundering": false}
+```
+
+这是动态游戏时间与天气的唯一推送通道。不要轮询 `/status` 取时间。断线期间的中间刻会丢，重连后的 `snapshot.worlds` 为当前值。
+
+**map_updated**（发布或 compact 之后）：
+
+```json
+{"type": "map_updated", "world": "world", "etag": "\"0123…cdef\"", "generation": 4, "superChunks": [[1, -2]]}
+```
+
+`etag` 含引号，与随后 `map.vmap` 的 `ETag` 头一致。`superChunks` 为 `[scX, scZ]` 列表。compact 时**必定**为 `[]`，表示偏移已全部作废（见 5.3 第 9 步）。增量发布只列出本次写入的超区块；空写入不会发这条消息。
+
+**markers_updated**（该世界标记增删成功后）：
+
+```json
+{"type": "markers_updated", "world": "world", "markers": []}
+```
+
+`markers` 是该世界的完整新列表，整体替换。
+
+### 6.2 保活、慢消费者、必须重连
+
+- 读空闲约 30 秒发 ping；客户端应按 RFC 回 pong（浏览器通常自动回）。连续约 75 秒没有任何入站帧则服务端发 `1001` / `idle timeout`。
+- 关闭服务时发 `1001` / `server shutting down`。
+- 每个会话待写队列超过 **256 帧**或 **8 MiB** 即判定慢消费者并**直接断开**（不一定有关闭帧）。写阻塞超过 20 秒也会被巡检掐断。
+- 单条入站消息（含分片合计）超过 4 KiB：关闭码 `1009`。协议错误 `1002`，关闭原因或完整文本消息非法 UTF-8 为 `1007`。文本字符可跨分片，分片间可插入 ping/pong。控制帧必须 FIN 且 ≤125 字节。
+- 慢消费者**不会**收到补洞或恢复流。断开后必须重新握手；新连接的第一条业务消息才是新 `snapshot`。不要沿用断线前的目录偏移，除非之后的 `map.vmap` `If-Match` 仍成功。队列被丢弃的 `map_updated` / `world_state` 不会补发。
+
+## 7. 深链
+
+游戏内 `/yuiatlas link` 生成（`public-url` 无末尾 `/`）：
+
+```text
+{publicUrl}/?world={urlEncode(worldId)}&x={floor(x)}&y={floor(y)}&z={floor(z)}
+```
+
+`x`/`y`/`z` 为坐标向下取整后的十进制整数，不是超区块坐标。前端只认这四个 query。例：
+
+```text
+https://map.example.com/?world=world_nether&x=-13&y=64&z=200
+```
+
+世界 id 用 `application/x-www-form-urlencoded` 的 UTF-8 百分号编码（空格为 `+` 与否由编码器决定；路径段编码与此不同，请求 `/api/v1/worlds/…` 时按第 1 节编码）。该链接不包含 token。
+
+## 8. 客户端不得假设的事
+
+- 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
+- 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
+- `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
+- 只有 `baked.json` 可能是 gzip。对 VMAP 再压缩会破坏 Range 与 CRC。
+- `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。

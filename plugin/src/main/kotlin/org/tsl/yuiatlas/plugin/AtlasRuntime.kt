@@ -1,0 +1,99 @@
+package org.tsl.yuiatlas.plugin
+
+import org.tsl.yuiatlas.core.extract.ChunkData
+import org.tsl.yuiatlas.core.extract.Dimension
+import org.tsl.yuiatlas.core.vmap.VmapReader
+import org.tsl.yuiatlas.core.vmap.VmapStore
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** Internal handles are intentionally separate from all wire DTOs. */
+data class AtlasWorld(val id: String, val displayName: String, val dimension: Dimension, val spawn: List<Double>,
+                      val folder: Path, val store: VmapStore, val deepCaves: Boolean, val netherCeilingY: Int)
+data class WorldStat(val id: String, val displayName: String, val dimension: String, val spawn: List<Double>,
+                     val etag: String, val generation: Long, val superChunkCount: Int, val fileSize: Long, val updatedAt: Long)
+data class LivePlayer(val uuid: String, val name: String, val world: String, val x: Double, val y: Double,
+                      val z: Double, val yaw: Float, val pitch: Float)
+private data class Weather(val time: Long, val raining: Boolean, val thundering: Boolean)
+
+/** One runtime generation, constructed and started on the lifecycle worker, not a game thread. */
+class AtlasRuntime(data: Path, private val version: String, private val serverName: String,
+                   private val worlds: Map<String, AtlasWorld>, threads: Int, flushSeconds: Long, compactRatio: Double,
+                   capture: (String, Int, Int) -> CompletableFuture<ChunkData?>, vanilla: Path?, packs: List<Path>,
+                   private val warn: (String) -> Unit) : AtlasApi, AutoCloseable {
+    private val json = com.google.gson.GsonBuilder().serializeNulls().create()
+    private val resources = BakedResourceManager(data, vanilla, packs, warn)
+    private val states = ConcurrentHashMap.newKeySet<String>()
+    private val stats = ConcurrentHashMap<String, WorldStat>()
+    private val weather = ConcurrentHashMap<String, Weather>()
+    @Volatile private var online: List<LivePlayer> = emptyList()
+    @Volatile private var http: AtlasHttpServer? = null
+    private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("YuiAtlas-resources").factory())
+    val markerStore: MarkerStore = MarkerStore(data.resolve("markers.json"), ::markersChanged)
+    val pipeline = MapPipeline(worlds, threads, flushSeconds, compactRatio, capture, ::published, warn)
+    val wsCount get() = http?.wsCount ?: 0
+    val localPort get() = http?.localPort ?: -1
+
+    fun start(bind: String, port: Int, cors: List<String>, token: String, staticDir: Path?, enabled: Boolean) {
+        for (w in worlds.values) {
+            try { inspect(w) } catch (_: NoSuchFileException) { w.store.putAll(emptyList()); inspect(w) }
+        }
+        resources.refresh(states.toSet())
+        if (enabled) http = AtlasHttpServer(bind, port, cors, token, staticDir, this).also { it.start() }
+        pipeline.start()
+        packWatch.scheduleWithFixedDelay({
+            try { resources.refresh(states.toSet()) } catch (e: Exception) { warn("Resource refresh failed: ${e.javaClass.simpleName}") }
+        }, 30, 30, TimeUnit.SECONDS)
+    }
+
+    private fun inspect(w: AtlasWorld): WorldStat = w.store.snapshot { s ->
+        states.addAll(VmapReader(s.length, s::read).readPalette().blockStates)
+        WorldStat(w.id, w.displayName, w.dimension.name.lowercase(), w.spawn, s.etag, s.header.generation,
+            s.header.indexCount / 5, s.length, s.updatedAt).also { stats[w.id] = it }
+    }
+    @Synchronized private fun published(world: String, chunks: List<Pair<Int, Int>>) {
+        val s = inspect(worlds.getValue(world))
+        resources.refresh(states.toSet())
+        emit("map_updated", "world" to world, "etag" to s.etag, "generation" to s.generation,
+            "superChunks" to chunks.map { listOf(it.first, it.second) })
+    }
+    private fun emit(type: String, vararg fields: Pair<String, Any>) {
+        http?.takeIf { it.wsCount > 0 }?.broadcast(json.toJson(mapOf("type" to type, *fields)))
+    }
+    private fun markersChanged(world: String) = emit("markers_updated", "world" to world, "markers" to markerStore.list(world))
+    fun updatePlayers(players: List<LivePlayer>) {
+        val next = players.filter { it.world in worlds }.sortedBy { it.uuid }
+        if (next != online) { online = next; emit("players", "players" to next) }
+    }
+    fun updateWorld(id: String, time: Long, raining: Boolean, thundering: Boolean) {
+        val next = Weather(time, raining, thundering)
+        if (id in worlds && weather.put(id, next) != next) emit("world_state", "world" to id, "time" to time,
+            "raining" to raining, "thundering" to thundering)
+    }
+    fun worldStats() = stats.values.sortedBy { it.id }
+    override fun baked() = resources.current()
+    override fun map(world: String) = worlds[world]?.store
+    override fun markers(world: String) = worlds[world]?.let { json.toJson(markerStore.list(world)) }
+    override fun players(): String = json.toJson(online)
+    override fun meta(): String = json.toJson(mapOf("version" to version, "serverName" to serverName,
+        "resourcesHash" to baked().hash, "worlds" to worldStats(), "onlinePlayers" to online.size,
+        "timeMs" to System.currentTimeMillis()))
+    override fun status(): String = pipeline.progress().let { progress ->
+        json.toJson(mapOf("running" to progress.running, "version" to version, "queueSize" to progress.queueSize,
+            "pipeline" to progress, "worlds" to worldStats(), "wsCount" to wsCount, "resourcePacks" to resources.packNames))
+    }
+    override fun snapshot(): String = json.toJson(mapOf("type" to "snapshot", "version" to version, "players" to online,
+        "worlds" to worlds.keys.associateWith { weather[it] ?: Weather(0, false, false) },
+        "markers" to worlds.keys.associateWith(markerStore::list)))
+
+    override fun close() {
+        http?.close(); http = null
+        packWatch.shutdown()
+        pipeline.close()
+        packWatch.awaitTermination(10, TimeUnit.SECONDS)
+    }
+}
