@@ -40,8 +40,10 @@ import kotlin.concurrent.withLock
  * tries a key at most once and the next flush retries it.
  *
  * Memory: live flushes drain and render only [liveBatch] superchunks at a time (captures and chunk data are
- * released after each write); a scan keeps at most two regions in flight and writes each `.mca` (up to 64
- * superchunks) with one `putAll` and one `updated` callback.
+ * released after each write); a scan keeps at most two regions in flight and accumulates finished regions
+ * (up to 64 superchunks each) into one batch, committed with one `putAll` and one `updated` callback once
+ * [scanBatchRegions] regions are pending or [scanBatchMillis] have passed since the last commit (and at the
+ * end of the scan). Automatic compaction is skipped while a world is scanning and runs at most once when the scan ends.
  *
  * Shutdown never starts new IO: the running write transaction finishes (threads are never interrupted),
  * unstarted dirty marks are dropped with a warning and picked up by the next scan.
@@ -67,11 +69,16 @@ class MapPipeline(
     private val liveBatch: Int = 4,
     /** Scan results never overwrite superchunks rendered live within this window (the `.mca` may be older). */
     private val liveProtectMillis: Long = 15 * 60_000L,
+    /** A scan commits its accumulated regions once this many are pending. */
+    private val scanBatchRegions: Int = 16,
+    /** ... or once this much time has passed since its last commit. */
+    private val scanBatchMillis: Long = 12_000,
 ) : AutoCloseable {
     init {
         require(threads >= 1) { "threads must be >= 1" }
         require(flushSeconds >= 1) { "flushSeconds must be >= 1" }
         require(maxPerFlush >= 1 && liveBatch >= 1)
+        require(scanBatchRegions >= 1 && scanBatchMillis >= 0)
     }
 
     private val wasteThreshold: Double? = when {
@@ -249,7 +256,7 @@ class MapPipeline(
             }
             s.liveUpdated.addAndGet(data.size.toLong())
             notifyUpdated(world, data)
-            autoCompact(s)
+            if (!s.scanning.get()) autoCompact(s) // a running scan compacts once when it ends
         }
     }
 
@@ -296,22 +303,39 @@ class MapPipeline(
         var regionsSkipped = 0
         var withheld = 0L
 
-        /** One `.mca` = one batch: one `putAll`, one `updated`. Returns false when the scan must stop. */
-        fun writeRegion(superChunks: List<SuperChunkData>, sourceStates: Set<String>): Boolean {
+        val pending = ArrayList<SuperChunkData>()
+        val pendingStates = HashSet<String>()
+        var pendingRegions = 0
+        var lastCommit = System.currentTimeMillis()
+
+        /** Commits the accumulated batch: one `putAll`, one `updated`. Returns false when the scan must stop. */
+        fun commit(): Boolean {
+            val superChunks = ArrayList(pending)
+            val sourceStates = HashSet(pendingStates)
+            val regions = pendingRegions
+            pending.clear(); pendingStates.clear(); pendingRegions = 0
+            lastCommit = System.currentTimeMillis()
             if (superChunks.isEmpty()) return true
-            val written = s.writeLock.withLock {
-                if (closing.get()) return@withLock null
-                val protectSince = System.currentTimeMillis() - liveProtectMillis
-                val fresh = superChunks.filter { d -> (s.recentLive[pack(d.scX, d.scZ)] ?: Long.MIN_VALUE) < protectSince }
-                s.scanSkipped.addAndGet((superChunks.size - fresh.size).toLong())
-                if (fresh.isEmpty()) return@withLock fresh
-                check(write(s, fresh, "scan", sourceStates)) { "store write failed" }
-                fresh
+            val written = try {
+                s.writeLock.withLock {
+                    if (closing.get()) return@withLock null
+                    val protectSince = System.currentTimeMillis() - liveProtectMillis
+                    val fresh = superChunks.filter { d -> (s.recentLive[pack(d.scX, d.scZ)] ?: Long.MIN_VALUE) < protectSince }
+                    s.scanSkipped.addAndGet((superChunks.size - fresh.size).toLong())
+                    if (fresh.isEmpty()) return@withLock fresh
+                    check(write(s, fresh, "scan", sourceStates)) { "store write failed" }
+                    fresh
+                }
+            } catch (e: Exception) {
+                // The batch keeps its previous renders; later batches are still attempted.
+                regionsSkipped += regions
+                s.chunkErrors.addAndGet(regions.toLong())
+                warn("YuiAtlas map: $world batch of $regions regions not written, previous render kept: ${rootMessage(e)}")
+                return true
             } ?: return false
             if (written.isEmpty()) return true
             s.scanned.addAndGet(written.size.toLong())
             notifyUpdated(world, written)
-            autoCompact(s)
             return true
         }
 
@@ -325,10 +349,30 @@ class MapPipeline(
             while (!closing.get() && (next.hasNext() || window.isNotEmpty())) {
                 while (next.hasNext() && window.size < inFlight) {
                     val (rx, rz) = next.next()
-                    window.addLast((rx to rz) to CompletableFuture.supplyAsync({ s.scanner.scanRegion(rx, rz) }, workers))
+                    window.addLast((rx to rz) to CompletableFuture.supplyAsync({
+                        // A region still queued when the pipeline closes never starts its IO.
+                        if (closing.get()) throw java.util.concurrent.CancellationException("pipeline closing")
+                        s.scanner.scanRegion(rx, rz)
+                    }, workers))
                 }
                 val (pos, job) = window.removeFirst()
                 try {
+                    // A slow region must not hold back a batch that is already due: commit at the deadline, keep waiting.
+                    var stop = false
+                    while (pendingRegions > 0 && !job.isDone) {
+                        val wait = scanBatchMillis - (System.currentTimeMillis() - lastCommit)
+                        if (wait <= 0) {
+                            stop = !commit()
+                            break
+                        }
+                        try {
+                            job.get(wait, TimeUnit.MILLISECONDS)
+                        } catch (_: java.util.concurrent.TimeoutException) {
+                        } catch (_: Exception) {
+                            break // the failure surfaces from join() below
+                        }
+                    }
+                    if (stop) break
                     // Unreadable region files throw here: nothing of the region is written.
                     val result = job.join()
                     if (result.errors.isNotEmpty()) {
@@ -337,7 +381,16 @@ class MapPipeline(
                         warn("YuiAtlas map: ${result.errors.size} unreadable chunks in $world region (${pos.first},${pos.second})$kept, first: ${result.errors.first()}")
                     }
                     withheld += result.withheld
-                    if (!writeRegion(result.superChunks, result.sourceStates)) break
+                    if (result.superChunks.isNotEmpty()) {
+                        pending += result.superChunks
+                        pendingStates += result.sourceStates
+                        pendingRegions++
+                    }
+                    if (pendingRegions > 0 &&
+                        (pendingRegions >= scanBatchRegions || System.currentTimeMillis() - lastCommit >= scanBatchMillis)
+                    ) {
+                        if (!commit()) break
+                    }
                 } catch (e: Exception) {
                     regionsSkipped++
                     s.chunkErrors.incrementAndGet()
@@ -345,6 +398,7 @@ class MapPipeline(
                 }
                 s.regionsDone.incrementAndGet()
             }
+            if (!closing.get()) commit()
             state = if (closing.get()) "cancelled" else "done"
             if (regionsSkipped > 0 || withheld > 0) {
                 warn("YuiAtlas map: scan of $world finished with $regionsSkipped regions skipped and $withheld superchunks " +
@@ -353,9 +407,11 @@ class MapPipeline(
         } catch (t: Throwable) {
             if (closing.get()) state = "cancelled"
             warn("YuiAtlas map: scan of $world failed: ${rootMessage(t)}")
+            if (!closing.get()) runCatching { commit() } // keep what was already scanned
         } finally {
             s.scanState = state
             s.scanFinishedAt = System.currentTimeMillis()
+            autoCompact(s) // at most one compaction per scan; never throws, skipped while closing
             s.scanning.set(false)
         }
     }

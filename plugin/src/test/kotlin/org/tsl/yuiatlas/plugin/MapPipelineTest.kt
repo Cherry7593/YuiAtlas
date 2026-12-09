@@ -52,11 +52,12 @@ class MapPipelineTest {
         w: AtlasWorld,
         ratio: Double = 0.0,
         flushSeconds: Long = 3600,
+        scanBatchRegions: Int = 16,
         capture: (String, Int, Int) -> CompletableFuture<ChunkData?> = { _, _, _ -> CompletableFuture.completedFuture(null) },
     ) = MapPipeline(
         mapOf(w.id to w), 2, flushSeconds, ratio, capture,
         { id, list -> updates += id to list }, { warnings += it },
-        captureTimeoutMillis = 300,
+        captureTimeoutMillis = 300, scanBatchRegions = scanBatchRegions,
     ).also { pipelines += it }
 
     @Test fun `full scan writes every superchunk and reports path-free progress`() {
@@ -204,6 +205,49 @@ class MapPipelineTest {
         assertTrue(p.awaitScans(60_000))
         assertEquals(1, updates.size)
         assertEquals(4, updates.single().second.size)
+    }
+
+    private val threeRegions = listOf(0 to 0, 32 to 0, 64 to 0) // superchunks (0,0) (8,0) (16,0)
+
+    @Test fun `scan batches regions into one update and scanBatchRegions=1 commits per region`() {
+        val expected = setOf(0 to 0, 8 to 0, 16 to 0)
+        val w = world(threeRegions.flatMap { (x, z) -> (0..3).flatMap { dx -> (0..3).map { dz -> x + dx to z + dz } } })
+        val p = pipeline(w)
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+        assertEquals(1, updates.size)
+        assertEquals(expected, updates.single().second.toSet())
+        val wp = p.progress().worlds.single()
+        assertEquals(3, wp.scanRegionsDone)
+        assertEquals(3L, wp.scanSuperChunks)
+
+        updates.clear()
+        val w2 = world(threeRegions.flatMap { (x, z) -> (0..3).flatMap { dx -> (0..3).map { dz -> x + dx to z + dz } } }, id = "w2")
+        val p2 = pipeline(w2, scanBatchRegions = 1)
+        assertTrue(p2.scan("w2"))
+        assertTrue(p2.awaitScans(60_000))
+        assertEquals(3, updates.size)
+        assertTrue(updates.all { it.second.size == 1 })
+        assertEquals(expected, updates.flatMap { it.second }.toSet())
+    }
+
+    @Test fun `scan does not compact while running and compacts once at the end`() {
+        val chunks = threeRegions.flatMap { (x, z) -> (0..3).flatMap { dx -> (0..3).map { dz -> x + dx to z + dz } } }
+        val w = world(chunks)
+        val p = pipeline(w, ratio = 0.05, scanBatchRegions = 1)
+        // Pre-fill so every later batch rewrites garbage above the threshold.
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+        val before = p.progress().worlds.single().compactions
+        updates.clear()
+        assertTrue(p.scan("world"))
+        assertTrue(p.awaitScans(60_000))
+        val wp = p.progress().worlds.single()
+        assertEquals(before + 1, wp.compactions, wp.toString())
+        assertEquals(3, updates.size - 1, "one update per region, then the compaction broadcast")
+        assertTrue(updates.dropLast(1).all { it.second.isNotEmpty() })
+        assertEquals(emptyList(), updates.last().second)
+        assertTrue(warnings.isEmpty(), warnings.joinToString())
     }
 
     @Test fun `live flush works in small batches`() {

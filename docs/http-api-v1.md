@@ -32,9 +32,10 @@
 | `GET`/`HEAD` | `/api/v1/meta` | 无 | `no-cache` + 强 ETag | 公开元数据 |
 | `GET`/`HEAD` | `/api/v1/status` | Bearer（token 非空时） | `no-store` | 管线与运维快照 |
 | `GET`/`HEAD` | `/api/v1/players` | 无 | `no-store` | 在线玩家 |
-| `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；**唯一**会协商 gzip 的路由 |
+| `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；会协商 gzip（另一条是 `/index`） |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/index` | 无 | `no-cache` + 强 ETag | 同一快照的目录区间原字节，可 gzip，不支持 Range |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
 | `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
 
@@ -311,6 +312,23 @@ ETag: "…"
 
 `generation` 只用于解释头槽，不能代替 `If-Match`。
 
+### 5.4 `GET`/`HEAD` `/api/v1/worlds/{world}/index`
+
+一次请求取回目录，省去对 `map.vmap` 的 Range 往返。未知世界 `404`。
+
+- 正文是**同一快照**里 `[indexOffset, indexOffset+40*indexCount)` 的原字节，与 `map.vmap` 对应区间逐字节相同；`indexCount=0` 时为空正文 `200`。
+- 强 ETag 与同一快照的 `map.vmap` `ETag` 是**同一个字符串**。`Cache-Control: no-cache`，`Content-Type: application/octet-stream`。
+- `If-Match`：强比较，不符 → `412`（带 `ETag`、`Accept-Ranges: none`）。`If-None-Match`：弱比较，命中 → `304`（带 `ETag`、`Cache-Control`、`Vary`，无实体）。顺序先 `If-Match` 后 `If-None-Match`。
+- `Accept-Encoding` 接受 `gzip`（遵守 `q=0` 与 `*`）时回 `Content-Encoding: gzip`，实体为 gzip 字节；否则回原始字节且不带 `Content-Encoding`。所有响应带 `Vary: Accept-Encoding`。ETag 不随是否 gzip 改变；解压后才是目录原字节。服务端按世界缓存 gzip 结果。
+- **不支持 Range**：始终忽略 `Range` / `If-Range`，回 `200` 全量，`Accept-Ranges: none`。`HEAD` 回与 `GET` 相同的头与 `Content-Length`，无实体。
+
+客户端流程：
+
+1. `GET map.vmap` `Range: bytes=0-127` 读头，记下 `ETag`，解码头槽得 `indexCount` 与 `indexCrc32`。
+2. `GET /index`，带 `If-Match: <该 ETag>`（可带 `Accept-Encoding: gzip`）。解压后校验长度 = `40*indexCount` 且 CRC32 = `indexCrc32`。
+3. `412`：丢弃缓存，回到步骤 1。
+4. `/index` 返回 `404`（老服务端，或 `map.vmap` 托管在不提供该路由的静态对象存储）或响应不合法（长度/CRC 不符、非 200）：回退到 5.3 第 2 步，用 `map.vmap` Range 读目录。
+
 ## 6. WebSocket `GET /ws/v1/live`
 
 握手要求 `GET`、`Upgrade: websocket`、`Connection` 含 `upgrade`、`Sec-WebSocket-Version: 13`、`Sec-WebSocket-Key` 为 16 字节的标准 Base64。不协商扩展和子协议。不接受 URL token。
@@ -365,7 +383,7 @@ ETag: "…"
 {"type": "map_updated", "world": "world", "etag": "\"0123…cdef\"", "generation": 4, "superChunks": [[1, -2]]}
 ```
 
-`etag` 含引号，与随后 `map.vmap` 的 `ETag` 头一致。`superChunks` 为 `[scX, scZ]` 列表。compact 时**必定**为 `[]`，表示偏移已全部作废（见 5.3 第 9 步）。增量发布只列出本次写入的超区块；空写入不会发这条消息。
+`etag` 含引号，与随后 `map.vmap` 的 `ETag` 头一致。全图扫描期间不再每个 region 发布一次：服务端按批（默认累计 16 个 region 或距上次提交约 12 秒）合并写入并只发一条 `map_updated`，扫描结束后按 `compact-dead-ratio` 最多 compact 一次，客户端因此不会在扫图期反复遇到 `412`。`superChunks` 为 `[scX, scZ]` 列表。compact 时**必定**为 `[]`，表示偏移已全部作废（见 5.3 第 9 步）。增量发布只列出本次写入的超区块；空写入不会发这条消息。
 
 **markers_updated**（该世界标记增删成功后）：
 
@@ -404,5 +422,5 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 只有 `baked.json` 可能是 gzip。对 VMAP 再压缩会破坏 Range 与 CRC。
+- 只有 `baked.json` 与 `/index` 可能是 gzip；`map.vmap` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。

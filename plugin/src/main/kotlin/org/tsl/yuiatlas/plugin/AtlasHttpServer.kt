@@ -1,5 +1,6 @@
 package org.tsl.yuiatlas.plugin
 
+import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
 import java.io.EOFException
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -326,6 +327,7 @@ class AtlasHttpServer(
                 if (body == null) sendError(ex, 404) else sendJson(ex, body, CACHE_REVALIDATE, etag = true)
             }
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "map.vmap" -> serveMap(ex, path[1])
+            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "index" -> serveIndex(ex, path[1])
             else -> sendError(ex, 404)
         }
     }
@@ -364,7 +366,7 @@ class AtlasHttpServer(
         send(ex, head, payload)
     }
 
-    /** 烘焙资源（唯一协商 gzip 的路由）：ETag 为引号 resourcesHash；仅 `?v=<hash>` 等于当前 hash 时 immutable */
+    /** 烘焙资源（协商 gzip 的路由之一，另见 /index）：ETag 为引号 resourcesHash；仅 `?v=<hash>` 等于当前 hash 时 immutable */
     private fun serveBaked(ex: Exchange) {
         val req = ex.req!!
         val baked = api.baked()
@@ -385,6 +387,63 @@ class AtlasHttpServer(
             .set("ETag", tag)
         if (gzip) head.set("Content-Encoding", "gzip")
         send(ex, head, if (gzip) baked.gzip else baked.json)
+    }
+
+    private val indexGzipCache = ConcurrentHashMap<String, Pair<String, ByteArray>>()
+    private val indexGzipLocks = ConcurrentHashMap<String, Any>()
+
+    /**
+     * 目录区间原字节（同一快照）：强 ETag 同 map.vmap，可 gzip，不支持 Range；If-Match 不符 412，If-None-Match 命中 304。
+     * identity 按块流式输出（HEAD 不读盘）；gzip 每个世界单飞生成并按 ETag 缓存，并发请求不会重复读盘、重复压缩。
+     */
+    private fun serveIndex(ex: Exchange, world: String) {
+        val store = api.map(world) ?: return sendError(ex, 404)
+        val req = ex.req!!
+        ex.vary += "Accept-Encoding"
+        store.snapshot { s ->
+            val etag = s.etag
+            val h = s.header
+            val size = VMAP_ENTRY_SIZE.toLong() * h.indexCount
+            val type = "application/octet-stream"
+            if (size == 0L || !HttpEncoding.acceptsGzip(req.header("accept-encoding"))) {
+                serveRanged(ex, size, etag, type, CACHE_REVALIDATE, null, ranges = false) { offset, n ->
+                    val bytes = s.read(h.indexOffset + offset, n)
+                    if (bytes.size != n) throw EOFException("short index read")
+                    bytes
+                }
+                return@snapshot
+            }
+            fun base(status: Int) = HttpResponseHead(status)
+                .set("Cache-Control", CACHE_REVALIDATE).set("ETag", etag).set("Accept-Ranges", "none")
+            req.header("if-match")?.let { im ->
+                if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
+            }
+            req.header("if-none-match")?.let { inm ->
+                if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
+            }
+            val body = indexGzipCache[world]?.takeIf { it.first == etag }?.second
+                ?: synchronized(indexGzipLocks.computeIfAbsent(world) { Any() }) {
+                    indexGzipCache[world]?.takeIf { it.first == etag }?.second
+                        ?: gzipRange(s::read, h.indexOffset, size).also { indexGzipCache[world] = etag to it }
+                }
+            send(ex, base(200).set("Content-Type", type).set("Content-Encoding", "gzip"), body)
+        }
+    }
+
+    /** 分块读取并压缩，不在堆上同时保留整段原始目录 */
+    private fun gzipRange(read: (Long, Int) -> ByteArray, offset: Long, size: Long): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        java.util.zip.GZIPOutputStream(out).use { gz ->
+            var at = 0L
+            while (at < size) {
+                val n = minOf(size - at, limits.chunkSize.toLong()).toInt()
+                val bytes = read(offset + at, n)
+                if (bytes.size != n) throw EOFException("short index read")
+                gz.write(bytes)
+                at += n
+            }
+        }
+        return out.toByteArray()
     }
 
     /** VMAP：按原字节 Range 读取，显式 Content-Encoding: identity；非法/多段 Range 一律 416；ETag 来自同一快照，If-Match 不符回 412 */
