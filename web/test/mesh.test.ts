@@ -1,0 +1,235 @@
+import { describe, expect, it } from 'vitest';
+import { meshLod0 } from '../src/mesh/lod0';
+import { meshLodGrid } from '../src/mesh/lodn';
+import { mapPalette, meshResources } from '../src/mesh/palette';
+import { FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, type LayerMesh } from '../src/mesh/vertex';
+import { compileResources, Dir, Layer, TintKind, unitFace, type BakedJson } from '../src/resources/baked';
+import type { Lod0Section, LodGrid } from '../src/vmap/format';
+
+const AIR = 0;
+const STONE = 1;
+const PLANT = 2;
+const WATER = 3;
+const LAVA = 4;
+const air = 'minecraft:air';
+const stone = 'minecraft:stone';
+const plant = 'fixture:plant';
+const names = [air, stone, plant, 'minecraft:water[level=0]', 'minecraft:lava[level=4]'];
+const stoneTexture = 'fixture:stone';
+const plantTexture = 'fixture:plant';
+const waterTint = 0x123456;
+const grassTint = 0x4080ff;
+const partPos = [0.125, 0.25, 0.5, 0.125, 0.75, 0.5, 0.875, 0.75, 0.5, 0.875, 0.25, 0.5];
+const partUv = [0, 1, 0, 0, 1, 0, 1, 1];
+
+function resources() {
+  const json: BakedJson = {
+    format: 'yuiatlas-baked-v1', pngs: [], textures: {}, quads: [], blocks: {},
+  };
+  for (const id of [stoneTexture, plantTexture, 'minecraft:block/water_still', 'minecraft:block/water_flow',
+    'minecraft:block/lava_still', 'minecraft:block/lava_flow']) {
+    json.textures[id] = { png: 0, w: 16, h: 16, present: true };
+  }
+  const cube = Array.from({ length: 6 }, (_, dir) => {
+    const { pos, uv } = unitFace(dir);
+    return json.quads.push([...pos, ...uv, stoneTexture, dir, dir, 0, TintKind.GRASS, 0, Layer.SOLID, dir, 0, 1]) - 1;
+  });
+  const north = unitFace(Dir.NORTH);
+  const culled = json.quads.push([...north.pos, ...north.uv, plantTexture, Dir.NORTH, Dir.NORTH, 0, TintKind.GRASS, 0, Layer.CUTOUT, Dir.NORTH, 0, 1]) - 1;
+  const direct = json.quads.push([...partPos, ...partUv, plantTexture, Dir.NORTH, -1, 0, TintKind.GRASS, 0, Layer.CUTOUT, Dir.NORTH, 5, 1]) - 1;
+  json.blocks[air] = { state: air, t: 'air' };
+  json.blocks[stone] = { state: stone, t: 'cube', o: 1, a: [[1, cube]] };
+  json.blocks[plant] = { state: plant, t: 'custom', m: [[[1, [culled]]], [[1, [direct]]]] };
+  const compiled = compileResources(json);
+  const stoneLayer = compiled.layerIds.indexOf(stoneTexture);
+  const plantLayer = compiled.layerIds.indexOf(plantTexture);
+  compiled.layerAvg[plantLayer] = 0x804020;
+  const res = meshResources(compiled);
+  const pal = mapPalette(res, names, ['minecraft:plains']);
+  pal.biomes[0] = { ...pal.biomes[0]!, water: waterTint, grass: grassTint };
+  return { pal, res, stoneLayer, plantLayer };
+}
+
+type Voxel = [x: number, y: number, z: number, state: number, light?: number];
+function section(voxels: readonly Voxel[], sectionY = 0): Lod0Section {
+  const rows = voxels.map(([x, y, z, state, light = 0]) => ({ p: y * 256 + z * 16 + x, state, light }));
+  rows.sort((a, b) => a.p - b.p);
+  return { localCx: 0, localCz: 0, sectionY, positions: Uint16Array.from(rows, (r) => r.p),
+    states: Uint32Array.from(rows, (r) => r.state), lights: Uint8Array.from(rows, (r) => r.light), biomes: new Uint32Array(64) };
+}
+
+type Point = [x: number, y: number, z: number];
+function readQuads(layer: LayerMesh) {
+  expect(layer.vertices.byteLength).toBe(layer.quads * QUAD_BYTES);
+  const view = new DataView(layer.vertices);
+  return Array.from({ length: layer.quads }, (_, q) => Array.from({ length: 4 }, (_, v) => {
+    const at = (q * 4 + v) * VERTEX_BYTES;
+    const point: Point = [view.getFloat32(at, true), view.getFloat32(at + 4, true), view.getFloat32(at + 8, true)];
+    const flags = view.getUint8(at + 34);
+    return { point, flags, dir: flags & 7, u: view.getFloat32(at + 12, true), v: view.getFloat32(at + 16, true),
+      tex: view.getUint16(at + 26, true), rgb: (view.getUint8(at + 28) << 16) | (view.getUint8(at + 29) << 8) | view.getUint8(at + 30),
+      ao: view.getUint8(at + 31), sky: view.getUint8(at + 32), block: view.getUint8(at + 33), emission: view.getUint8(at + 35) };
+  }));
+}
+
+type Quad = ReturnType<typeof readQuads>[number];
+function atDir(quads: readonly Quad[], dir: Dir) {
+  return quads.filter((q) => q[0]!.dir === dir);
+}
+function span(q: Quad, axis: 0 | 1 | 2): [number, number] {
+  return [Math.min(...q.map(({ point }) => point[axis])), Math.max(...q.map(({ point }) => point[axis]))];
+}
+function normalY(q: Quad): number {
+  const [a, b, c] = q.map((v) => v.point);
+  return (b![2] - a![2]) * (c![0] - a![0]) - (b![0] - a![0]) * (c![2] - a![2]);
+}
+
+function grid(lod: number, cells: readonly { x: number; z: number; state: number; y: number; light?: number }[]): LodGrid {
+  const width = 64 >> lod;
+  const n = width * width;
+  const g = { lod, width, heights: new Int32Array(n), states: new Uint32Array(n).fill(AIR),
+    biomes: new Uint32Array(n), lights: new Uint8Array(n) };
+  for (const { x, z, state, y, light = 0 } of cells) {
+    const i = z * width + x;
+    g.states[i] = state;
+    g.heights[i] = y;
+    g.lights[i] = light;
+  }
+  return g;
+}
+
+describe('LOD0 mesh render tracks', () => {
+  it('emits no vertices for an empty section list', () => {
+    const { pal, res } = resources();
+    const m = meshLod0(-2, 3, [], pal, res, { skyDefault: 15 });
+    expect(m).toMatchObject({ scX: -2, scZ: 3, lod: 0, minY: 0, maxY: 0, stats: { voxels: 0, faces: 0, mergedQuads: 0 } });
+    expect([m.solid, m.cutout, m.translucent].map(readQuads)).toEqual([[], [], []]);
+  });
+
+  it('culls opaque interiors and greedily tiles a shared top at negative Y', () => {
+    const { pal, res, stoneLayer } = resources();
+    const m = meshLod0(-2, 3, [section([[8, 1, 8, STONE], [9, 1, 8, STONE]], -1)], pal, res, { skyDefault: 15 });
+    const quads = readQuads(m.solid);
+    expect(m).toMatchObject({ scX: -2, scZ: 3, minY: -15, maxY: -14, stats: { voxels: 2, faces: 10, mergedQuads: 7 } });
+    expect(quads).toHaveLength(7);
+    expect([...atDir(quads, Dir.WEST), ...atDir(quads, Dir.EAST)].map((q) => span(q, 0))).toEqual([[8, 8], [10, 10]]);
+    expect(atDir(quads, Dir.DOWN).every(q => span(q, 1)[0] === -15)).toBe(true); // unknown below a floating platform is not a solid
+    const [top] = atDir(quads, Dir.UP);
+    expect(span(top!, 0)).toEqual([8, 10]);
+    expect(span(top!, 1)).toEqual([-14, -14]);
+    expect(normalY(top!)).toBeGreaterThan(0);
+    for (const vertex of top!) {
+      expect(vertex).toMatchObject({ tex: stoneLayer, rgb: grassTint, sky: 255, block: 0, ao: 255, flags: FLAG_TILE | Dir.UP });
+    }
+  });
+
+  it('encodes corner AO and smooth block light beside an overhang', () => {
+    const { pal, res } = resources();
+    const m = meshLod0(0, 0, [section([[8, 1, 8, STONE], [9, 2, 8, STONE, 0x0c]])], pal, res, { skyDefault: 0 });
+    const top = atDir(readQuads(m.solid), Dir.UP).find((q) => span(q, 1)[0] === 2)!;
+    const west = top.filter((v) => v.point[0] === 8);
+    const east = top.filter((v) => v.point[0] === 9);
+    expect(west.map((v) => v.ao)).toEqual([255, 255]);
+    expect(east.map((v) => v.ao)).toEqual([209, 209]);
+    expect(top.every((v) => v.sky === 0 && v.block > 0 && v.block < 12 * 17)).toBe(true);
+  });
+
+  it('keeps uncullable multipart quads, culls opaque neighbors, and preserves direct UV/emission', () => {
+    const { pal, res, plantLayer } = resources();
+    const solo = meshLod0(0, 0, [section([[8, 1, 8, PLANT]])], pal, res, { skyDefault: 0 });
+    expect(readQuads(solo.cutout)).toHaveLength(2);
+    const blocked = meshLod0(0, 0, [section([[8, 1, 7, STONE], [8, 1, 8, PLANT]])], pal, res, { skyDefault: 0 });
+    const cutout = readQuads(blocked.cutout);
+    expect(cutout).toHaveLength(1);
+    expect(readQuads(blocked.solid).length).toBeGreaterThan(0);
+    expect(readQuads(blocked.translucent)).toEqual([]);
+    cutout[0]!.forEach((v, i) => {
+      expect(v).toMatchObject({ point: [8 + partPos[i * 3]!, 1 + partPos[i * 3 + 1]!, 8 + partPos[i * 3 + 2]!],
+        u: partUv[i * 2], v: partUv[i * 2 + 1], tex: plantLayer, rgb: grassTint,
+        flags: FLAG_EMISSIVE | Dir.NORTH, emission: 85, block: 85 });
+    });
+  });
+
+  it('renders water on both sides of its surface and lava as emissive solid, with no internal fluid wall', () => {
+    const { pal, res } = resources();
+    const m = meshLod0(0, 0, [section([[8, 1, 8, WATER], [9, 1, 8, WATER], [12, 1, 8, LAVA]])], pal, res, { skyDefault: 0 });
+    const water = readQuads(m.translucent);
+    const [top] = atDir(water, Dir.UP);
+    const underside = atDir(water, Dir.DOWN).find(q => span(q, 1)[0] === 1.875);
+    expect(atDir(water, Dir.UP)).toHaveLength(1);
+    expect(atDir(water, Dir.DOWN).map(q => span(q, 1)[0]).sort()).toEqual([1, 1.875]);
+    expect(span(top!, 0)).toEqual([8, 10]);
+    expect(span(top!, 1)).toEqual([1.875, 1.875]);
+    expect(span(underside!, 1)).toEqual(span(top!, 1));
+    expect(normalY(top!)).toBeGreaterThan(0);
+    expect(normalY(underside!)).toBeLessThan(0);
+    expect([...atDir(water, Dir.WEST), ...atDir(water, Dir.EAST)].map((q) => span(q, 0))).toEqual([[8, 8], [10, 10]]);
+    for (const v of water.flat()) {
+      expect(v).toMatchObject({ tex: v.dir < 2 ? res.fluids.waterStill : res.fluids.waterFlow, rgb: waterTint, emission: 0 });
+      expect(v.flags & (FLAG_WATER | FLAG_TILE)).toBe(FLAG_WATER | FLAG_TILE);
+    }
+    const lava = readQuads(m.solid);
+    const [lavaTop] = atDir(lava, Dir.UP);
+    expect(span(lavaTop!, 1)).toEqual([1.4375, 1.4375]);
+    expect(lava.flat().every((v) => v.block === 255 && v.emission === 255 && (v.flags & FLAG_EMISSIVE) !== 0)).toBe(true);
+    expect(lavaTop![0]!.tex).toBe(res.fluids.lavaStill);
+  });
+});
+
+describe('LOD1–4 grid mesh', () => {
+  it('emits an empty mesh for all-air frames', () => {
+    const { pal, res } = resources();
+    const m = meshLodGrid(4, -1, grid(4, []), pal, res, { skyDefault: 15 });
+    expect(m).toMatchObject({ scX: 4, scZ: -1, lod: 4, minY: 0, maxY: 0 });
+    expect([m.solid, m.cutout, m.translucent].map(readQuads)).toEqual([[], [], []]);
+  });
+
+  it.each([1, 2, 3, 4])('LOD%i scales cell tops and seals both exterior borders and holes', (lod) => {
+    const { pal, res, stoneLayer } = resources();
+    const g = grid(lod, [{ x: 0, z: 0, state: STONE, y: -3, light: 0x83 }]);
+    const step = 2 ** lod;
+    const m = meshLodGrid(4, -1, g, pal, res, { skyDefault: 6 });
+    const quads = readQuads(m.solid);
+    const [top] = atDir(quads, Dir.UP);
+    expect(quads).toHaveLength(5);
+    expect(span(top!, 0)).toEqual([0, step]);
+    expect(span(top!, 2)).toEqual([0, step]);
+    expect(span(top!, 1)).toEqual([-2, -2]);
+    expect(normalY(top!)).toBeGreaterThan(0);
+    for (const v of top!) expect(v).toMatchObject({ tex: stoneLayer, rgb: grassTint, sky: 136, block: 51, flags: FLAG_TILE | Dir.UP });
+    for (const dir of [Dir.NORTH, Dir.SOUTH, Dir.WEST, Dir.EAST]) {
+      const [skirt] = atDir(quads, dir);
+      expect(span(skirt!, 1)).toEqual([-2 - (step * 2 + 6), -2]);
+      expect(skirt![0]).toMatchObject({ tex: 0, sky: 119, block: 51, flags: FLAG_OPAQUE | dir });
+    }
+    expect(m).toMatchObject({ lod, minY: -2 - (step * 2 + 6), maxY: -2 });
+  });
+
+  it('only skirts toward lower neighbors and flattens cutouts using the tinted texture average', () => {
+    const { pal, res } = resources();
+    const g = grid(4, [{ x: 0, z: 0, state: STONE, y: 5 }, { x: 1, z: 0, state: PLANT, y: 1 }]);
+    const m = meshLodGrid(0, 0, g, pal, res, { skyDefault: 0 });
+    const quads = readQuads(m.solid);
+    const wall = atDir(quads, Dir.EAST).find((q) => span(q, 0)[0] === 16)!;
+    expect(span(wall, 1)).toEqual([1.5, 6]);
+    expect(atDir(quads, Dir.WEST).some((q) => span(q, 0)[0] === 16)).toBe(false);
+    const plantTop = atDir(quads, Dir.UP).find((q) => span(q, 0)[0] === 16)!;
+    expect(span(plantTop, 1)).toEqual([1.5, 1.5]);
+    for (const v of plantTop) expect(v).toMatchObject({ tex: 0, rgb: 0x202020, flags: FLAG_OPAQUE | Dir.UP });
+    expect(readQuads(m.cutout)).toEqual([]);
+  });
+
+  it('uses opaque far-field water and lava with their respective material flags', () => {
+    const { pal, res } = resources();
+    const g = grid(4, [{ x: 0, z: 0, state: WATER, y: 4, light: 0x07 }, { x: 1, z: 0, state: LAVA, y: 4 }]);
+    const m = meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 });
+    const tops = atDir(readQuads(m.solid), Dir.UP);
+    expect(tops).toHaveLength(2);
+    const [water, lava] = tops;
+    expect(span(water!, 1)).toEqual([4.875, 4.875]);
+    expect(span(lava!, 1)).toEqual([4.875, 4.875]);
+    for (const v of water!) expect(v).toMatchObject({ tex: res.fluids.waterStill, rgb: waterTint, block: 119, flags: FLAG_OPAQUE | FLAG_TILE | FLAG_WATER | Dir.UP });
+    for (const v of lava!) expect(v).toMatchObject({ tex: res.fluids.lavaStill, block: 255, emission: 255, flags: FLAG_OPAQUE | FLAG_TILE | FLAG_EMISSIVE | Dir.UP });
+    expect(readQuads(m.translucent)).toEqual([]);
+  });
+});
