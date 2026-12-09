@@ -1,0 +1,199 @@
+import type { WorldMeta, Player, Marker } from '../net/api';
+import type { LiveStatus } from '../net/liveSocket';
+import type { Camera, ViewMode } from '../render/camera';
+import type { Vec3 } from '../render/math';
+import { MapInput } from './input';
+import { Places } from './places';
+
+interface Callbacks { world(id: string): void; spawn(): void; copy(): Promise<void> }
+
+const STATUS: Record<LiveStatus, string> = { connecting: '连接中…', open: '实时已连接', closed: '连接已断开，正在重连' };
+const PANEL_LABEL = { open: '隐藏面板', closed: '展开面板' } as const;
+const COPY_LABEL = '复制坐标链接', COPIED_LABEL = '已复制链接';
+const FOLLOW_LABEL = '跟随服务器';
+const HINT_KEY = 'yuiatlas.hint.dismissed';
+const compact = () => window.matchMedia('(max-width: 760px)').matches;
+
+function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`地图页面缺少元素：${id}`);
+  return node as T;
+}
+/** Minecraft day ticks → wall clock (tick 0 = 06:00). */
+function clock(ticks: number): string {
+  const minutes = Math.round(((ticks / 1000 + 6) % 24) * 60) % 1440;
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+}
+function hintDismissed(): boolean {
+  try { return localStorage.getItem(HINT_KEY) === '1'; } catch { return false; }
+}
+function rememberHint(): void {
+  try { localStorage.setItem(HINT_KEY, '1'); } catch { /* private mode: dismiss for this visit only */ }
+}
+
+export class Hud {
+  /** Manual light time in Minecraft ticks, or null to follow the server clock. */
+  time: number | null = null;
+  shadows = true;
+  private canvas = byId<HTMLCanvasElement>('map');
+  private world = byId<HTMLSelectElement>('world');
+  private modes = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-mode]'));
+  private panelEl = byId('panel');
+  private toggle = byId<HTMLButtonElement>('panel-toggle');
+  private input: MapInput;
+  private places: Places;
+  private coords = byId('coords');
+  private stats = byId('stats');
+  private needle = byId('needle');
+  private open = true;
+  private mode: ViewMode | null = null;
+  private statsAt = -Infinity;
+  private toastTimer: number | undefined;
+  private copiedTimer: number | undefined;
+
+  constructor(private camera: Camera, callbacks: Callbacks) {
+    this.input = new MapInput(this.canvas, camera, m => this.setMode(m));
+    this.places = new Places(p => {
+      if (compact()) this.setPanel(false);
+      camera.flyTo([...p]); this.canvas.focus({ preventScroll: true });
+    });
+    for (const button of this.modes) button.onclick = () => this.setMode(button.dataset.mode as ViewMode);
+
+    // Keep the world visible on first paint, even on wide screens.
+    this.toggle.onclick = () => this.setPanel(!this.open);
+    this.setPanel(false);
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || !this.open || !this.panelEl.contains(document.activeElement)) return;
+      if (e.target instanceof HTMLInputElement && e.target.type === 'search' && e.target.value) return;
+      this.setPanel(false); this.toggle.focus();
+    });
+    this.canvas.addEventListener('pointerdown', () => { if (compact() && this.open) this.setPanel(false); });
+
+    this.world.onchange = () => { this.places.live([], [], this.world.value); callbacks.world(this.world.value); };
+    byId('spawn').onclick = () => { if (compact()) this.setPanel(false); callbacks.spawn(); this.canvas.focus({ preventScroll: true }); };
+    byId('zoom-in').onclick = () => camera.zoom(1 / 1.35, null);
+    byId('zoom-out').onclick = () => camera.zoom(1.35, null);
+
+    const copy = byId<HTMLButtonElement>('copy');
+    let copying = false;
+    copy.onclick = async () => {
+      if (copying) return;
+      copying = true;
+      try { await callbacks.copy(); this.copied(copy); this.toast(COPIED_LABEL); }
+      catch { this.toast('复制失败，请检查浏览器剪贴板权限'); }
+      finally { copying = false; }
+    };
+
+    this.initTime();
+    const shadows = byId<HTMLInputElement>('shadows');
+    shadows.onchange = () => { this.shadows = shadows.checked; };
+    this.shadows = shadows.checked;
+
+    const hint = byId('hint');
+    if (hintDismissed()) hint.hidden = true;
+    byId('hint-close').onclick = () => { hint.hidden = true; rememberHint(); this.canvas.focus({ preventScroll: true }); };
+
+    this.syncMode();
+  }
+
+  worlds(list: WorldMeta[], selected: string): void {
+    const options = list.map(w => {
+      const o = document.createElement('option'); o.value = w.id; o.textContent = w.displayName || w.id; return o;
+    });
+    if (!options.length) { const o = document.createElement('option'); o.value = ''; o.textContent = '暂无世界'; options.push(o); }
+    const next = options.find(o => o.value === selected)?.value ?? options[0]!.value;
+    if (next !== this.world.value) this.places.live([], [], next);
+    this.world.replaceChildren(...options); this.world.value = next; this.world.disabled = !list.length;
+    byId<HTMLButtonElement>('spawn').disabled = !list.length;
+  }
+
+  status(s: LiveStatus): void {
+    const el = byId('sync'); el.dataset.state = s;
+    const text = STATUS[s];
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  live(players: Player[], markers: Marker[], world: string): void { this.places.live(players, markers, world); }
+
+  notice(kind: string, text: string): void {
+    const el = byId('notice'); el.dataset.kind = kind; el.textContent = text; el.hidden = !text;
+  }
+
+  private initTime(): void {
+    const chips = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-time]'));
+    const slider = byId<HTMLInputElement>('time'), out = byId<HTMLOutputElement>('time-out');
+    const wrap = slider.closest<HTMLElement>('.slider');
+    const set = (t: number | null) => {
+      this.time = t;
+      if (t !== null) slider.value = String(t);
+      const key = t === null ? '' : String(t);
+      for (const c of chips) c.setAttribute('aria-pressed', String(c.dataset.time === key));
+      const text = t === null ? FOLLOW_LABEL : clock(t);
+      out.textContent = text; slider.setAttribute('aria-valuetext', text);
+      if (wrap) wrap.dataset.following = String(t === null);
+    };
+    for (const c of chips) c.onclick = () => set(c.dataset.time ? Number(c.dataset.time) : null);
+    slider.addEventListener('input', () => set(Number(slider.value)));
+    set(null);
+  }
+
+  private copied(button: HTMLButtonElement): void {
+    const label = button.querySelector('.label'), icon = button.querySelector('use');
+    const apply = (done: boolean) => {
+      const text = done ? COPIED_LABEL : COPY_LABEL;
+      button.title = text; if (label) label.textContent = text;
+      icon?.setAttribute('href', done ? '#check' : '#link'); button.dataset.done = String(done);
+    };
+    clearTimeout(this.copiedTimer); apply(true);
+    this.copiedTimer = window.setTimeout(() => apply(false), 2000);
+  }
+
+  toast(text: string): void {
+    const el = byId('toast'); clearTimeout(this.toastTimer); el.textContent = text; el.hidden = false;
+    this.toastTimer = window.setTimeout(() => { el.hidden = true; }, 3200);
+  }
+
+  private setPanel(open: boolean): void {
+    this.open = open;
+    this.panelEl.dataset.open = String(open);
+    this.panelEl.inert = !open;
+    const text = open ? PANEL_LABEL.open : PANEL_LABEL.closed;
+    this.toggle.setAttribute('aria-expanded', String(open));
+    this.toggle.title = text;
+    const label = this.toggle.querySelector('.label');
+    if (label) label.textContent = text;
+    if (open) this.places.renderList();
+  }
+
+  private setMode(mode: ViewMode): void {
+    const changed = this.camera.mode !== mode;
+    this.camera.setMode(mode); this.syncMode(); this.canvas.focus({ preventScroll: true });
+    if (changed && mode === 'fly') this.toast(window.matchMedia('(pointer: coarse)').matches
+      ? '拖动环顾四周，按住方向键与上升下降按钮飞行'
+      : '点击地图锁定鼠标，WASD 飞行，Space 上升，Shift 下降，Ctrl 加速，Esc 释放');
+  }
+
+  private syncMode(): void {
+    const m = this.camera.mode;
+    if (m === this.mode) return;
+    this.mode = m; this.canvas.dataset.mode = m; this.input.reset();
+    for (const button of this.modes) button.setAttribute('aria-pressed', String(button.dataset.mode === m));
+    byId('flight').hidden = m !== 'fly';
+    if (m !== 'fly' && document.pointerLockElement === this.canvas) document.exitPointerLock();
+  }
+
+  update(dt: number, fps: number, chunks: number, project: (p: Vec3) => [number, number] | null): void {
+    this.syncMode(); this.input.update(dt);
+    const focus = this.camera.focus();
+    this.places.project(focus, project, this.camera.yaw);
+    const now = performance.now();
+    if (now - this.statsAt >= 140) {
+      this.statsAt = now;
+      const [x, y, z] = (this.camera.mode === 'fly' ? this.camera.flyPos : focus).map(Math.floor);
+      const coords = `X ${x}  Y ${y}  Z ${z}`, stats = `${Math.round(fps)} FPS · ${chunks} 区块`;
+      if (this.coords.textContent !== coords) this.coords.textContent = coords;
+      if (this.stats.textContent !== stats) this.stats.textContent = stats;
+      this.needle.style.transform = `rotate(${-this.camera.yaw}rad)`;
+    }
+  }
+}
