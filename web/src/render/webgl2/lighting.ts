@@ -1,0 +1,51 @@
+import { clamp, lerp, mat4, multiply, normalize, ortho, smoothstep, viewRotation, type Mat4, type Vec3 } from '../math';
+
+export const SHADOW_SIZE = 2048;
+const SHADOW_RADIUS = 160;
+const mix = (a: Vec3, b: Vec3, t: number): Vec3 => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+
+/** MC tick 0 = sunrise in the east (+X), 6000 = noon, 18000 = midnight. */
+export function atmosphere(time: number, dimension: string, raining: boolean) {
+  const phase = time % 24000 / 24000 * Math.PI * 2;
+  const h = Math.sin(phase);
+  const sun = normalize([Math.cos(phase), h * 0.94, h * 0.34]);
+  const nether = dimension === 'nether' || dimension.endsWith(':the_nether');
+  const end = dimension === 'end' || dimension.endsWith(':the_end');
+  const skyless = nether || end;
+  const day = smoothstep(-0.16, 0.22, h);
+  let horizon = mix([0.055, 0.075, 0.14], [0.76, 0.87, 0.99], day);
+  const dusk = (1 - smoothstep(0, 0.35, Math.abs(h))) * 0.72;
+  horizon = mix(horizon, [0.93, 0.55, 0.38], dusk);
+  let zenith = mix([0.015, 0.023, 0.062], [0.37, 0.62, 0.96], day);
+  let ambient = mix([0.19, 0.22, 0.34], [0.65, 0.68, 0.73], day);
+  const sunScale = smoothstep(-0.02, 0.18, h) * (raining ? 0.16 : 0.57);
+  const direct: Vec3 = [sunScale, sunScale * (1 - dusk * 0.4), sunScale * (0.93 - dusk * 0.64)];
+  if (raining) {
+    horizon = mix(horizon, mix([0.08, 0.09, 0.11], [0.54, 0.6, 0.65], day), 0.82);
+    zenith = mix(zenith, mix([0.04, 0.05, 0.07], [0.39, 0.45, 0.5], day), 0.85);
+    ambient = [ambient[0] * 0.74, ambient[1] * 0.76, ambient[2] * 0.8];
+  }
+  if (skyless) {
+    horizon = nether ? [0.34, 0.09, 0.06] : [0.14, 0.105, 0.19];
+    zenith = nether ? [0.15, 0.035, 0.028] : [0.054, 0.04, 0.08];
+    ambient = nether ? [0.54, 0.37, 0.33] : [0.64, 0.57, 0.71];
+    direct.fill(0);
+  }
+  const glow: Vec3 = [1, 0.77 - dusk * 0.31, 0.48 - dusk * 0.2];
+  const glowScale = clamp(day * (raining ? 0.06 : 0.53), 0, 1);
+  return { sun, direct, ambient, horizon, zenith, glow: glow.map(v => v * glowScale), night: 1 - day, skyless, castsShadow: !skyless && sun[1] > 0.055 };
+}
+
+/** Snap the *absolute* light-space XY to its texel grid. Subtract the camera in CPU doubles
+ * before handing translations to GL, including at Minecraft's ±30M-block world border. */
+export function shadowMatrix(eye: Vec3, focus: Vec3, sun: Vec3): Mat4 {
+  const r = SHADOW_RADIUS, step = 2 * r / SHADOW_SIZE;
+  const view = viewRotation(mat4(), [-sun[0], -sun[1], -sun[2]]);
+  for (let i = 0; i < 3; i++) {
+    const x = view[i]!, y = view[i + 4]!, z = view[i + 8]!;
+    const center = x * focus[0] + y * focus[1] + z * focus[2];
+    const snapped = i < 2 ? Math.round(center / step) * step : center + 3 * r;
+    view[12 + i] = x * eye[0] + y * eye[1] + z * eye[2] - snapped;
+  }
+  return multiply(mat4(), ortho(mat4(), -r, r, -r, r, 0, 6 * r), view);
+}

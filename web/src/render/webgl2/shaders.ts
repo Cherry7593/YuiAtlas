@@ -1,0 +1,262 @@
+/** GLSL ES 3.00 programs for the WebGL2 backend. */
+
+const COMMON_VS = /* glsl */ `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUV;
+layout(location = 2) in vec4 aTileAB;
+layout(location = 3) in vec2 aTileC;
+layout(location = 4) in float aLayer;
+layout(location = 5) in vec4 aColor;
+layout(location = 6) in vec4 aLight;
+uniform vec3 uOffset;
+`;
+
+const DIR_NORMAL = /* glsl */ `
+vec3 dirNormal(int d) {
+  if (d == 0) return vec3(0.0, -1.0, 0.0);
+  if (d == 1) return vec3(0.0, 1.0, 0.0);
+  if (d == 2) return vec3(0.0, 0.0, -1.0);
+  if (d == 3) return vec3(0.0, 0.0, 1.0);
+  if (d == 4) return vec3(-1.0, 0.0, 0.0);
+  if (d == 5) return vec3(1.0, 0.0, 0.0);
+  return vec3(0.0, 1.0, 0.0);
+}
+`;
+
+export const MAIN_VS =
+  COMMON_VS +
+  DIR_NORMAL +
+  /* glsl */ `
+uniform mat4 uViewProj;
+uniform mat4 uShadowMat;
+out vec2 vUV;
+out vec4 vTileAB;
+out vec2 vTileC;
+flat out float vLayer;
+out vec4 vColor;
+out vec2 vLight;
+out float vEmission;
+flat out int vFlags;
+out vec3 vRel;
+out vec4 vShadowPos;
+void main() {
+  vec3 rel = aPos + uOffset;
+  vRel = rel;
+  gl_Position = uViewProj * vec4(rel, 1.0);
+  vUV = aUV;
+  vTileAB = aTileAB / 32.0;
+  vTileC = aTileC / 32.0;
+  vLayer = aLayer;
+  vColor = aColor;
+  vLight = aLight.xy / 255.0;
+  vEmission = aLight.w / 255.0;
+  vFlags = int(aLight.z + 0.5);
+  vec3 n = dirNormal(vFlags & 7);
+  vShadowPos = uShadowMat * vec4(rel + n * 0.04, 1.0);
+}
+`;
+
+export const MAIN_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2DArray;
+precision highp sampler2DShadow;
+${DIR_NORMAL}
+uniform sampler2DArray uTex;
+uniform sampler2DShadow uShadow;
+uniform int uPass;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uAmbient;
+uniform vec3 uBlockColor;
+uniform float uSkyless;
+uniform vec3 uFogColor;
+uniform vec2 uFog;
+uniform float uShadowOn;
+uniform float uShadowTexel;
+in vec2 vUV;
+in vec4 vTileAB;
+in vec2 vTileC;
+flat in float vLayer;
+in vec4 vColor;
+in vec2 vLight;
+in float vEmission;
+flat in int vFlags;
+in vec3 vRel;
+in vec4 vShadowPos;
+out vec4 outColor;
+
+float lightCurve(float l) { return l / (4.0 - 3.0 * l); }
+
+float shadeOf(int d) {
+  if (d == 0) return 0.5;
+  if (d == 1) return 1.0;
+  if (d == 2 || d == 3) return 0.8;
+  if (d == 4 || d == 5) return 0.6;
+  return 1.0;
+}
+
+float shadowFactor(vec3 n) {
+  if (uShadowOn < 0.5) return 1.0;
+  vec3 p = vShadowPos.xyz / vShadowPos.w * 0.5 + 0.5;
+  if (p.x <= 0.001 || p.x >= 0.999 || p.y <= 0.001 || p.y >= 0.999 || p.z <= 0.0 || p.z >= 1.0) return 1.0;
+  float ndl = max(dot(n, uSunDir), 0.0);
+  float bias = 0.00006 + 0.00018 * (1.0 - ndl);
+  float s = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      s += texture(uShadow, vec3(p.xy + vec2(float(x), float(y)) * uShadowTexel, p.z - bias));
+    }
+  }
+  s /= 9.0;
+  // fade out toward the shadow frustum border
+  vec2 e = min(p.xy, 1.0 - p.xy);
+  float edge = smoothstep(0.0, 0.06, min(e.x, e.y));
+  return mix(1.0, s, edge);
+}
+
+void main() {
+  int flags = vFlags;
+  vec2 uv;
+  vec2 gx;
+  vec2 gy;
+  if ((flags & 8) != 0) {
+    vec2 st = vUV;
+    vec2 A = vTileAB.xy;
+    vec2 B = vTileAB.zw;
+    vec2 C = vTileC;
+    uv = A + fract(st.x) * B + fract(st.y) * C;
+    vec2 sx = dFdx(st);
+    vec2 sy = dFdy(st);
+    gx = sx.x * B + sx.y * C;
+    gy = sy.x * B + sy.y * C;
+  } else {
+    uv = vUV;
+    gx = dFdx(uv);
+    gy = dFdy(uv);
+  }
+  vec4 tex = textureGrad(uTex, vec3(uv, vLayer), gx, gy);
+  bool water = (flags & 16) != 0;
+  if ((flags & 64) != 0 || uPass == 0) tex.a = 1.0;
+  if (uPass == 1 && tex.a < 0.4) discard;
+  vec3 albedo = tex.rgb * vColor.rgb;
+  float ao = vColor.a;
+  int dir = flags & 7;
+  vec3 n = dirNormal(dir);
+  float shade = ((flags & 128) != 0) ? 1.0 : shadeOf(dir);
+
+  float sky = mix(lightCurve(vLight.x), 1.0, uSkyless);
+  float blk = lightCurve(vLight.y);
+  float ndl = (dir == 7) ? 0.6 : max(dot(n, uSunDir), 0.0);
+  float sh = ndl > 0.0 ? shadowFactor(n) : 0.0;
+  // sky contribution: hemisphere ambient + direct sun gated by sky exposure and shadow map
+  vec3 skyLight = sky * (uAmbient * shade + uSunColor * ndl * sh * smoothstep(0.35, 0.9, vLight.x + uSkyless));
+  vec3 blockLight = blk * uBlockColor * (0.55 + 0.45 * shade);
+  vec3 lighting = skyLight + blockLight * (1.0 - 0.5 * clamp(length(skyLight), 0.0, 1.0));
+  vec3 color = albedo * max(lighting, vec3(0.055, 0.06, 0.075)) * ao;
+  if ((flags & 32) != 0 || vEmission > 0.0) color = max(color, albedo * max(vEmission, 0.85));
+
+  float alpha = tex.a;
+  if (uPass == 2 && water) {
+    alpha = mix(0.62, 0.88, clamp(tex.a, 0.0, 1.0));
+    // subtle fresnel toward grazing angles
+    vec3 v = normalize(-vRel);
+    float fres = pow(1.0 - max(dot(v, n), 0.0), 3.0);
+    color = mix(color, uFogColor * sky, fres * 0.35);
+    alpha = mix(alpha, 0.95, fres);
+  }
+
+  float dist = length(vRel);
+  float fog = smoothstep(uFog.x, uFog.y, dist);
+  color = mix(color, uFogColor, fog);
+  outColor = vec4(color, uPass == 2 ? alpha : 1.0);
+}
+`;
+
+export const SHADOW_VS =
+  COMMON_VS +
+  /* glsl */ `
+uniform mat4 uShadowMat;
+out vec2 vUV;
+out vec4 vTileAB;
+out vec2 vTileC;
+flat out float vLayer;
+flat out int vFlags;
+void main() {
+  gl_Position = uShadowMat * vec4(aPos + uOffset, 1.0);
+  vUV = aUV;
+  vTileAB = aTileAB / 32.0;
+  vTileC = aTileC / 32.0;
+  vLayer = aLayer;
+  vFlags = int(aLight.z + 0.5);
+}
+`;
+
+export const SHADOW_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2DArray;
+uniform sampler2DArray uTex;
+uniform int uPass;
+in vec2 vUV;
+in vec4 vTileAB;
+in vec2 vTileC;
+flat in float vLayer;
+flat in int vFlags;
+out vec4 outColor;
+void main() {
+  if (uPass == 1) {
+    vec2 uv = ((vFlags & 8) != 0) ? vTileAB.xy + fract(vUV.x) * vTileAB.zw + fract(vUV.y) * vTileC : vUV;
+    if (textureLod(uTex, vec3(uv, vLayer), 0.0).a < 0.4) discard;
+  }
+  outColor = vec4(1.0);
+}
+`;
+
+export const SKY_VS = /* glsl */ `#version 300 es
+precision highp float;
+out vec2 vNdc;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+  vNdc = p;
+  gl_Position = vec4(p, 0.9999, 1.0);
+}
+`;
+
+export const SKY_FS = /* glsl */ `#version 300 es
+precision highp float;
+uniform mat4 uInvViewProj;
+uniform vec3 uZenith;
+uniform vec3 uHorizon;
+uniform vec3 uSunDir;
+uniform vec3 uSunGlow;
+uniform float uNight;
+uniform float uClearSky;
+uniform float uSkyless;
+in vec2 vNdc;
+out vec4 outColor;
+float hash(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 45.164))) * 43758.5453); }
+void main() {
+  vec4 far = uInvViewProj * vec4(vNdc, 1.0, 1.0);
+  vec3 d = normalize(far.xyz / far.w);
+  float h = d.y;
+  vec3 col = mix(uHorizon, uZenith, smoothstep(-0.05, 0.55, h));
+  if (uSkyless < 0.5) {
+    float s = max(dot(d, uSunDir), 0.0);
+    col += uSunGlow * (pow(s, 6.0) * 0.35 + pow(s, 64.0) * 0.6);
+    float disc = smoothstep(0.9993, 0.9996, s);
+    col = mix(col, vec3(1.0, 0.97, 0.88), disc * (1.0 - uNight) * uClearSky);
+    vec3 moon = -uSunDir;
+    float m = max(dot(d, moon), 0.0);
+    col = mix(col, vec3(0.86, 0.9, 1.0), smoothstep(0.9994, 0.9997, m) * uNight * uClearSky);
+    if (uNight > 0.0 && h > 0.0) {
+      vec3 cell = floor(d * 380.0);
+      float star = step(0.9965, hash(cell)) * smoothstep(0.0, 0.25, h);
+      col += vec3(star) * uNight * uClearSky * 0.85;
+    }
+    col = mix(col, uHorizon * 0.7, smoothstep(0.0, 0.35, -h));
+  }
+  outColor = vec4(col, 1.0);
+}
+`;
