@@ -1,0 +1,24 @@
+{
+  "name": "yuiatlas-web",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "YuiAtlas zero-framework streaming 3D map viewer (WebGL2 + Web Worker pool)",
+  "author": "Chryui <193886991+Cherry7593@users.noreply.github.com>",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "fzstd": "^0.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}

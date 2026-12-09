@@ -8,6 +8,10 @@ out/
 .local-fixtures/
 web/node_modules/
 web/dist/
+web/.npm-cache/
+web/.vitest/
+web/*.tsbuildinfo
+web/coverage/
 addons/rust/target/
 *.vmap
 *.mca

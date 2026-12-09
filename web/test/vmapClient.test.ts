@@ -1,0 +1,360 @@
+import { describe, expect, it } from 'vitest';
+import { Api, type FetchFn } from '../src/net/api';
+import { CancelledError, VmapClient, type SnapshotChange, type VmapClientOptions } from '../src/net/vmapClient';
+import { unpack } from '../src/vmap/format';
+import { frameRange, snapshot } from './vmapFixture';
+
+const URL = '/api/v1/worlds/world/map.vmap';
+const HEADER = 'bytes=0-127';
+
+type Fixture = ReturnType<typeof snapshot>;
+interface RangeCall {
+  url: string;
+  range: string | null;
+  match: string | null;
+  cache: RequestCache | undefined;
+  signal: AbortSignal | null | undefined;
+}
+type Respond = (call: RangeCall, f: Fixture) => Response | Promise<Response> | undefined;
+
+function rangeResponse(call: RangeCall, f: Fixture): Response {
+  const range = /^bytes=(\d+)-(\d+)$/.exec(call.range ?? '');
+  if (!range) throw new Error(`unexpected test range: ${call.range}`);
+  const start = Number(range[1]);
+  const end = Number(range[2]);
+  if (call.match !== null && call.match !== f.etag) return new Response(null, { status: 412 });
+  if (start > end || end >= f.file.length) throw new Error(`range outside fixture: ${call.range}`);
+  return new Response(f.file.slice(start, end + 1), {
+    status: 206, headers: { ETag: f.etag, 'Content-Range': `bytes ${start}-${end}/${f.file.length}` },
+  });
+}
+
+function setup(f: Fixture, options: VmapClientOptions = {}) {
+  const calls: RangeCall[] = [];
+  const changes: SnapshotChange[] = [];
+  const invalidations: number[] = [];
+  const sleeps: number[] = [];
+  const server: { file: Fixture; respond?: Respond } = { file: f };
+  const fetchFn: FetchFn = async (url, init) => {
+    const headers = new Headers(init?.headers);
+    const call = { url, range: headers.get('Range'), match: headers.get('If-Match'), cache: init?.cache, signal: init?.signal };
+    calls.push(call);
+    return server.respond?.(call, server.file) ?? rangeResponse(call, server.file);
+  };
+  const client = new VmapClient(URL, fetchFn, { sleep: async (ms) => { sleeps.push(ms); }, ...options });
+  client.onChange((c) => changes.push(c));
+  client.onInvalidate((s) => invalidations.push(s));
+  const ranges = () => calls.map(({ range, match }) => [range, match]);
+  return { client, server, calls, changes, invalidations, sleeps, ranges };
+}
+
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+
+async function until(done: () => boolean) {
+  for (let i = 0; i < 50 && !done(); i++) await flush();
+  expect(done()).toBe(true);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { resolve, reject, promise };
+}
+
+function metadataRanges(f: Fixture) {
+  return [[HEADER, null], [f.directoryRange, f.etag], [f.paletteRange, f.etag]];
+}
+
+describe('metadata reconciliation', () => {
+  it('does not reset a newer partial snapshot when an older meta response arrives', async () => {
+    const before = snapshot(0n), after = snapshot(1n);
+    const { client, server, changes, invalidations } = setup(before);
+    await client.open();
+    const meta = deferred<string>();
+    const delivered = meta.promise.then(client.metaReconciler());
+    server.file = after;
+    await client.mapUpdated(after.etag, [[-2, 3]]);
+    meta.resolve(before.etag);
+    await delivered;
+    expect(client.etag).toBe(after.etag);
+    expect(changes.map(c => c.kind)).toEqual(['open', 'partial']);
+    expect(invalidations).toEqual([]);
+    await client.metaReconciler()(before.etag); // a stable epoch still reconciles a missed update
+    expect(invalidations).toHaveLength(1);
+  });
+  it('identifies baked bytes by the response ETag, not the requested meta hash', async () => {
+    const api = new Api('https://fixture.invalid/', async () => Response.json({ blocks: {} }, { headers: { ETag: '"B"' } }));
+    expect(await api.baked('A')).toEqual({ hash: 'B', json: { blocks: {} } });
+  });
+});
+
+describe('VMAP HTTP Range handshake', () => {
+  it('shares concurrent opens and pins metadata and frames to the strong ETag', async () => {
+    const f = snapshot(4n);
+    const { client, calls, changes, ranges } = setup(f);
+    const opening = client.open();
+    expect(client.open()).toBe(opening);
+    await opening;
+    expect(client.state).toBe('ready');
+    expect(client.length).toBe(BigInt(f.file.length));
+    expect(client.superChunks()).toEqual([[-2, 3]]);
+    expect(client.palette).toEqual(f.palette);
+    expect(changes).toEqual([{ kind: 'open', superChunks: [], snapshot: 1, etag: f.etag }]);
+    await expect(client.request(0, 0, 0, 0)).resolves.toBeNull();
+    const data = await client.request(0, -2, 3, 0);
+    const entry = f.entries[0]!;
+    expect(data).toMatchObject({ entry, etag: f.etag, snapshot: 1 });
+    expect(unpack(new Uint8Array(data!.bytes), entry.crc32, entry.uncompressedSize)).toEqual(Uint8Array.of(0, 0));
+    expect(ranges()).toEqual([...metadataRanges(f), [frameRange(entry), f.etag]]);
+    expect(calls.every((c) => c.url === URL && c.cache === 'no-store')).toBe(true);
+  });
+
+  it('skips the directory HTTP request for an empty map', async () => {
+    const f = snapshot(0n, 0, []);
+    const { client, ranges } = setup(f);
+    await client.open();
+    expect(client.superChunks()).toEqual([]);
+    expect(ranges()).toEqual([[HEADER, null], [f.paletteRange, f.etag]]);
+  });
+
+  it.each([
+    { headers: { ETag: 'W/"g0"', 'Content-Range': 'bytes 0-127/999' }, message: 'missing strong ETag' },
+    { headers: { ETag: '"g0"', 'Content-Range': 'bytes 1-128/999' }, message: 'bad Content-Range' },
+  ])('rejects $message without requesting metadata', async ({ headers, message }) => {
+    const f = snapshot();
+    const { client, server, ranges } = setup(f);
+    server.respond = () => new Response(f.header, { status: 206, headers });
+    await expect(client.open()).rejects.toThrow(message);
+    expect(client.state).toBe('error');
+    expect(ranges()).toEqual([[HEADER, null]]);
+  });
+
+  it('never retries a missing world and rejects its queued frame requests', async () => {
+    const { client, server, ranges, sleeps } = setup(snapshot());
+    server.respond = () => new Response(null, { status: 404 });
+    const queued = expect(client.request(0, -2, 3, 0)).rejects.toMatchObject({ status: 404 });
+    await expect(client.open()).rejects.toMatchObject({ status: 404 });
+    await queued;
+    expect(client.state).toBe('missing');
+    expect(client.etag).toBeNull();
+    expect(client.directory).toEqual([]);
+    expect(client.queued).toBe(0);
+    expect(ranges()).toEqual([[HEADER, null]]);
+    expect(sleeps).toEqual([]);
+  });
+
+  it.each([
+    { contentRange: 'bytes 0-0/999', short: false, message: 'unexpected Content-Range' },
+    { contentRange: null, short: true, message: 'short range body' },
+  ])('rejects an invalid frame response: $message', async ({ contentRange, short, message }) => {
+    const f = snapshot();
+    const { client, server, ranges } = setup(f);
+    const target = frameRange(f.entries[0]!);
+    await client.open();
+    server.respond = (call, file) => {
+      if (call.range !== target) return;
+      const good = rangeResponse(call, file);
+      const headers = new Headers(good.headers);
+      if (contentRange !== null) headers.set('Content-Range', contentRange);
+      return new Response(short ? new Uint8Array(1) : f.frames[0]!, { status: 206, headers });
+    };
+    await expect(client.request(0, -2, 3, 0)).rejects.toThrow(message);
+    expect(ranges()).toEqual([...metadataRanges(f), [target, f.etag]]);
+    expect(client.state).toBe('ready');
+  });
+});
+
+describe('VMAP snapshot recovery', () => {
+  it('restarts the handshake after metadata returns 412, with no mixed generations', async () => {
+    const before = snapshot();
+    const after = snapshot(1n, 500);
+    const { client, server, changes, invalidations, ranges } = setup(before);
+    server.respond = (call) => {
+      if (call.match === before.etag && call.range === before.paletteRange) {
+        server.file = after;
+        return new Response(null, { status: 412 });
+      }
+    };
+    await client.open();
+    expect(ranges()).toEqual([...metadataRanges(before), ...metadataRanges(after)]);
+    expect(invalidations).toEqual([1]);
+    expect(changes).toEqual([{ kind: 'reset', superChunks: [], snapshot: 1, etag: after.etag }]);
+    expect(client.header?.generation).toBe(1n);
+    expect(client.directory).toEqual(after.entries);
+  });
+
+  it.each([412, 416])('on frame %i discards old offsets and requeues against a new header', async (status) => {
+    const before = snapshot();
+    const after = snapshot(1n, 1024);
+    const { client, server, calls, changes, invalidations, ranges, sleeps } = setup(before);
+    await client.open();
+    const oldRange = frameRange(before.entries[0]!);
+    const newEntry = after.entries[0]!;
+    const palette = deferred<void>();
+    const newPalette = (c: RangeCall) => c.match === after.etag && c.range === after.paletteRange;
+    server.respond = (call, file) => {
+      if (call.match === before.etag && call.range === oldRange) {
+        server.file = after;
+        return new Response(null, { status });
+      }
+      if (newPalette(call)) return palette.promise.then(() => rangeResponse(call, file));
+    };
+    const pending = client.request(0, -2, 3, 0);
+    await until(() => calls.some(newPalette));
+    // Display owners hear about the full invalidation before the replacement snapshot exists.
+    expect(invalidations).toEqual([2]);
+    expect(changes).toHaveLength(1);
+    expect(client.state).toBe('opening');
+    palette.resolve();
+    await expect(pending).resolves.toMatchObject({ entry: newEntry, etag: after.etag, snapshot: 2 });
+    expect(invalidations).toEqual([2]);
+    expect(ranges()).toEqual([...metadataRanges(before), [oldRange, before.etag], ...metadataRanges(after), [frameRange(newEntry), after.etag]]);
+    expect(changes.at(-1)).toEqual({ kind: 'reset', superChunks: [], snapshot: 2, etag: after.etag });
+    expect(client.stats.stale).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('rechecks a frame 416 under an unchanged ETag without a full invalidation', async () => {
+    const f = snapshot();
+    const { client, server, changes, invalidations, ranges } = setup(f);
+    await client.open();
+    const target = frameRange(f.entries[0]!);
+    server.respond = (call) => call.range === target ? new Response(null, { status: 416 }) : undefined;
+    await expect(client.request(0, -2, 3, 0)).rejects.toMatchObject({ status: 416 });
+    expect(invalidations).toEqual([]);
+    expect(changes.at(-1)).toEqual({ kind: 'partial', superChunks: [], snapshot: 2, etag: f.etag });
+    // The rejected range is never sent again under the same ETag.
+    expect(ranges()).toEqual([...metadataRanges(f), [target, f.etag], ...metadataRanges(f)]);
+    expect(client.state).toBe('ready');
+  });
+
+  it('announces a reset before its IO and stays invalidated when the rebuild fails', async () => {
+    const f = snapshot();
+    const { client, server, changes, invalidations } = setup(f, { retries: 0 });
+    await client.open();
+    server.respond = () => new Response(null, { status: 503 });
+    const rebuilding = client.open('reset');
+    expect(invalidations).toEqual([2]); // synchronous: no header has been read yet
+    expect(client.etag).toBeNull();
+    await expect(rebuilding).rejects.toMatchObject({ status: 503 });
+    expect(client.state).toBe('error');
+    expect(client.lastError).toMatchObject({ status: 503 });
+    expect(changes).toHaveLength(1); // no snapshot event: nothing may be adopted
+    await expect(client.request(0, -2, 3, 0)).rejects.toMatchObject({ status: 503 });
+    // A later partial update cannot be classified against nothing: it rebuilds and is announced.
+    server.respond = undefined;
+    const retry = client.mapUpdated(f.etag, [[-2, 3]]);
+    expect(invalidations).toEqual([2, 3]);
+    await retry;
+    expect(changes.at(-1)).toEqual({ kind: 'reset', superChunks: [], snapshot: 3, etag: f.etag });
+  });
+
+  it('retries a network error and a 503 with the same Range and If-Match', async () => {
+    const f = snapshot();
+    const { client, server, ranges, sleeps } = setup(f, { retries: 2 });
+    const target = frameRange(f.entries[0]!);
+    await client.open();
+    let attempts = 0;
+    server.respond = (call) => {
+      if (call.range !== target) return;
+      if (++attempts === 1) throw new TypeError('connection reset');
+      if (attempts === 2) return new Response(null, { status: 503, headers: { 'Retry-After': '5' } });
+    };
+    await expect(client.request(0, -2, 3, 0)).resolves.toMatchObject({ etag: f.etag, snapshot: 1 });
+    expect(ranges()).toEqual([...metadataRanges(f), ...Array.from({ length: 3 }, () => [target, f.etag])]);
+    expect(sleeps).toEqual([800, 5000]);
+  });
+
+  it('limits transient retries instead of silently discarding a readable snapshot', async () => {
+    const f = snapshot();
+    const { client, server, ranges, sleeps } = setup(f, { retries: 1 });
+    const target = frameRange(f.entries[0]!);
+    await client.open();
+    server.respond = () => new Response(null, { status: 503 });
+    await expect(client.request(0, -2, 3, 0)).rejects.toMatchObject({ status: 503 });
+    expect(ranges()).toEqual([...metadataRanges(f), [target, f.etag], [target, f.etag]]);
+    expect(sleeps).toEqual([1000]);
+    expect(client.state).toBe('ready');
+    expect(client.etag).toBe(f.etag);
+  });
+
+  it('distinguishes partial updates from compact, which forces an unconditional header read', async () => {
+    const before = snapshot();
+    const after = snapshot(1n, 256);
+    const compact = snapshot(2n);
+    const { client, server, changes, invalidations, ranges } = setup(before);
+    await client.open();
+    await client.mapUpdated(before.etag, [[-2, 3]]);
+    expect(ranges()).toEqual([...metadataRanges(before), ...metadataRanges(before)]);
+    server.file = after;
+    await client.mapUpdated(after.etag, [[-2, 3]]);
+    expect(invalidations).toEqual([]); // partial updates keep unrelated meshes
+    server.file = compact;
+    const reopening = client.mapUpdated(compact.etag, []);
+    expect(client.directory).toEqual([]);
+    expect(client.etag).toBeNull();
+    expect(invalidations).toEqual([4]); // compact: announced before the new header arrives
+    await reopening;
+    expect(invalidations).toEqual([4]);
+    expect(changes).toEqual([
+      { kind: 'open', superChunks: [], snapshot: 1, etag: before.etag },
+      { kind: 'partial', superChunks: [[-2, 3]], snapshot: 2, etag: before.etag },
+      { kind: 'partial', superChunks: [[-2, 3]], snapshot: 3, etag: after.etag },
+      { kind: 'reset', superChunks: [], snapshot: 4, etag: compact.etag },
+    ]);
+    expect(client.directory).toEqual(compact.entries);
+    expect(ranges()).toEqual([...metadataRanges(before), ...metadataRanges(before), ...metadataRanges(after), ...metadataRanges(compact)]);
+  });
+});
+
+describe('VMAP frame queue', () => {
+  it('honors bounded concurrency, priority changes and duplicate-key coalescing', async () => {
+    const f = snapshot();
+    const { client, server, ranges } = setup(f, { concurrency: 1 });
+    const gate = deferred<Response>();
+    await client.open();
+    const [range0, range1, range2, range3] = f.entries.map(frameRange);
+    server.respond = (call) => call.range === range0 ? gate.promise : undefined;
+    const first = client.request(0, -2, 3, 0);
+    const second = client.request(1, -2, 3, 10);
+    const third = client.request(2, -2, 3, 20);
+    const thirdDuplicate = client.request(2, -2, 3, 5);
+    const fourth = client.request(3, -2, 3, 100);
+    client.setPriority(3, -2, 3, 1);
+    expect(client.inFlight).toBe(1);
+    expect(client.queued).toBe(3);
+    expect(ranges().slice(3)).toEqual([[range0, f.etag]]);
+    gate.resolve(rangeResponse({ url: URL, range: range0!, match: f.etag, cache: undefined, signal: undefined }, f));
+    const [, , data, duplicate] = await Promise.all([first, second, third, thirdDuplicate, fourth]);
+    expect(duplicate).toBe(data);
+    expect(ranges().slice(3)).toEqual([range0, range3, range2, range1].map((range) => [range, f.etag]));
+  });
+
+  it('cancels queued keys without fetching them and aborts started ones', async () => {
+    const f = snapshot();
+    const { client, server, calls, ranges } = setup(f, { concurrency: 1 });
+    const gate = deferred<Response>();
+    await client.open();
+    const startedRange = frameRange(f.entries[0]!);
+    server.respond = (call) => {
+      if (call.range !== startedRange) return;
+      call.signal?.addEventListener('abort', () => gate.reject(new Error('fetch aborted')), { once: true });
+      return gate.promise;
+    };
+    const started = expect(client.request(0, -2, 3, 0)).rejects.toBeInstanceOf(CancelledError);
+    const queued = expect(client.request(1, -2, 3, 1)).rejects.toBeInstanceOf(CancelledError);
+    const duplicate = expect(client.request(1, -2, 3, 1)).rejects.toBeInstanceOf(CancelledError);
+    client.cancel(1, -2, 3);
+    await Promise.all([queued, duplicate]);
+    const signal = calls.at(-1)?.signal;
+    expect(signal?.aborted).toBe(false);
+    client.cancel(0, -2, 3);
+    await started;
+    expect(signal?.aborted).toBe(true);
+    // The aborted fetch releases its concurrency slot and does not block another key.
+    const nextRange = frameRange(f.entries[2]!);
+    await expect(client.request(2, -2, 3, 0)).resolves.toMatchObject({ snapshot: 1 });
+    expect(ranges().slice(3)).toEqual([[startedRange, f.etag], [nextRange, f.etag]]);
+  });
+});

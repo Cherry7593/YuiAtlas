@@ -1,0 +1,115 @@
+/** Wire types of docs/http-api-v1.md and small JSON helpers. */
+
+export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface WorldMeta {
+  id: string;
+  displayName: string;
+  dimension: 'overworld' | 'nether' | 'end';
+  spawn: [number, number, number];
+  etag: string;
+  generation: number;
+  superChunkCount: number;
+  fileSize: number;
+  updatedAt: number;
+}
+
+export interface Meta {
+  version: string;
+  serverName: string;
+  resourcesHash: string;
+  onlinePlayers: number;
+  timeMs: number;
+  worlds: WorldMeta[];
+}
+
+export interface Player {
+  uuid: string;
+  name: string;
+  world: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+}
+
+export interface Marker {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface WorldState {
+  time: number;
+  raining: boolean;
+  thundering: boolean;
+}
+
+export type LiveMessage =
+  | { type: 'snapshot'; version: string; players: Player[]; worlds: Record<string, WorldState>; markers: Record<string, Marker[]> }
+  | { type: 'players'; players: Player[] }
+  | ({ type: 'world_state'; world: string } & WorldState)
+  | { type: 'map_updated'; world: string; etag: string; generation: number; superChunks: [number, number][] }
+  | { type: 'markers_updated'; world: string; markers: Marker[] };
+
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+/** Resolves an API path against the page base (works behind sub-path reverse proxies). */
+export function apiUrl(base: string, path: string): string {
+  return new URL(path.replace(/^\//, ''), base).toString();
+}
+
+/** Path-segment encoding for world ids (docs §1). */
+export function worldPath(world: string): string {
+  return encodeURIComponent(world);
+}
+
+export async function getJson<T>(fetchFn: FetchFn, url: string, init?: RequestInit): Promise<T> {
+  const r = await fetchFn(url, { cache: 'no-cache', ...init });
+  if (!r.ok) throw new HttpError(r.status, `${r.status} ${url}`);
+  return (await r.json()) as T;
+}
+
+export class Api {
+  constructor(readonly base: string, readonly fetchFn: FetchFn) {}
+
+  meta(): Promise<Meta> {
+    return getJson<Meta>(this.fetchFn, apiUrl(this.base, 'api/v1/meta'));
+  }
+
+  markers(world: string): Promise<Marker[]> {
+    return getJson<Marker[]>(this.fetchFn, apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/markers`));
+  }
+
+  players(): Promise<Player[]> {
+    return getJson<Player[]>(this.fetchFn, apiUrl(this.base, 'api/v1/players'));
+  }
+
+  /** The query is a cache hint; only the response ETag identifies the returned body. */
+  async baked(hash: string): Promise<{ hash: string; json: unknown }> {
+    const url = apiUrl(this.base, `api/v1/resources/baked.json${hash ? `?v=${encodeURIComponent(hash)}` : ''}`);
+    const r = await this.fetchFn(url, { cache: hash ? 'default' : 'no-cache' });
+    if (!r.ok) throw new HttpError(r.status, `${r.status} baked.json`);
+    const tag = r.headers.get('ETag');
+    if (!tag || !/^"[^"\r\n]+"$/.test(tag)) throw new HttpError(r.status, 'missing baked resource ETag');
+    return { hash: tag.slice(1, -1), json: await r.json() };
+  }
+
+  mapUrl(world: string): string {
+    return apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/map.vmap`);
+  }
+
+  liveUrl(): string {
+    const u = new URL('ws/v1/live', this.base);
+    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    return u.toString();
+  }
+}
