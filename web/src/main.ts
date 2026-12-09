@@ -186,7 +186,7 @@ async function start() {
       canvas.dataset.shadowPasses = String(s.shadowPasses); canvas.dataset.chunks = String(s.chunks);
       canvas.dataset.macroChunks = String(s.macroChunks);
     }
-    hud.update(dt, fps, { macro: stream?.macroCount ?? 0, detail: stream?.detailCount ?? 0 }, p => renderer.project(p));
+    hud.update(dt, fps, stream?.hudStats ?? { macro: 0, detail: 0 }, p => renderer.project(p));
     if (world && now - lastLink > 750) {
       lastLink = now;
       const url = buildDeepLink(base, world.id, ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()));

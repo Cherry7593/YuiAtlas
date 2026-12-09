@@ -302,9 +302,14 @@ describe('dual-layer rendering', () => {
 });
 
 describe('status line', () => {
-  it('shows macro tiles, and detail superchunks only while some are displayed', () => {
-    expect(statsText(59.6, 12, 0)).toBe('60 FPS · 12 大块');
-    expect(statsText(120, 9, 25)).toBe('120 FPS · 9 大块 · 25 高清');
-    for (const s of [statsText(60, 1, 0), statsText(60, 1, 2)]) expect(s).not.toMatch(/[。()]/);
+  it('shows render mode (大块 vs 精细 + LOD), counts, and view distance without punctuation clutter', () => {
+    expect(statsText(59.6, 12, 0, { macroLod: 2, distance: 860 })).toBe('60 FPS · 大块 LOD2 · 12 大块 · 视距 860');
+    expect(statsText(120, 9, 25, { detailLod: 0, macroLod: 2, distance: 180.4 })).toBe('120 FPS · 精细 LOD0 · 25 精细 / 9 大块 · 视距 180');
+    expect(statsText(90, 12, 0, { detailWanted: 4, macroLod: 2, distance: 340 })).toBe('90 FPS · 大块 LOD2 加载精细中 · 12 大块 · 视距 340');
+    expect(statsText(60, 12, 0)).toBe('60 FPS · 大块 · 12 大块');
+    for (const s of [
+      statsText(60, 1, 0, { macroLod: 4, distance: 2600 }),
+      statsText(60, 1, 2, { detailLod: 1, distance: 280 }),
+    ]) expect(s).not.toMatch(/[。()]/);
   });
 });

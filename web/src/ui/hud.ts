@@ -203,15 +203,27 @@ export class Hud {
     if (m !== 'fly' && document.pointerLockElement === this.canvas) document.exitPointerLock();
   }
 
-  update(dt: number, fps: number, loaded: { macro: number; detail: number }, project: (p: Vec3) => [number, number] | null): void {
+  update(
+    dt: number,
+    fps: number,
+    loaded: { macro: number; detail: number; detailWanted?: number; detailLod?: number | null; macroLod?: number | null },
+    project: (p: Vec3) => [number, number] | null,
+  ): void {
     this.syncMode(); this.input.update(dt);
     const focus = this.camera.focus();
     this.places.project(focus, project, this.camera.yaw);
     const now = performance.now();
     if (now - this.statsAt >= 140) {
       this.statsAt = now;
+      const eye = this.camera.eye();
+      const refY = this.camera.mode === 'fly' ? Math.min(eye[1], 64) : this.camera.target[1];
+      const height = Math.max(0, Math.round(eye[1] - refY));
+      const distance = this.camera.mode === 'fly' ? null : this.camera.distance;
       const [x, y, z] = (this.camera.mode === 'fly' ? this.camera.flyPos : focus).map(Math.floor);
-      const coords = `X ${x}  Y ${y}  Z ${z}`, stats = statsText(fps, loaded.macro, loaded.detail);
+      const coords = `X ${x}  Y ${y}  Z ${z} · 镜头高 ${height}`;
+      const stats = statsText(fps, loaded.macro, loaded.detail, {
+        detailWanted: loaded.detailWanted, detailLod: loaded.detailLod, macroLod: loaded.macroLod, distance,
+      });
       if (this.coords.textContent !== coords) this.coords.textContent = coords;
       if (this.stats.textContent !== stats) this.stats.textContent = stats;
       this.needle.style.transform = `rotate(${-this.camera.yaw}rad)`;
@@ -219,8 +231,23 @@ export class Hud {
   }
 }
 
-/** Status line: `{fps} FPS · {n} 大块`, plus ` · {m} 高清` while detail superchunks are displayed. */
-export function statsText(fps: number, macro: number, detail: number): string {
-  const base = `${Math.round(fps)} FPS · ${macro} 大块`;
-  return detail > 0 ? `${base} · ${detail} 高清` : base;
+export interface StatsMeta {
+  detailWanted?: number;
+  detailLod?: number | null;
+  macroLod?: number | null;
+  distance?: number | null;
+}
+
+/** Status line: FPS, current render mode (大块 / 精细 + finest LOD), counts, and orbit view distance. */
+export function statsText(fps: number, macro: number, detail: number, meta?: StatsMeta): string {
+  const lod = (n: number | null | undefined) => (n !== null && n !== undefined ? ` LOD${n}` : '');
+  const mode = detail > 0
+    ? `精细${lod(meta?.detailLod)}`
+    : (meta?.detailWanted ?? 0) > 0
+      ? `大块${lod(meta?.macroLod)} 加载精细中`
+      : `大块${lod(meta?.macroLod)}`;
+  const counts = detail > 0 ? `${detail} 精细 / ${macro} 大块` : `${macro} 大块`;
+  const parts = [`${Math.round(fps)} FPS`, mode, counts];
+  if (meta?.distance !== null && meta?.distance !== undefined) parts.push(`视距 ${Math.round(meta.distance)}`);
+  return parts.join(' · ');
 }

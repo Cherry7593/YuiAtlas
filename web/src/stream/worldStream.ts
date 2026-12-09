@@ -315,9 +315,33 @@ export class WorldStream {
     return this.macroShown.size + this.countShownSingles(lod => lod >= this.detailRanges.length);
   }
 
-  /** LOD0 / LOD1 superchunks on screen (HUD «高清»). */
+  /** LOD0 / LOD1 superchunks on screen (HUD «精细»). */
   get detailCount(): number {
     return this.countShownSingles(lod => lod < this.detailRanges.length);
+  }
+
+  /** Summary for the HUD: counts, wanted detail count, and finest displayed detail/macro LOD. */
+  get hudStats(): { macro: number; detail: number; detailWanted: number; detailLod: number | null; macroLod: number | null } {
+    const bands = this.detailRanges.length;
+    let detail = 0, singleMacro = 0;
+    let detailLod: number | null = null, macroLod: number | null = null;
+    for (const [coord, r] of this.residents) {
+      if (!this.visible.has(this.prefix + coord)) continue;
+      if (r.lod < bands) {
+        detail++;
+        if (detailLod === null || r.lod < detailLod) detailLod = r.lod;
+      } else {
+        singleMacro++;
+        if (macroLod === null || r.lod < macroLod) macroLod = r.lod;
+      }
+    }
+    for (const k of this.macroShown) {
+      const r = this.macroResidents.get(k);
+      if (r && (macroLod === null || r.lod < macroLod)) macroLod = r.lod;
+    }
+    let detailWanted = 0;
+    for (const w of this.wants.values()) if (w.lod < bands) detailWanted++;
+    return { macro: this.macroShown.size + singleMacro, detail, detailWanted, detailLod, macroLod };
   }
 
   private countShownSingles(test: (lod: number) => boolean): number {
