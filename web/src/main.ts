@@ -1,7 +1,7 @@
 import { Api, type WorldMeta } from './net/api';
 import { LiveSocket } from './net/liveSocket';
 import { CancelledError, VmapClient } from './net/vmapClient';
-import { Camera } from './render/camera';
+import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer } from './render/renderer';
 import type { BakedJson } from './resources/baked';
 import { WorldStream } from './stream/worldStream';
@@ -68,7 +68,9 @@ async function start() {
     message = ''; syncLive(); notices();
     const useLink = initial && (!link.world || link.world === world.id);
     const [x, y, z] = world.spawn;
-    camera.jumpTo(useLink ? [link.x ?? x, link.y ?? y, link.z ?? z] : world.spawn, 140);
+    const linked = useLink && (link.x !== null || link.z !== null);
+    // Open high above the spawn (light far LODs fill the view at once); deep links open closer.
+    camera.jumpTo(useLink ? [link.x ?? x, link.y ?? y, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
     const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn);
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
@@ -128,7 +130,7 @@ async function start() {
   live.start();
   // Resource-pack replacements don't necessarily publish a new map frame.
   timer = window.setInterval(scheduleMeta, 30_000);
-  let last = performance.now(), fps = 60, lastLink = 0;
+  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0;
   const empty = new Set<string>();
   const tick = (now: number) => {
     if (stopped) return;
@@ -136,7 +138,14 @@ async function start() {
     fps += (1 / dt - fps) * 0.06;
     camera.update(now); stream?.update(camera, now);
     const env = world && live.worlds.get(world.id);
-    renderer.draw(camera, { time: hud.time ?? env?.time ?? 6000, dimension: world?.dimension ?? 'overworld', shadows: hud.shadows, raining: env?.raining ?? false }, stream?.visible ?? empty);
+    renderer.draw(camera, { time: hud.time ?? env?.time ?? 6000, dimension: world?.dimension ?? 'overworld', shadows: hud.shadows, raining: env?.raining ?? false, quality: hud.quality }, stream?.visible ?? empty);
+    if (now - lastStats > 500) {
+      // Diagnostics for headless checks and bug reports (draw calls, triangles, shadow cache misses).
+      lastStats = now;
+      const s = renderer.stats;
+      canvas.dataset.drawCalls = String(s.drawCalls); canvas.dataset.triangles = String(s.triangles);
+      canvas.dataset.shadowPasses = String(s.shadowPasses); canvas.dataset.chunks = String(s.chunks);
+    }
     hud.update(dt, fps, stream?.loaded ?? 0, p => renderer.project(p));
     if (world && now - lastLink > 750) {
       lastLink = now;

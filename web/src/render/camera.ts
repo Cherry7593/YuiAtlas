@@ -1,8 +1,12 @@
 /**
- * Dual-mode camera (orbit / free-fly) plus a top-down preset, with eased fly-to animations.
+ * Dual-mode camera (orbit / free-fly) plus a top-down preset.
+ *
+ * Orbit and top views are damped BlueMap-style: input edits a goal pose (`goal`) and `update()` eases the
+ * rendered pose toward it with frame-rate independent exponential smoothing (`1 - exp(-k·dt)`). A released
+ * drag keeps a decaying velocity (inertia). Long hops use an eased fly-to animation.
  * World positions are kept in float64 on the CPU; rendering is camera-relative.
  */
-import { clamp, type Vec3 } from './math';
+import { clamp, cross, type Vec3 } from './math';
 
 export type ViewMode = 'orbit' | 'top' | 'fly';
 
@@ -18,23 +22,54 @@ const DEG = Math.PI / 180;
 export const PITCH_MIN = -89.5 * DEG;
 export const PITCH_MAX = 89.5 * DEG;
 const TOP_PITCH = -89.4 * DEG;
+/** Opening view: high above the spawn so the light far LODs fill the whole landscape at once. */
+export const START_DISTANCE = 480;
+export const START_PITCH = -52 * DEG;
+export const MIN_DISTANCE = 6;
+export const MAX_DISTANCE = 4000;
+/** Smoothing rates (1/s): position + zoom, angles. */
+const K_MOVE = 13;
+const K_TURN = 16;
+/** Inertia decay rate (1/s) after a released drag. */
+const K_FLING = 4.2;
+const SETTLED = 1e-4;
 
 function easeInOut(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 }
 
+/**
+ * Pitch the orbit camera settles to at a distance while the player has not set one by hand: close views
+ * flatten toward building facades, far views tilt up to overlook the map. -52° at the 480-block start.
+ */
+export function autoPitch(distance: number): number {
+  const t = clamp((Math.log(Math.max(1, distance)) - Math.log(30)) / (Math.log(1200) - Math.log(30)), 0, 1);
+  return (-22 - 40 * t) * DEG;
+}
+
+const wrap = (a: number) => a - 2 * Math.PI * Math.round(a / (2 * Math.PI));
+
 export class Camera {
   mode: ViewMode = 'orbit';
   target: Vec3 = [0, 64, 0];
   yaw = 35 * DEG;
-  pitch = -38 * DEG;
-  distance = 180;
+  pitch = START_PITCH;
+  distance = START_DISTANCE;
   fov = 55 * DEG;
   flyPos: Vec3 = [0, 100, 0];
   near = 0.5;
   far = 6000;
+  /** Pose the damped orbit/top view is easing toward. */
+  readonly goal: { target: Vec3; yaw: number; pitch: number; distance: number } = {
+    target: [0, 64, 0], yaw: 35 * DEG, pitch: START_PITCH, distance: START_DISTANCE,
+  };
+  /** Zoom adapts the pitch (see `autoPitch`) until the player tilts by hand. */
+  pitchFollowsZoom = true;
+  private velocity: Vec3 = [0, 0, 0];
+  private yawVelocity = 0;
+  private lastUpdate = -1;
   private anim: { from: Pose; to: Pose; t0: number; dur: number } | null = null;
-  private orbitPose: { pitch: number; fov: number } = { pitch: -38 * DEG, fov: 55 * DEG };
+  private orbitPose: { pitch: number; fov: number } = { pitch: START_PITCH, fov: 55 * DEG };
 
   /** Unit look direction. yaw 0 looks toward -Z (north), positive yaw turns toward +X... (clockwise from above). */
   forward(): Vec3 {
@@ -64,6 +99,25 @@ export class Camera {
     return this.anim !== null;
   }
 
+  /** True while the damped pose, inertia or an animation is still moving. */
+  get moving(): boolean {
+    if (this.anim) return true;
+    const g = this.goal;
+    return Math.abs(g.distance - this.distance) > SETTLED * this.distance || Math.abs(wrap(g.yaw - this.yaw)) > SETTLED ||
+      Math.abs(g.pitch - this.pitch) > SETTLED || Math.hypot(g.target[0] - this.target[0], g.target[1] - this.target[1], g.target[2] - this.target[2]) > SETTLED ||
+      Math.hypot(...this.velocity) > 0.01 || Math.abs(this.yawVelocity) > 1e-4;
+  }
+
+  /** Make the goal equal the rendered pose (after direct assignments) and stop any inertia. */
+  settle(): void {
+    this.goal.target = [...this.target];
+    this.goal.yaw = this.yaw;
+    this.goal.pitch = this.pitch;
+    this.goal.distance = this.distance;
+    this.velocity = [0, 0, 0];
+    this.yawVelocity = 0;
+  }
+
   private pose(): Pose {
     return { target: [...this.target], yaw: this.yaw, pitch: this.pitch, distance: this.distance, fov: this.fov };
   }
@@ -73,6 +127,8 @@ export class Camera {
     let yaw = to.yaw ?? from.yaw;
     while (yaw - from.yaw > Math.PI) yaw -= 2 * Math.PI;
     while (yaw - from.yaw < -Math.PI) yaw += 2 * Math.PI;
+    this.velocity = [0, 0, 0];
+    this.yawVelocity = 0;
     this.anim = {
       from,
       to: { target: to.target ?? from.target, yaw, pitch: to.pitch ?? from.pitch, distance: to.distance ?? from.distance, fov: to.fov ?? from.fov },
@@ -81,55 +137,98 @@ export class Camera {
     };
   }
 
+  /** Stops an animation where it is; the damped pose continues from there. */
   cancelAnimation(): void {
+    if (!this.anim) return;
     this.anim = null;
+    this.settle();
   }
 
-  /** Advances animations; returns true while moving. */
+  /** Advances animations, damping and inertia; returns true while moving. */
   update(now: number): boolean {
-    if (!this.anim) return false;
-    const { from, to, t0, dur } = this.anim;
-    const t = clamp((now - t0) / dur, 0, 1);
-    const e = easeInOut(t);
-    // fly-to arcs slightly outward for long hops
-    const hop = Math.hypot(to.target[0] - from.target[0], to.target[2] - from.target[2]);
-    const lift = Math.sin(Math.PI * e) * Math.min(400, hop * 0.35);
-    for (let i = 0; i < 3; i++) this.target[i] = from.target[i]! + (to.target[i]! - from.target[i]!) * e;
-    this.yaw = from.yaw + (to.yaw - from.yaw) * e;
-    this.pitch = from.pitch + (to.pitch - from.pitch) * e;
-    this.distance = from.distance + (to.distance - from.distance) * e + lift;
-    this.fov = from.fov + (to.fov - from.fov) * e;
-    if (t >= 1) this.anim = null;
-    return true;
+    const dt = this.lastUpdate < 0 ? 1 / 60 : clamp((now - this.lastUpdate) / 1000, 0, 0.1);
+    this.lastUpdate = now;
+    if (this.anim) {
+      const { from, to, t0, dur } = this.anim;
+      const t = clamp((now - t0) / dur, 0, 1);
+      const e = easeInOut(t);
+      // fly-to arcs slightly outward for long hops
+      const hop = Math.hypot(to.target[0] - from.target[0], to.target[2] - from.target[2]);
+      const lift = Math.sin(Math.PI * e) * Math.min(400, hop * 0.35);
+      for (let i = 0; i < 3; i++) this.target[i] = from.target[i]! + (to.target[i]! - from.target[i]!) * e;
+      this.yaw = from.yaw + (to.yaw - from.yaw) * e;
+      this.pitch = from.pitch + (to.pitch - from.pitch) * e;
+      this.distance = from.distance + (to.distance - from.distance) * e + lift;
+      this.fov = from.fov + (to.fov - from.fov) * e;
+      if (t >= 1) this.anim = null;
+      this.settle();
+      return true;
+    }
+    if (this.mode === 'fly') return false;
+    const g = this.goal;
+    // inertia keeps gliding the goal after a released drag
+    const decay = Math.exp(-K_FLING * dt);
+    if (Math.hypot(...this.velocity) > 0.01) {
+      for (let i = 0; i < 3; i++) g.target[i]! += this.velocity[i]! * dt;
+      for (let i = 0; i < 3; i++) this.velocity[i]! *= decay;
+    } else this.velocity = [0, 0, 0];
+    if (Math.abs(this.yawVelocity) > 1e-4) {
+      g.yaw += this.yawVelocity * dt;
+      this.yawVelocity *= decay;
+    } else this.yawVelocity = 0;
+    const move = 1 - Math.exp(-K_MOVE * dt), turn = 1 - Math.exp(-K_TURN * dt);
+    const was = this.moving;
+    for (let i = 0; i < 3; i++) this.target[i]! += (g.target[i]! - this.target[i]!) * move;
+    // ease the distance in log space: zooming feels even at every scale
+    this.distance = Math.exp(Math.log(this.distance) + (Math.log(g.distance) - Math.log(this.distance)) * move);
+    this.yaw += wrap(g.yaw - this.yaw) * turn;
+    this.pitch += (g.pitch - this.pitch) * turn;
+    if (!this.moving) {
+      // snap the last fraction so a settled camera is exactly still (no endless sub-pixel replans)
+      this.target = [...g.target]; this.distance = g.distance; this.yaw = g.yaw; this.pitch = g.pitch;
+    }
+    return was;
   }
 
   /** Smoothly focus a world point. */
-  flyTo(p: Vec3, distance = Math.min(this.distance, 140)): void {
+  flyTo(p: Vec3, distance = Math.min(this.distance, 140), topMin = 220): void {
     if (this.mode === 'fly') this.setMode('orbit');
-    this.animateTo({ target: p, distance: this.mode === 'top' ? Math.max(distance, 220) : distance });
+    const d = this.mode === 'top' ? Math.max(distance, topMin) : distance;
+    const pitch = this.mode === 'orbit' && this.pitchFollowsZoom ? autoPitch(d) : undefined;
+    this.animateTo({ target: [...p], distance: d, pitch });
+  }
+
+  /** Double-click focus: fly to a point and move closer (0.45× the distance, at most 120 blocks away, never farther). */
+  focusOn(p: Vec3): void {
+    const d = Math.min(this.distance, clamp(this.distance * 0.45, 24, 120));
+    this.flyTo(p, d, Math.min(40, this.distance));
   }
 
   jumpTo(p: Vec3, distance = this.distance): void {
     this.anim = null;
     this.target = [...p];
     this.distance = distance;
+    if (this.mode === 'orbit' && this.pitchFollowsZoom) this.pitch = autoPitch(distance);
     if (this.mode === 'fly') this.flyPos = [...p];
+    this.settle();
   }
 
   setMode(mode: ViewMode): void {
     if (mode === this.mode) return;
     const prev = this.mode;
+    this.anim = null;
+    this.settle();
     if (prev === 'fly') {
       // resume orbiting around a point ahead of the flying camera
       const f = this.forward();
       const d = 60;
       this.target = [this.flyPos[0] + f[0] * d, this.flyPos[1] + f[1] * d, this.flyPos[2] + f[2] * d];
       this.distance = d;
+      this.settle();
     }
     if (prev === 'orbit') this.orbitPose = { pitch: this.pitch, fov: this.fov };
     this.mode = mode;
     if (mode === 'fly') {
-      this.anim = null;
       this.flyPos = this.eyeFor(prev);
       this.fov = 70 * DEG;
       if (this.pitch < -60 * DEG) this.pitch = -35 * DEG;
@@ -149,39 +248,88 @@ export class Camera {
     return e;
   }
 
+  /** Pointer-driven turn in pixels. Orbit/top are damped; fly looks immediately. */
   rotate(dx: number, dy: number): void {
-    this.anim = null;
-    this.yaw += dx * 0.005;
-    if (this.mode !== 'top') this.pitch = clamp(this.pitch - dy * 0.005, PITCH_MIN, this.mode === 'fly' ? PITCH_MAX : -2 * DEG);
+    this.cancelAnimation();
+    this.yawVelocity = 0;
+    if (this.mode === 'fly') {
+      this.yaw += dx * 0.005;
+      this.pitch = clamp(this.pitch - dy * 0.005, PITCH_MIN, PITCH_MAX);
+      this.settle();
+      return;
+    }
+    this.goal.yaw += dx * 0.005;
+    if (this.mode !== 'top' && dy !== 0) {
+      this.goal.pitch = clamp(this.goal.pitch - dy * 0.005, PITCH_MIN, -2 * DEG);
+      this.pitchFollowsZoom = false;
+    }
   }
 
-  /** Pans the orbit target by screen-space pixels. */
+  /** Pans the orbit target by screen-space pixels (keyboard, fallback). */
   pan(dx: number, dy: number, viewportH: number): void {
-    this.anim = null;
-    const scale = (2 * this.distance * Math.tan(this.fov / 2)) / Math.max(1, viewportH);
+    this.cancelAnimation();
+    const scale = (2 * this.goal.distance * Math.tan(this.fov / 2)) / Math.max(1, viewportH);
     const r = this.right();
     // ground-plane forward (top view uses the camera's up vector projection)
     const fx = Math.sin(this.yaw);
     const fz = -Math.cos(this.yaw);
-    this.target[0] += (-dx * r[0] + dy * fx) * scale;
-    this.target[2] += (-dx * r[2] + dy * fz) * scale;
+    this.goal.target[0] += (-dx * r[0] + dy * fx) * scale;
+    this.goal.target[2] += (-dx * r[2] + dy * fz) * scale;
+  }
+
+  /** Moves the target by a world-space delta. `immediate` keeps a dragged ground point glued to the cursor. */
+  panBy(dx: number, dz: number, immediate = false): void {
+    this.cancelAnimation();
+    this.velocity = [0, 0, 0];
+    this.goal.target[0] += dx;
+    this.goal.target[2] += dz;
+    if (immediate) { this.target[0] += dx; this.target[2] += dz; }
+  }
+
+  /** Releases a drag with a world-space velocity (blocks/s) and/or a yaw velocity (rad/s). */
+  fling(vx: number, vz: number, yawRate = 0): void {
+    if (this.mode === 'fly') return;
+    const cap = Math.max(200, this.goal.distance * 6);
+    const speed = Math.hypot(vx, vz);
+    const k = speed > cap ? cap / speed : 1;
+    this.velocity = [vx * k, 0, vz * k];
+    this.yawVelocity = clamp(yawRate, -6, 6);
   }
 
   /** Zoom by factor toward a world point (null → orbit target). */
   zoom(factor: number, toward: Vec3 | null): void {
-    this.anim = null;
+    this.cancelAnimation();
     if (this.mode === 'fly') {
       const f = this.forward();
       const step = (1 - factor) * 60;
       for (let i = 0; i < 3; i++) this.flyPos[i]! += f[i]! * step;
       return;
     }
-    const next = clamp(this.distance * factor, 6, 4000);
-    const k = 1 - next / this.distance;
+    const g = this.goal;
+    const next = clamp(g.distance * factor, MIN_DISTANCE, MAX_DISTANCE);
+    const k = 1 - next / g.distance;
     if (toward) {
-      for (let i = 0; i < 3; i++) this.target[i]! += (toward[i]! - this.target[i]!) * k;
+      for (let i = 0; i < 3; i++) g.target[i]! += (toward[i]! - g.target[i]!) * k;
     }
-    this.distance = next;
+    g.distance = next;
+    if (this.mode === 'orbit' && this.pitchFollowsZoom) g.pitch = autoPitch(next);
+  }
+
+  /**
+   * World point on the horizontal plane through the orbit target under a viewport position (pixels from
+   * the viewport centre, +y down). Null near or above the horizon.
+   */
+  groundPoint(px: number, py: number, viewportH: number): Vec3 | null {
+    const scale = 2 * Math.tan(this.fov / 2) / Math.max(1, viewportH);
+    const u = px * scale, v = -py * scale;
+    const f = this.forward(), r = this.right(), up = cross(r, f), eye = this.eye();
+    const plane = this.mode === 'fly' ? Math.min(eye[1] - 1, 64) : this.target[1];
+    const dir: Vec3 = [f[0] + r[0] * u + up[0] * v, f[1] + r[1] * u + up[1] * v, f[2] + r[2] * u + up[2] * v];
+    if (dir[1] > -1e-4) return null;
+    const t = (plane - eye[1]) / dir[1];
+    const reach = Math.max(this.distance, 60) * 6;
+    if (!(t > 0) || t * Math.hypot(...dir) > reach) return null;
+    return [eye[0] + t * dir[0], plane, eye[2] + t * dir[2]];
   }
 
   /** Free-fly translation in camera space (blocks). */

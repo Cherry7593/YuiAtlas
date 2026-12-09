@@ -1,6 +1,7 @@
 import type { WorldMeta, Player, Marker } from '../net/api';
 import type { LiveStatus } from '../net/liveSocket';
 import type { Camera, ViewMode } from '../render/camera';
+import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
 import { MapInput } from './input';
 import { Places } from './places';
@@ -12,6 +13,8 @@ const PANEL_LABEL = { open: '隐藏面板', closed: '展开面板' } as const;
 const COPY_LABEL = '复制坐标链接', COPIED_LABEL = '已复制链接';
 const FOLLOW_LABEL = '跟随服务器';
 const HINT_KEY = 'yuiatlas.hint.dismissed';
+const QUALITY_KEY = 'yuiatlas.quality';
+const HINTS = { map: '左键平移 · 右键旋转 · 滚轮拉近 · 双击聚焦', fly: '左键转向 · WASD 飞行 · 空格上升 · Shift 下降' } as const;
 const compact = () => window.matchMedia('(max-width: 760px)').matches;
 
 function byId<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -30,11 +33,16 @@ function hintDismissed(): boolean {
 function rememberHint(): void {
   try { localStorage.setItem(HINT_KEY, '1'); } catch { /* private mode: dismiss for this visit only */ }
 }
+function savedQuality(): Quality {
+  try { return localStorage.getItem(QUALITY_KEY) === 'fast' ? 'fast' : 'fancy'; } catch { return 'fancy'; }
+}
 
 export class Hud {
   /** Manual light time in Minecraft ticks, or null to follow the server clock. */
   time: number | null = null;
   shadows = true;
+  /** 光影 (shadows, sharper) or 流畅 (no shadows, DPR 1) */
+  quality: Quality = 'fancy';
   private canvas = byId<HTMLCanvasElement>('map');
   private world = byId<HTMLSelectElement>('world');
   private modes = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-mode]'));
@@ -88,6 +96,7 @@ export class Hud {
     const shadows = byId<HTMLInputElement>('shadows');
     shadows.onchange = () => { this.shadows = shadows.checked; };
     this.shadows = shadows.checked;
+    this.initQuality();
 
     const hint = byId('hint');
     if (hintDismissed()) hint.hidden = true;
@@ -137,6 +146,17 @@ export class Hud {
     set(null);
   }
 
+  private initQuality(): void {
+    const chips = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-quality]'));
+    const set = (q: Quality, save: boolean) => {
+      this.quality = q;
+      for (const c of chips) c.setAttribute('aria-pressed', String(c.dataset.quality === q));
+      if (save) try { localStorage.setItem(QUALITY_KEY, q); } catch { /* private mode: this visit only */ }
+    };
+    for (const c of chips) c.onclick = () => set(c.dataset.quality === 'fast' ? 'fast' : 'fancy', true);
+    set(savedQuality(), false);
+  }
+
   private copied(button: HTMLButtonElement): void {
     const label = button.querySelector('.label'), icon = button.querySelector('use');
     const apply = (done: boolean) => {
@@ -179,6 +199,7 @@ export class Hud {
     this.mode = m; this.canvas.dataset.mode = m; this.input.reset();
     for (const button of this.modes) button.setAttribute('aria-pressed', String(button.dataset.mode === m));
     byId('flight').hidden = m !== 'fly';
+    byId('hint-text').textContent = m === 'fly' ? HINTS.fly : HINTS.map;
     if (m !== 'fly' && document.pointerLockElement === this.canvas) document.exitPointerLock();
   }
 

@@ -1,0 +1,194 @@
+import { describe, expect, it } from 'vitest';
+import { autoPitch, Camera, START_DISTANCE, START_PITCH } from '../src/render/camera';
+import { Gestures } from '../src/ui/input';
+
+const W = 1000, H = 800;
+const DEG = Math.PI / 180;
+
+function rig(x = 0, z = 0, distance = 200) {
+  const camera = new Camera();
+  camera.jumpTo([x, 64, z], distance);
+  const g = new Gestures(camera, () => ({ width: W, height: H }));
+  return { camera, g };
+}
+
+/** Run the damped camera for `ms` at 60 FPS starting at `t0`. */
+function settle(c: Camera, t0: number, ms = 3000): number {
+  let t = t0;
+  for (; t <= t0 + ms; t += 16) c.update(t);
+  return t;
+}
+
+function drag(g: Gestures, button: number, from: [number, number], to: [number, number], t0 = 0, steps = 10) {
+  g.down({ id: 1, x: from[0], y: from[1], button, type: 'mouse' }, t0);
+  for (let i = 1; i <= steps; i++) {
+    g.move({ id: 1, x: from[0] + (to[0] - from[0]) * i / steps, y: from[1] + (to[1] - from[1]) * i / steps, button, type: 'mouse' }, t0 + i * 16);
+  }
+  g.up(1, t0 + steps * 16 + 200); // paused before release: no fling
+}
+
+describe('BlueMap-style camera', () => {
+  it('opens high above the map, looking down at -52°', () => {
+    const c = new Camera();
+    expect(c.distance).toBeGreaterThanOrEqual(400);
+    expect(START_DISTANCE).toBeGreaterThanOrEqual(400);
+    expect(c.pitch).toBeCloseTo(START_PITCH, 6);
+    expect(START_PITCH / DEG).toBeCloseTo(-52, 6);
+    expect(autoPitch(START_DISTANCE) / DEG).toBeCloseTo(-52, 0);
+    expect(c.eye()[1] - c.target[1]).toBeGreaterThan(350);
+  });
+
+  it('zooming in flattens the pitch toward facades and zooming out tilts it up, until tilted by hand', () => {
+    const { camera: c } = rig(0, 0, START_DISTANCE);
+    for (let i = 0; i < 8; i++) c.zoom(0.7, null);
+    let t = settle(c, 0);
+    expect(c.distance).toBeLessThan(40);
+    expect(c.pitch).toBeGreaterThan(-30 * DEG);
+    c.zoom(20, null);
+    t = settle(c, t);
+    expect(c.pitch).toBeLessThan(-50 * DEG);
+    c.rotate(0, -40); // the player sets the pitch: zoom stops overriding it
+    t = settle(c, t);
+    const manual = c.pitch;
+    c.zoom(0.3, null);
+    settle(c, t);
+    expect(c.pitch).toBeCloseTo(manual, 6);
+    expect(c.pitchFollowsZoom).toBe(false);
+  });
+
+  it('damps toward the goal frame-rate independently and comes to rest exactly', () => {
+    const fast = rig(0, 0, 200).camera, slow = rig(0, 0, 200).camera;
+    fast.zoom(0.5, null); slow.zoom(0.5, null);
+    for (let t = 0; t <= 400; t += 8) fast.update(t);
+    for (let t = 0; t <= 400; t += 40) slow.update(t);
+    expect(fast.distance).toBeCloseTo(slow.distance, 0);
+    expect(fast.distance).toBeLessThan(110);
+    settle(fast, 400);
+    expect(fast.distance).toBe(100);
+    expect(fast.moving).toBe(false);
+  });
+});
+
+describe('BlueMap mouse mapping', () => {
+  it('left drag pans: the ground point under the cursor follows it, the view angles stay', () => {
+    const { camera: c, g } = rig(100, 100);
+    const yaw = c.yaw, pitch = c.pitch;
+    const grabbed = c.groundPoint(0, 0, H)!;
+    drag(g, 0, [W / 2, H / 2], [W / 2 + 120, H / 2 - 60]);
+    const under = c.groundPoint(120, -60, H)!;
+    expect(under[0]).toBeCloseTo(grabbed[0], 4);
+    expect(under[2]).toBeCloseTo(grabbed[2], 4);
+    settle(c, 1000);
+    expect(c.yaw).toBe(yaw);
+    expect(c.pitch).toBe(pitch);
+    expect(Math.hypot(c.target[0] - 100, c.target[2] - 100)).toBeGreaterThan(10);
+  });
+
+  it('right drag (or Shift / middle drag) rotates yaw and pitch around the target', () => {
+    for (const [button, shift] of [[2, false], [1, false], [0, true]] as const) {
+      const { camera: c, g } = rig(10, 20);
+      const yaw = c.yaw, pitch = c.pitch;
+      g.down({ id: 1, x: 500, y: 400, button, type: 'mouse', shift }, 0);
+      for (let i = 1; i <= 5; i++) g.move({ id: 1, x: 500 + i * 20, y: 400 + i * 8, button, type: 'mouse' }, i * 16);
+      g.up(1, 400);
+      settle(c, 400);
+      expect(c.yaw).toBeCloseTo(yaw + 100 * 0.005, 6);
+      expect(c.pitch).toBeCloseTo(pitch - 40 * 0.005, 6);
+      expect(c.target).toEqual([10, 64, 20]);
+    }
+  });
+
+  it('a released drag glides on with inertia and stops', () => {
+    const { camera: c, g } = rig(0, 0);
+    g.down({ id: 1, x: 500, y: 400, button: 0, type: 'mouse' }, 0);
+    for (let i = 1; i <= 6; i++) g.move({ id: 1, x: 500 + i * 15, y: 400, button: 0, type: 'mouse' }, i * 16);
+    const released = [...c.target];
+    g.up(1, 6 * 16 + 4);
+    settle(c, 100);
+    const glide = Math.hypot(c.target[0] - released[0]!, c.target[2] - released[2]!);
+    expect(glide).toBeGreaterThan(5);
+    expect(c.moving).toBe(false);
+  });
+
+  it('double click flies to the point under the cursor and closer', () => {
+    const { camera: c, g } = rig(0, 0, START_DISTANCE);
+    const p = c.groundPoint(200, 100, H)!;
+    g.doubleClick(W / 2 + 200, H / 2 + 100);
+    expect(c.animating).toBe(true);
+    const start = performance.now();
+    settle(c, start, 2000);
+    expect(c.target[0]).toBeCloseTo(p[0], 4);
+    expect(c.target[2]).toBeCloseTo(p[2], 4);
+    expect(c.distance).toBeLessThanOrEqual(120);
+    expect(c.distance).toBeCloseTo(Math.min(START_DISTANCE * 0.45, 120), 4);
+  });
+
+  it('double click when already close only recentres, it never pulls the camera back', () => {
+    const { camera: c, g } = rig(0, 0, 10);
+    g.doubleClick(W / 2 + 40, H / 2 + 40);
+    settle(c, performance.now(), 2000);
+    expect(c.distance).toBeLessThanOrEqual(10);
+  });
+
+  it('a vertical two-finger swipe tilts even when one finger reports first', () => {
+    const { camera: c, g } = rig(0, 0, 200);
+    g.down({ id: 1, x: 400, y: 400, button: 0, type: 'touch' }, 0);
+    g.down({ id: 2, x: 600, y: 400, button: 0, type: 'touch' }, 0);
+    const pitch = c.goal.pitch;
+    g.move({ id: 1, x: 400, y: 412, button: 0, type: 'touch' }, 16); // first finger alone: undecided
+    for (let i = 1; i <= 4; i++) {
+      g.move({ id: 2, x: 600, y: 400 + i * 12, button: 0, type: 'touch' }, 16 + i * 16);
+      g.move({ id: 1, x: 400, y: 412 + i * 12, button: 0, type: 'touch' }, 24 + i * 16);
+    }
+    expect(c.goal.pitch).not.toBeCloseTo(pitch, 3);
+    expect(c.goal.distance).toBeCloseTo(200, 6);
+  });
+
+  it('wheel zooms toward the cursor', () => {
+    const { camera: c, g } = rig(0, 0, 300);
+    const p = c.groundPoint(-250, 150, H)!;
+    g.wheel(-300, W / 2 - 250, H / 2 + 150);
+    settle(c, 0);
+    expect(c.distance).toBeLessThan(300);
+    expect(Math.hypot(c.target[0] - p[0], c.target[2] - p[2])).toBeLessThan(Math.hypot(p[0], p[2]));
+  });
+
+  it('WASD pans at a speed scaled by the view distance', () => {
+    const near = rig(0, 0, 50), far = rig(0, 0, 800);
+    for (const { camera, g } of [near, far]) { g.keys(1, 0, 0, 0.05, 1); settle(camera, 0); }
+    const moved = (c: Camera) => Math.hypot(c.target[0], c.target[2]);
+    expect(moved(far.camera)).toBeGreaterThan(moved(near.camera) * 5);
+  });
+
+  it('touch: one finger pans, two fingers pinch-zoom and twist', () => {
+    const { camera: c, g } = rig(0, 0, 200);
+    g.down({ id: 1, x: 400, y: 400, button: 0, type: 'touch' }, 0);
+    g.move({ id: 1, x: 460, y: 400, button: 0, type: 'touch' }, 16);
+    expect(c.target[0]).not.toBe(0);
+    g.down({ id: 2, x: 600, y: 400, button: 0, type: 'touch' }, 32);
+    const yaw = c.goal.yaw;
+    g.move({ id: 2, x: 700, y: 430, button: 0, type: 'touch' }, 48); // spread + twist
+    g.move({ id: 2, x: 760, y: 470, button: 0, type: 'touch' }, 64);
+    expect(c.goal.distance).toBeLessThan(200);
+    expect(c.goal.yaw).not.toBeCloseTo(yaw, 3);
+  });
+});
+
+describe('free fly mode', () => {
+  it('switches modes from the keyboard map and looks with the left button', () => {
+    const { camera: c, g } = rig(0, 0, 200);
+    c.setMode('fly');
+    expect(c.mode).toBe('fly');
+    const action = g.down({ id: 1, x: 500, y: 400, button: 0, type: 'mouse' }, 0);
+    expect(action).toBe('look');
+    const yaw = c.yaw;
+    g.move({ id: 1, x: 540, y: 400, button: 0, type: 'mouse' }, 16);
+    expect(c.yaw).toBeCloseTo(yaw + 0.2, 6); // immediate, no damping lag
+    g.up(1, 32);
+    const before = [...c.flyPos];
+    g.keys(1, 0, 1, 0.05, 1);
+    expect(c.flyPos).not.toEqual(before);
+    c.setMode('orbit');
+    expect(g.down({ id: 2, x: 0, y: 0, button: 0, type: 'mouse' }, 100)).toBe('pan');
+  });
+});

@@ -1,7 +1,208 @@
 import type { Camera, ViewMode } from '../render/camera';
-import { clamp, cross, type Vec3 } from '../render/math';
+import { clamp, type Vec3 } from '../render/math';
 
-type Point = { x: number; y: number; pan: boolean };
+/**
+ * BlueMap-style map controls.
+ *
+ * 3D / 2D: left drag pans (the ground stays under the cursor), right / middle / Shift / Ctrl drag rotates,
+ * the wheel zooms toward the cursor, a double click (double tap) flies to the point and closer, WASD / arrows
+ * pan at a speed that scales with the view distance. Touch: one finger pans, two fingers pinch-zoom and
+ * twist, a vertical two-finger swipe tilts. Free fly: left drag (or pointer lock) looks around.
+ *
+ * All positions are CSS pixels relative to the viewport's top-left corner.
+ */
+export type DragAction = 'pan' | 'rotate' | 'look';
+export interface PointerSample {
+  id: number;
+  x: number;
+  y: number;
+  /** 0 left, 1 middle, 2 right. */
+  button: number;
+  type: string;
+  shift?: boolean;
+  ctrl?: boolean;
+}
+interface Point { x: number; y: number; sx: number; sy: number; t0: number; action: DragAction; type: string }
+interface Sample { t: number; dx: number; dz: number; yaw: number }
+
+const FLING_WINDOW_MS = 100;
+const FLING_STALE_MS = 60;
+const TAP_SLOP = 6;
+const DOUBLE_TAP_MS = 320;
+
+export class Gestures {
+  private pointers = new Map<number, Point>();
+  private samples: Sample[] = [];
+  private twoFinger: 'pending' | 'pinch' | 'tilt' | null = null;
+  private lastTap: { t: number; x: number; y: number } | null = null;
+
+  constructor(private camera: Camera, private size: () => { width: number; height: number }) {}
+
+  get active(): number { return this.pointers.size; }
+
+  reset(): void { this.pointers.clear(); this.samples = []; this.twoFinger = null; }
+
+  /** Decides what a new pointer does; returns its action. */
+  down(e: PointerSample, now = performance.now()): DragAction {
+    const fly = this.camera.mode === 'fly';
+    // Ctrl+click is the macOS secondary click, so it rotates like a right drag.
+    const secondary = e.button === 1 || e.button === 2 || !!e.shift || !!e.ctrl;
+    const action: DragAction = fly ? 'look' : secondary && e.type !== 'touch' ? 'rotate' : 'pan';
+    this.pointers.set(e.id, { x: e.x, y: e.y, sx: e.x, sy: e.y, t0: now, action, type: e.type });
+    this.samples = [];
+    this.camera.cancelAnimation();
+    if (this.pointers.size === 2) {
+      // Both fingers measure the two-finger gesture from the moment the second one lands.
+      this.twoFinger = 'pending';
+      for (const p of this.pointers.values()) { p.sx = p.x; p.sy = p.y; }
+    }
+    return action;
+  }
+
+  move(e: PointerSample, now = performance.now()): void {
+    const prev = this.pointers.get(e.id);
+    if (!prev) return;
+    const dx = e.x - prev.x, dy = e.y - prev.y;
+    if (!dx && !dy) return;
+    if (this.pointers.size >= 2) this.multi(e.id, prev, e.x, e.y);
+    else if (prev.action === 'pan') this.drag(prev.x, prev.y, e.x, e.y, now);
+    else {
+      this.camera.rotate(dx, prev.action === 'rotate' && this.camera.mode === 'top' ? 0 : dy);
+      this.record(now, 0, 0, dx * 0.005);
+    }
+    prev.x = e.x; prev.y = e.y;
+  }
+
+  /** Ends a pointer; a released single drag keeps gliding. Returns true for a double tap. */
+  up(id: number, now = performance.now()): boolean {
+    const p = this.pointers.get(id);
+    if (!p) return false;
+    const single = this.pointers.size === 1;
+    this.pointers.delete(id);
+    if (this.pointers.size < 2) this.twoFinger = null;
+    if (!single) { this.samples = []; return false; }
+    const recent = this.samples.filter(s => now - s.t <= FLING_WINDOW_MS);
+    const last = this.samples[this.samples.length - 1];
+    if (recent.length && last && now - last.t <= FLING_STALE_MS && p.action !== 'look') {
+      const span = Math.max(16, now - recent[0]!.t) / 1000;
+      const sum = recent.reduce((a, s) => ({ dx: a.dx + s.dx, dz: a.dz + s.dz, yaw: a.yaw + s.yaw }), { dx: 0, dz: 0, yaw: 0 });
+      this.camera.fling(sum.dx / span, sum.dz / span, sum.yaw / span);
+    }
+    this.samples = [];
+    // Double tap on touch screens (mice get the native dblclick event).
+    if (p.type !== 'mouse' && Math.hypot(p.x - p.sx, p.y - p.sy) < TAP_SLOP && now - p.t0 < 300) {
+      const tap = this.lastTap;
+      if (tap && now - tap.t < DOUBLE_TAP_MS && Math.hypot(tap.x - p.x, tap.y - p.y) < 30) {
+        this.lastTap = null;
+        this.doubleClick(p.x, p.y);
+        return true;
+      }
+      this.lastTap = { t: now, x: p.x, y: p.y };
+    }
+    return false;
+  }
+
+  cancel(id: number): void {
+    this.pointers.delete(id);
+    if (this.pointers.size < 2) this.twoFinger = null;
+    this.samples = [];
+  }
+
+  /** Wheel delta in pixels (positive = away / zoom out). */
+  wheel(deltaY: number, x: number, y: number): void {
+    this.zoomAt(Math.exp(clamp(deltaY * 0.0015, -0.85, 0.85)), x, y);
+  }
+
+  zoomAt(factor: number, x: number, y: number): void {
+    const c = this.camera;
+    c.zoom(factor, c.mode === 'fly' ? null : this.ground(x, y));
+  }
+
+  /** Fly to the point under the cursor and move closer. */
+  doubleClick(x: number, y: number): void {
+    const c = this.camera;
+    if (c.mode === 'fly') return;
+    c.focusOn(this.ground(x, y) ?? c.target);
+  }
+
+  /** Held-key motion. forward/right in [-1, 1]; up only applies while flying. dt in seconds. */
+  keys(forward: number, right: number, up: number, dt: number, boost: number): void {
+    const c = this.camera;
+    const tick = clamp(dt, 0, 0.075) * boost;
+    if (c.mode === 'fly') {
+      const step = 48 * tick / Math.max(1, Math.hypot(forward, right, up));
+      c.move(forward * step, right * step, up * step);
+      return;
+    }
+    if (!forward && !right) return;
+    // Cross the visible area in about a second at any zoom level.
+    const speed = Math.max(24, c.goal.distance * 1.1) * tick / Math.hypot(forward, right);
+    const fx = Math.sin(c.yaw), fz = -Math.cos(c.yaw), rx = Math.cos(c.yaw), rz = Math.sin(c.yaw);
+    c.panBy((fx * forward + rx * right) * speed, (fz * forward + rz * right) * speed);
+  }
+
+  private ground(x: number, y: number): Vec3 | null {
+    const { width, height } = this.size();
+    return this.camera.groundPoint(x - width / 2, y - height / 2, height);
+  }
+
+  /** Drag the ground: the world point under the previous cursor position follows the cursor. */
+  private drag(x0: number, y0: number, x1: number, y1: number, now: number): void {
+    const c = this.camera;
+    const a = this.ground(x0, y0), b = this.ground(x1, y1);
+    if (a && b) {
+      let dx = a[0] - b[0], dz = a[2] - b[2];
+      const max = Math.max(32, c.distance * 1.5), len = Math.hypot(dx, dz);
+      if (len > max) { dx *= max / len; dz *= max / len; }
+      c.panBy(dx, dz, true);
+      this.record(now, dx, dz, 0);
+    } else {
+      c.pan(x1 - x0, y1 - y0, this.size().height);
+    }
+  }
+
+  private record(t: number, dx: number, dz: number, yaw: number): void {
+    this.samples.push({ t, dx, dz, yaw });
+    if (this.samples.length > 32) this.samples.shift();
+  }
+
+  private multi(id: number, moving: Point, x: number, y: number): void {
+    const other = [...this.pointers.entries()].find(([k]) => k !== id)?.[1];
+    if (!other) return;
+    const c = this.camera;
+    if (c.mode === 'fly') {
+      c.rotate((x - moving.x) / 2, (y - moving.y) / 2);
+      return;
+    }
+    if (this.twoFinger === 'pending') {
+      const ma = [x - moving.sx, y - moving.sy], mb = [other.x - other.sx, other.y - other.sy];
+      const spanNow = Math.hypot(x - other.x, y - other.y), spanStart = Math.hypot(moving.sx - other.sx, moving.sy - other.sy);
+      const turned = Math.abs(Math.atan2(y - other.y, x - other.x) - Math.atan2(moving.sy - other.sy, moving.sx - other.sx));
+      // A clear spread / twist decides at once; a tilt needs both fingers to have reported a vertical move.
+      if (Math.abs(spanNow - spanStart) >= 12 || (turned > 0.12 && turned < 2 * Math.PI - 0.12)) this.twoFinger = 'pinch';
+      else if (Math.hypot(ma[0]!, ma[1]!) < 5 || Math.hypot(mb[0]!, mb[1]!) < 5) {
+        moving.x = x; moving.y = y; // keep the latest position while undecided
+        return;
+      } else {
+        const vertical = Math.sign(ma[1]!) === Math.sign(mb[1]!) && Math.abs(ma[1]! + mb[1]!) > 2 * Math.abs(ma[0]! + mb[0]!);
+        this.twoFinger = vertical && c.mode === 'orbit' ? 'tilt' : 'pinch';
+      }
+    }
+    if (this.twoFinger === 'tilt') {
+      c.rotate(0, (y - moving.y) / 2);
+      return;
+    }
+    const ocx = (moving.x + other.x) / 2, ocy = (moving.y + other.y) / 2;
+    const ncx = (x + other.x) / 2, ncy = (y + other.y) / 2;
+    this.drag(ocx, ocy, ncx, ncy, performance.now());
+    const oldSpan = Math.hypot(moving.x - other.x, moving.y - other.y), span = Math.hypot(x - other.x, y - other.y);
+    if (span > 3 && oldSpan > 3) this.zoomAt(clamp(oldSpan / span, 0.5, 2), ncx, ncy);
+    const turn = Math.atan2(y - other.y, x - other.x) - Math.atan2(moving.y - other.y, moving.x - other.x);
+    const twist = Math.atan2(Math.sin(turn), Math.cos(turn));
+    if (Math.abs(twist) > 1e-4) c.rotate(-twist / 0.005, 0);
+  }
+}
+
 /** Held-key movement: WASD / arrows move, Space rises, Shift descends (E / Q kept as aliases), Ctrl boosts. */
 const MOVE = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyE', 'KeyQ', 'Space', 'ShiftLeft', 'ShiftRight', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const SHIFT = ['ShiftLeft', 'ShiftRight'];
@@ -9,37 +210,53 @@ const MODES: Record<string, ViewMode> = { Digit1: 'orbit', Digit2: 'top', Digit3
 const ZOOM_IN = new Set(['Equal', 'NumpadAdd']), ZOOM_OUT = new Set(['Minus', 'NumpadSubtract']);
 const BOOST = 3;
 
-/** All pointer distances and viewport dimensions are in CSS pixels, not framebuffer pixels. */
+/** DOM bindings for `Gestures`. All pointer distances and viewport dimensions are in CSS pixels. */
 export class MapInput {
-  private pointers = new Map<number, Point>();
+  readonly gestures: Gestures;
   private keys = new Set<string>();
   private pad = new Map<number, string>();
   private boost = false;
   private clickOrigin: [number, number] | null = null;
 
-  constructor(private canvas: HTMLCanvasElement, private camera: Camera, private setMode: (mode: ViewMode) => void) {
+  constructor(canvas: HTMLCanvasElement, camera: Camera, private setMode: (mode: ViewMode) => void) {
+    const g = this.gestures = new Gestures(camera, () => ({ width: canvas.clientWidth, height: canvas.clientHeight }));
+    const local = (e: { clientX: number; clientY: number }) => {
+      const r = canvas.getBoundingClientRect();
+      return { x: e.clientX - r.left, y: e.clientY - r.top };
+    };
+    const sample = (e: PointerEvent) => ({ id: e.pointerId, ...local(e), button: e.button, type: e.pointerType, shift: e.shiftKey, ctrl: e.ctrlKey });
     canvas.addEventListener('contextmenu', e => e.preventDefault());
     canvas.addEventListener('pointerdown', e => {
       if (e.button > 2 || document.pointerLockElement === canvas) return;
+      if (e.button === 1) e.preventDefault(); // no middle-click autoscroll
       canvas.focus({ preventScroll: true });
       canvas.setPointerCapture(e.pointerId);
-      // Ctrl+click is the macOS secondary click, so it pans like a right drag.
-      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, pan: e.button !== 0 || e.shiftKey || e.ctrlKey });
+      g.down(sample(e));
       this.clickOrigin = e.pointerType === 'mouse' && e.button === 0 && camera.mode === 'fly' ? [e.clientX, e.clientY] : null;
     });
-    canvas.addEventListener('pointermove', e => this.drag(e));
+    canvas.addEventListener('pointermove', e => {
+      if (document.pointerLockElement === canvas) return;
+      if (this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) >= 4) this.clickOrigin = null;
+      g.move(sample(e));
+    });
     canvas.addEventListener('pointerup', e => {
-      const click = this.pointers.has(e.pointerId) && this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) < 4;
-      this.pointers.delete(e.pointerId);
+      const click = this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) < 4;
+      g.up(e.pointerId);
       this.clickOrigin = null;
       if (click && camera.mode === 'fly' && canvas.requestPointerLock) {
         // Browsers/embedded viewers may refuse locking; drag-to-look stays available.
         try { Promise.resolve(canvas.requestPointerLock()).catch(() => {}); } catch { /* unsupported */ }
       }
     });
-    const cancel = (e: PointerEvent) => { this.pointers.delete(e.pointerId); this.clickOrigin = null; };
+    const cancel = (e: PointerEvent) => { g.cancel(e.pointerId); this.clickOrigin = null; };
     canvas.addEventListener('pointercancel', cancel);
     canvas.addEventListener('lostpointercapture', cancel);
+    canvas.addEventListener('dblclick', e => {
+      if (e.button !== 0 || camera.mode === 'fly') return;
+      e.preventDefault();
+      const p = local(e);
+      g.doubleClick(p.x, p.y);
+    });
     document.addEventListener('mousemove', e => {
       if (document.pointerLockElement === canvas && camera.mode === 'fly') camera.rotate(e.movementX, e.movementY);
     });
@@ -47,7 +264,8 @@ export class MapInput {
     canvas.addEventListener('wheel', e => {
       e.preventDefault();
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
-      this.zoom(Math.exp(clamp(e.deltaY * unit * .0015, -.85, .85)), e.clientX, e.clientY);
+      const p = local(e);
+      g.wheel(e.deltaY * unit, p.x, p.y);
     }, { passive: false });
 
     document.addEventListener('keydown', e => {
@@ -99,40 +317,7 @@ export class MapInput {
     }
   }
 
-  reset(): void { this.pointers.clear(); this.keys.clear(); this.pad.clear(); this.boost = false; this.clickOrigin = null; }
-
-  private zoom(factor: number, x: number, y: number): void {
-    const c = this.camera;
-    let toward: Vec3 | null = null;
-    if (c.mode !== 'fly') {
-      // Intersect the cursor ray with the horizontal focus plane; avoid runaway near-horizon anchors.
-      const rect = this.canvas.getBoundingClientRect();
-      const scale = 2 * Math.tan(c.fov / 2) / Math.max(1, rect.height);
-      const u = (x - rect.left - rect.width / 2) * scale, v = (rect.top + rect.height / 2 - y) * scale;
-      const f = c.forward(), r = c.right(), up = cross(r, f), eye = c.eye();
-      const t = (c.target[1] - eye[1]) / (f[1] + up[1] * v);
-      if (t > 0 && t < c.distance * 5) toward = [eye[0] + t * (f[0] + r[0]*u + up[0]*v), c.target[1], eye[2] + t * (f[2] + r[2]*u + up[2]*v)];
-    }
-    c.zoom(factor, toward);
-  }
-
-  private drag(e: PointerEvent): void {
-    const prev = this.pointers.get(e.pointerId);
-    if (!prev || document.pointerLockElement === this.canvas) return;
-    const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
-    if (this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) >= 4) this.clickOrigin = null;
-    if (this.pointers.size === 2) {
-      const other = Array.from(this.pointers.entries()).find(([id]) => id !== e.pointerId)![1];
-      const oldSpan = Math.hypot(prev.x - other.x, prev.y - other.y);
-      const span = Math.hypot(e.clientX - other.x, e.clientY - other.y);
-      if (this.camera.mode !== 'fly') this.camera.pan(dx / 2, dy / 2, this.canvas.clientHeight);
-      if (span > 3 && oldSpan > 3) this.zoom(clamp(oldSpan / span, .5, 2), (e.clientX + other.x) / 2, (e.clientY + other.y) / 2);
-    } else if (this.pointers.size === 1) {
-      if (this.camera.mode === 'top' || (prev.pan && this.camera.mode !== 'fly')) this.camera.pan(dx, dy, this.canvas.clientHeight);
-      else this.camera.rotate(dx, dy);
-    }
-    prev.x = e.clientX; prev.y = e.clientY;
-  }
+  reset(): void { this.gestures.reset(); this.keys.clear(); this.pad.clear(); this.boost = false; this.clickOrigin = null; }
 
   /** dt is elapsed seconds. Clamp long background-tab intervals before integrating motion. */
   update(dt: number): void {
@@ -142,10 +327,6 @@ export class MapInput {
     const f = held('KeyW', 'ArrowUp') - held('KeyS', 'ArrowDown');
     const r = held('KeyD', 'ArrowRight') - held('KeyA', 'ArrowLeft');
     const u = held('Space', 'KeyE') - held('ShiftLeft', 'ShiftRight', 'KeyQ');
-    const tick = clamp(dt, 0, .075) * (this.boost ? BOOST : 1);
-    if (this.camera.mode === 'fly') {
-      const step = 48 * tick / Math.max(1, Math.hypot(f, r, u));
-      this.camera.move(f * step, r * step, u * step);
-    } else if (f || r) this.camera.pan(-r * tick * 420, f * tick * 420, this.canvas.clientHeight);
+    this.gestures.keys(f, r, u, dt, this.boost ? BOOST : 1);
   }
 }
