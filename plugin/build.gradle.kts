@@ -74,6 +74,8 @@ tasks.shadowJar {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
     relocate("kotlin", "${project.group}.libs.kotlin")
+    relocate("io.airlift.compress", "${project.group}.libs.airlift.compress")
+    relocate("net.jpountz", "${project.group}.libs.jpountz")
     relocate("org.intellij.lang.annotations", "${project.group}.libs.annotations.intellij")
     relocate("org.jetbrains.annotations", "${project.group}.libs.annotations.jetbrains")
     exclude("META-INF/*.kotlin_module", "META-INF/versions/**/module-info.class", "DebugProbesKt.bin")

@@ -1,10 +1,10 @@
 package org.tsl.yuiatlas.core.vmap
 
-import com.github.luben.zstd.Zstd
+import io.airlift.compress.MalformedInputException
+import io.airlift.compress.zstd.ZstdCompressor
+import io.airlift.compress.zstd.ZstdDecompressor
 import org.tsl.yuiatlas.core.extract.SuperChunkData
 import java.util.Collections
-import java.lang.foreign.Arena
-import com.github.luben.zstd.ZstdDecompressCtx
 
 /** The source must address a single immutable generation (e.g. HTTP Range + strong If-Match). */
 class VmapReader(private val length: Long, private val range: (offset: Long, size: Int) -> ByteArray) {
@@ -54,23 +54,80 @@ class VmapReader(private val length: Long, private val range: (offset: Long, siz
         })
     }
 }
+private val zstdCompressor = ZstdCompressor()
+private val zstdDecompressor = ZstdDecompressor()
+
 internal fun pack(raw: ByteArray): ByteArray {
     require(raw.size in 1..MAX_BLOCK)
-    return Zstd.compress(raw, 15).also { require(it.size <= MAX_BLOCK) }
+    val out = ByteArray(zstdCompressor.maxCompressedLength(raw.size))
+    val len = zstdCompressor.compress(raw, 0, raw.size, out, 0, out.size)
+    require(len in 1..MAX_BLOCK)
+    return out.copyOf(len)
 }
-private fun unpack(bytes: ByteArray, size: Int): ByteArray {
-    require(Zstd.getFrameContentSize(bytes) == size.toLong()) { "Wrong Zstd content size" }
-    return Arena.ofConfined().use { arena ->
-        val src = arena.allocate(bytes.size.toLong()).asByteBuffer().put(bytes).flip()
-        val dst = arena.allocate(size.toLong()).asByteBuffer()
-        ZstdDecompressCtx().use { ctx ->
-            do {
-                val input = src.position(); val output = dst.position()
-                val done = ctx.decompressDirectByteBufferStream(dst, src)
-                require(done || input < src.position() || output < dst.position()) { "Incomplete Zstd frame" }
-            } while (!done)
-            require(!src.hasRemaining() && !dst.hasRemaining()) { "Expected one complete Zstd frame" }
-        }
-        ByteArray(size).also { dst.flip().get(it) }
+
+/** Strict RFC 8878 single-frame Zstd walk: returns exact frame byte length, rejecting trailing/concatenated frames. */
+private fun zstdSingleFrameLength(bytes: ByteArray): Int {
+    require(bytes.size >= 5) { "Truncated Zstd frame" }
+    require(
+        (bytes[0].toInt() and 0xFF) == 0x28 &&
+            (bytes[1].toInt() and 0xFF) == 0xB5 &&
+            (bytes[2].toInt() and 0xFF) == 0x2F &&
+            (bytes[3].toInt() and 0xFF) == 0xFD,
+    ) { "Invalid Zstd magic" }
+    val fhd = bytes[4].toInt() and 0xFF
+    val singleSegment = (fhd and 0x20) != 0
+    val contentChecksum = (fhd and 0x04) != 0
+    val dictIdFlag = fhd and 0x03
+    require(dictIdFlag == 0) { "External Zstd dictionary is not allowed" }
+    val fcsFlag = (fhd ushr 6) and 0x03
+    val fcsSize = when (fcsFlag) {
+        0 -> if (singleSegment) 1 else 0
+        1 -> 2
+        2 -> 4
+        else -> 8
     }
+    require(fcsSize > 0) { "Zstd frame missing content size" }
+    var pos = 5 + (if (singleSegment) 0 else 1) + fcsSize
+    require(pos <= bytes.size) { "Truncated Zstd header" }
+    while (true) {
+        require(pos + 3 <= bytes.size) { "Truncated Zstd block header" }
+        val bh = (bytes[pos].toInt() and 0xFF) or
+            ((bytes[pos + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[pos + 2].toInt() and 0xFF) shl 16)
+        pos += 3
+        val last = (bh and 1) != 0
+        val type = (bh ushr 1) and 3
+        val blockSize = bh ushr 3
+        pos += when (type) {
+            0, 2 -> blockSize // Raw or Compressed block
+            1 -> 1            // RLE block
+            else -> throw IllegalArgumentException("Reserved Zstd block type")
+        }
+        require(pos <= bytes.size) { "Truncated Zstd block" }
+        if (last) break
+    }
+    if (contentChecksum) {
+        pos += 4
+        require(pos <= bytes.size) { "Truncated Zstd checksum" }
+    }
+    return pos
+}
+
+private fun unpack(bytes: ByteArray, size: Int): ByteArray {
+    val frameLen = zstdSingleFrameLength(bytes)
+    require(frameLen == bytes.size) { "Expected one complete Zstd frame" }
+    val declared = try {
+        ZstdDecompressor.getDecompressedSize(bytes, 0, bytes.size)
+    } catch (e: MalformedInputException) {
+        throw IllegalArgumentException("Malformed Zstd frame: ${e.message}", e)
+    }
+    require(declared == size.toLong()) { "Wrong Zstd content size" }
+    val dst = ByteArray(size)
+    val actual = try {
+        zstdDecompressor.decompress(bytes, 0, bytes.size, dst, 0, size)
+    } catch (e: MalformedInputException) {
+        throw IllegalArgumentException("Malformed Zstd frame: ${e.message}", e)
+    }
+    require(actual == size) { "Incomplete Zstd frame" }
+    return dst
 }

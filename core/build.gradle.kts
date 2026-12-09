@@ -8,7 +8,7 @@ kotlin {
 
 dependencies {
     implementation(kotlin("stdlib"))
-    implementation("com.github.luben:zstd-jni:1.5.7-2")
+    implementation("io.airlift:aircompressor:0.27")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("at.yawk.lz4:lz4-java:1.15.0")
 

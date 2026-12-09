@@ -79,7 +79,11 @@ class VmapStoreTest {
         val image = Files.readAllBytes(path)
         assertContentEquals("VMAP".encodeToByteArray(), image.copyOfRange(0, 4))
         val h = store.read { it.readHeader() }
-        val frames = image.copyOfRange(h.paletteOffset.toInt(), h.indexOffset.toInt()) + com.github.luben.zstd.Zstd.compress(byteArrayOf())
+        val emptyFrame = ByteArray(io.airlift.compress.zstd.ZstdCompressor().maxCompressedLength(0)).let { buf ->
+            val n = io.airlift.compress.zstd.ZstdCompressor().compress(byteArrayOf(), 0, 0, buf, 0, buf.size)
+            buf.copyOf(n)
+        }
+        val frames = image.copyOfRange(h.paletteOffset.toInt(), h.indexOffset.toInt()) + emptyFrame
         val bad = h.copy(generation = 0, paletteSize = frames.size, indexOffset = h.paletteOffset + frames.size, paletteCrc32 = crc(frames))
         val r = VmapReader(bad.indexOffset + VMAP_ENTRY_SIZE * bad.indexCount) { off, _ ->
             if (off == 0L) bad.encode() + ByteArray(SLOT) else frames
