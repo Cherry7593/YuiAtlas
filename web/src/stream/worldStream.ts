@@ -9,6 +9,9 @@
  *   changed) are cancelled; a cancelled mesh job keeps its worker slot until it settles, then is dropped.
  * - New meshes replace the displayed one atomically (`renderer.put` on the same key). Meshes outside the
  *   view stay resident until a GPU byte budget forces least-recently-used eviction.
+ * - At most `uploadsPerFrame` (default 3) meshes are uploaded between two `update` calls (one per frame);
+ *   a burst of finished worker jobs waits in a small queue instead of stalling a single frame. The queue is
+ *   hard-bounded (2 × maxTasks, running tasks reserve their slot): while it is full no new fetch starts, so a paused tab cannot pile meshes up.
  * - Full invalidations (world reset, compact, 412/416 recovery) evict every mesh as soon as the client
  *   retires its offsets, before the replacement opens: a failed rebuild must not keep showing old meshes.
  *   The failure is reported once through `onError`; retrying is the owner's job.
@@ -26,13 +29,17 @@ import type { MeshWorkerPool } from '../worker/pool';
 export const SUPER_CHUNK = 64;
 export const PLAN_INTERVAL_MS = 100;
 export const MAX_TASKS = 6;
-/** Upper eye distance (blocks) of LOD 0..3; anything farther is LOD 4. */
-export const LOD_RANGES: readonly number[] = [192, 384, 768, 1536];
+/**
+ * Upper eye distance (blocks) of LOD 0..3; anything farther is LOD 4. The 480-block opening view sits in
+ * LOD 2..4 (light, fills the landscape at once); zooming in to ~100 blocks swaps the area ahead to LOD 1 → 0.
+ */
+export const LOD_RANGES: readonly number[] = [144, 300, 620, 1280];
 export const LOD_HYSTERESIS = 0.12;
 export const RADIUS_HYSTERESIS = 0.1;
 export const VIEW_DISTANCE = 1024;
 export const MAX_RADIUS = 3072;
-export const GPU_BUDGET_BYTES = 512 * 1024 * 1024;
+export const GPU_BUDGET_BYTES = 256 * 1024 * 1024;
+export const UPLOADS_PER_FRAME = 3;
 /** Priority discount (fraction of distance) for superchunks straight ahead of the camera. */
 const FORWARD_BIAS = 0.35;
 /** Ground reference for free-fly cameras, which have no orbit target. */
@@ -47,6 +54,8 @@ export interface WorldStreamOptions {
   maxTasks?: number;
   planIntervalMs?: number;
   lodRanges?: readonly number[];
+  /** Mesh uploads between two `update` calls; the rest wait for the next frames. */
+  uploadsPerFrame?: number;
 }
 
 /**
@@ -137,6 +146,7 @@ interface Task {
 interface Resident { lod: number; bytes: number; used: number; snapshot: number }
 interface Want { coord: string; scX: number; scZ: number; lod: number; priority: number }
 interface Failure { lod: number; count: number; until: number }
+interface Ready { task: Task; mesh: MeshResult; snapshot: number }
 
 let nextStreamId = 1;
 
@@ -152,6 +162,10 @@ export class WorldStream {
   private readonly maxTasks: number;
   private readonly interval: number;
   private readonly lodRanges: readonly number[];
+  private readonly uploadsPerFrame: number;
+  /** Finished meshes waiting for an upload slot, in completion order. */
+  private readonly finished = new Map<string, Ready>();
+  private uploads = 0;
 
   private disposed = false;
   /** Bumped on every full invalidation; tasks from an older generation never upload. */
@@ -192,6 +206,7 @@ export class WorldStream {
     this.maxTasks = options.maxTasks ?? MAX_TASKS;
     this.interval = options.planIntervalMs ?? PLAN_INTERVAL_MS;
     this.lodRanges = options.lodRanges ?? LOD_RANGES;
+    this.uploadsPerFrame = Math.max(1, options.uploadsPerFrame ?? UPLOADS_PER_FRAME);
     const offChange = client.onChange(this.handleChange);
     const offInvalidate = client.onInvalidate(this.handleInvalidate);
     this.unsubscribe = () => { offChange(); offInvalidate(); };
@@ -231,6 +246,8 @@ export class WorldStream {
       this.rebuilding = -1;
       if (this.client.lastError) this.onError(this.client.lastError);
     }
+    this.uploads = 0;
+    this.drainReady();
     if (!this.dirty && now - this.lastPlan < this.interval) return;
     if (!this.ready()) return;
     this.dirty = false;
@@ -251,6 +268,7 @@ export class WorldStream {
     this.disposed = true;
     this.gen++;
     this.unsubscribe();
+    this.finished.clear();
     for (const c of [...this.residents.keys()]) this.drop(c);
     this.visible.clear();
     this.wants = new Map();
@@ -281,6 +299,7 @@ export class WorldStream {
         this.since.set(coord, c.snapshot);
         const t = this.tasks.get(coord);
         if (t) this.cancel(t);
+        this.finished.delete(coord);
         this.failures.delete(coord);
         // The stale mesh stays displayed until its replacement is installed by the same renderer key,
         // unless the superchunk left the directory and no replacement will ever come.
@@ -322,6 +341,7 @@ export class WorldStream {
     this.gen++;
     for (const t of [...this.tasks.values()]) this.cancel(t);
     for (const c of [...this.residents.keys()]) this.drop(c);
+    this.finished.clear();
     this.since.clear();
     this.failures.clear();
     this.wants = new Map();
@@ -375,7 +395,7 @@ export class WorldStream {
     }
     const queue: Want[] = [];
     for (const w of wants.values()) {
-      if (this.fresh(w) || this.tasks.has(w.coord) || this.backedOff(w)) continue;
+      if (this.fresh(w) || this.tasks.has(w.coord) || this.finished.has(w.coord) || this.backedOff(w)) continue;
       queue.push(w);
     }
     queue.sort((a, b) => a.priority - b.priority);
@@ -398,9 +418,10 @@ export class WorldStream {
 
   private pump(): void {
     if (!this.ready()) return;
-    while (this.tasks.size + this.orphans < this.maxTasks && this.head < this.queue.length) {
+    // Reserve a queue slot for every running task: finished meshes can never exceed 2 × maxTasks.
+    while (this.tasks.size + this.orphans < this.maxTasks && this.finished.size + this.tasks.size < this.maxTasks * 2 && this.head < this.queue.length) {
       const w = this.queue[this.head++]!;
-      if (this.wants.get(w.coord) !== w || this.tasks.has(w.coord) || this.fresh(w) || this.backedOff(w)) continue;
+      if (this.wants.get(w.coord) !== w || this.tasks.has(w.coord) || this.finished.has(w.coord) || this.fresh(w) || this.backedOff(w)) continue;
       const task: Task = { coord: w.coord, scX: w.scX, scZ: w.scZ, lod: w.lod, gen: this.gen, stage: 'fetch', orphan: false };
       this.tasks.set(w.coord, task);
       void this.run(task, w.priority);
@@ -439,7 +460,10 @@ export class WorldStream {
         crc32: data.entry.crc32, rawSize: data.entry.uncompressedSize, skyDefault: this.dimension === 1 ? 0 : 15,
       });
       if (!this.current(task, data)) return;
-      this.install(task, mesh, data.snapshot);
+      if (this.uploads < this.uploadsPerFrame) {
+        this.uploads++;
+        this.install(task, mesh, data.snapshot);
+      } else this.finished.set(task.coord, { task, mesh, snapshot: data.snapshot });
     } catch (e) {
       if (this.disposed || e instanceof CancelledError || task.gen !== this.gen || this.tasks.get(task.coord) !== task) return;
       this.fail(task, e instanceof Error ? e : new Error(String(e)));
@@ -451,6 +475,25 @@ export class WorldStream {
       if (this.tasks.get(task.coord) === task) this.tasks.delete(task.coord);
       if (!this.disposed) this.pump();
     }
+  }
+
+  /** Upload queued meshes that are still current and still wanted at their LOD, up to this frame's budget. */
+  private drainReady(): void {
+    for (const [coord, r] of this.finished) {
+      if (this.uploads >= this.uploadsPerFrame) break;
+      this.finished.delete(coord);
+      const want = this.wants.get(coord);
+      if (this.disposed || r.task.gen !== this.gen || this.snapshot !== this.client.snapshot || this.client.state !== 'ready' ||
+          r.snapshot < (this.since.get(coord) ?? this.base) || !want || want.lod !== r.task.lod) continue;
+      this.uploads++;
+      try {
+        this.install(r.task, r.mesh, r.snapshot);
+      } catch (e) {
+        // Same as an immediate upload failure: keep the old mesh, back off, never break the frame loop.
+        this.fail(r.task, e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+    this.pump();
   }
 
   private fail(task: Task, err: Error | null): void {

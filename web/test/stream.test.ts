@@ -3,7 +3,7 @@ import { emptyMesh, type MeshResult } from '../src/mesh/vertex';
 import { CancelledError, type ClientState, type FrameData, type SnapshotChange, type VmapClient } from '../src/net/vmapClient';
 import { Camera } from '../src/render/camera';
 import type { Renderer } from '../src/render/renderer';
-import { MAX_TASKS, pickLod, superChunkDistance, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
+import { GPU_BUDGET_BYTES, LOD_RANGES, MAX_TASKS, pickLod, superChunkDistance, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
 import type { MeshJob, MeshWorkerPool } from '../src/worker/pool';
 
 function deferred<T>() {
@@ -180,7 +180,8 @@ function setup(coords: [number, number][], options: WorldStreamOptions = {}, ope
   const renderer = new FakeRenderer();
   const errors: Error[] = [];
   const stream = new WorldStream(client as unknown as VmapClient, pool as unknown as MeshWorkerPool,
-    renderer as unknown as Renderer, (e) => errors.push(e), { viewDistance: 200, ...options });
+    // Scheduling tests keep the original M2 LOD bands; the M3 defaults have their own tests.
+    renderer as unknown as Renderer, (e) => errors.push(e), { viewDistance: 200, lodRanges: [192, 384, 768, 1536], ...options });
   const visible = () => [...stream.visible].map((k) => k.replace(/^w\d+:/, '')).sort();
   return { client, pool, renderer, errors, stream, visible };
 }
@@ -195,22 +196,23 @@ async function load(client: FakeClient, pool: FakePool, lod: number, x: number, 
 
 describe('LOD selection', () => {
   it('maps distance bands to LOD 0..4', () => {
+    expect(LOD_RANGES).toEqual([144, 300, 620, 1280]);
     expect(pickLod(0)).toBe(0);
-    expect(pickLod(192)).toBe(0);
-    expect(pickLod(193)).toBe(1);
-    expect(pickLod(1536)).toBe(3);
-    expect(pickLod(1537)).toBe(4);
+    expect(pickLod(144)).toBe(0);
+    expect(pickLod(145)).toBe(1);
+    expect(pickLod(1280)).toBe(3);
+    expect(pickLod(1281)).toBe(4);
     expect(pickLod(1e6)).toBe(4);
   });
 
   it('holds the current level inside the hysteresis margin on both sides', () => {
-    expect(pickLod(200, 0)).toBe(0); // 192 * 1.12 = 215.04
-    expect(pickLod(215, 0)).toBe(0);
-    expect(pickLod(216, 0)).toBe(1);
-    expect(pickLod(180, 1)).toBe(1); // 192 * 0.88 = 168.96
-    expect(pickLod(168, 1)).toBe(0);
-    expect(pickLod(1400, 4)).toBe(4); // 1536 * 0.88 = 1351.68
-    expect(pickLod(1300, 4)).toBe(3);
+    expect(pickLod(150, 0)).toBe(0); // 144 * 1.12 = 161.28
+    expect(pickLod(161, 0)).toBe(0);
+    expect(pickLod(162, 0)).toBe(1);
+    expect(pickLod(130, 1)).toBe(1); // 144 * 0.88 = 126.72
+    expect(pickLod(126, 1)).toBe(0);
+    expect(pickLod(1200, 4)).toBe(4); // 1280 * 0.88 = 1126.4
+    expect(pickLod(1100, 4)).toBe(3);
     expect(pickLod(2000, 0)).toBe(4);
     expect(pickLod(10, 4)).toBe(0);
   });
@@ -532,5 +534,87 @@ describe('WorldStream GPU budget', () => {
     stream.update(cam, 300);
     expect(visible()).toEqual(['10:0']); // cached mesh shows again without refetching
     expect(client.requested()).toEqual([]);
+  });
+});
+
+describe('WorldStream M3 defaults', () => {
+  it('keeps a 256 MiB GPU budget and the BlueMap-like LOD bands', () => {
+    expect(GPU_BUDGET_BYTES).toBe(256 * 1024 * 1024);
+    // The 480-block opening view (~380 blocks above ground) only asks for LOD 2+ near the focus.
+    expect(pickLod(superChunkDistance(32, 32, 380, 0, 0))).toBe(2);
+    expect(pickLod(superChunkDistance(32, 32, 90, 0, 0))).toBe(0);
+  });
+
+  it('uploads at most uploadsPerFrame meshes between frames and queues the rest', async () => {
+    const { client, pool, renderer, stream } = setup(grid(1), { uploadsPerFrame: 2 }, true);
+    const cam = topCamera(32, 32);
+    stream.update(cam, 0);
+    const req = client.requested();
+    expect(req).toHaveLength(6);
+    for (const k of req) { const [, x, z] = k.split(':').map(Number); client.resolve(0, x!, z!); }
+    await flush();
+    for (const { job } of [...pool.jobs]) pool.finish(job.scX, job.scZ);
+    await flush();
+    expect(renderer.puts()).toHaveLength(2); // the burst waits instead of stalling one frame
+    expect(client.requested().filter(k => req.includes(k))).toEqual([]); // queued results are not refetched
+    stream.update(cam, 16);
+    expect(renderer.puts()).toHaveLength(4);
+    stream.update(cam, 32);
+    stream.update(cam, 48);
+    expect(renderer.puts()).toHaveLength(6);
+    expect(stream.loaded).toBe(6);
+  });
+
+  it('a queued upload that throws backs off that superchunk without breaking later frames', async () => {
+    const { client, pool, renderer, stream, errors } = setup(grid(1), { uploadsPerFrame: 1 }, true);
+    const cam = topCamera(32, 32);
+    stream.update(cam, 0);
+    for (const k of client.requested()) { const [, x, z] = k.split(':').map(Number); client.resolve(0, x!, z!); }
+    await flush();
+    for (const { job } of [...pool.jobs]) pool.finish(job.scX, job.scZ);
+    await flush();
+    expect(renderer.puts()).toHaveLength(1);
+    const put = renderer.put.bind(renderer);
+    let failOnce = true;
+    renderer.put = (k, m) => { if (failOnce) { failOnce = false; throw new Error('GL_OUT_OF_MEMORY'); } put(k, m); };
+    expect(() => stream.update(cam, 16)).not.toThrow();
+    expect(errors.map(e => e.message)).toEqual(['GL_OUT_OF_MEMORY']);
+    stream.update(cam, 32);
+    stream.update(cam, 48);
+    expect(renderer.puts()).toHaveLength(3);
+  });
+
+  it('stops starting fetches while the finished queue is full', async () => {
+    const { client, pool, stream } = setup(grid(2), { uploadsPerFrame: 1, maxTasks: 2 }, true);
+    const cam = topCamera(32, 32);
+    stream.update(cam, 0);
+    for (let round = 0; round < 4; round++) {
+      for (const k of client.requested()) { const [, x, z] = k.split(':').map(Number); client.resolve(0, x!, z!); }
+      await flush();
+      for (const { job } of [...pool.jobs]) pool.finish(job.scX, job.scZ);
+      await flush();
+    }
+    // 1 uploaded at once, the queue holds at most 2 × maxTasks: nothing else was fetched
+    expect(client.requested()).toEqual([]);
+    expect(pool.jobs).toHaveLength(0);
+    expect(stream.loaded).toBe(1);
+    expect((stream as unknown as { finished: Map<string, unknown> }).finished.size).toBeLessThanOrEqual(4);
+    stream.update(cam, 16); // an upload frees a slot: fetching resumes
+    expect(stream.loaded).toBe(2);
+    expect(client.requested().length).toBeGreaterThan(0);
+  });
+
+  it('drops queued meshes after a full invalidation', async () => {
+    const { client, pool, renderer, stream } = setup(grid(1), { uploadsPerFrame: 1 }, true);
+    const cam = topCamera(32, 32);
+    stream.update(cam, 0);
+    for (const k of client.requested()) { const [, x, z] = k.split(':').map(Number); client.resolve(0, x!, z!); }
+    await flush();
+    for (const { job } of [...pool.jobs]) pool.finish(job.scX, job.scZ);
+    await flush();
+    expect(renderer.puts()).toHaveLength(1);
+    client.publish('reset');
+    stream.update(cam, 16);
+    expect(renderer.puts()).toHaveLength(1);
   });
 });
