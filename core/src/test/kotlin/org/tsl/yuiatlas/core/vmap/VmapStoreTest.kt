@@ -140,4 +140,23 @@ class VmapStoreTest {
         assertFailsWith<IllegalArgumentException> { store.putAll(listOf(a, a.copy(lods = emptyList()))) }
         assertChunk(b, store.readSuperChunk(5, -1))
     }
+
+    @Test fun `concurrent Zstd pack and VMAP reads across threads are thread-safe`() = withMap { path ->
+        val store = VmapStore(path)
+        val sample = chunk(0, "minecraft:stone")
+        store.put(sample)
+        Executors.newFixedThreadPool(8).use { pool ->
+            val tasks = (0 until 8).map { tid ->
+                pool.submit {
+                    repeat(25) { iter ->
+                        val raw = ByteArray(16_384) { ((it * 31 + tid * 17 + iter) and 0xFF).toByte() }
+                        val packed = pack(raw)
+                        assertTrue(packed.isNotEmpty())
+                        assertChunk(sample, store.readSuperChunk(0, -1))
+                    }
+                }
+            }
+            tasks.forEach { it.get(15, TimeUnit.SECONDS) }
+        }
+    }
 }

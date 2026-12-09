@@ -54,13 +54,14 @@ class VmapReader(private val length: Long, private val range: (offset: Long, siz
         })
     }
 }
-private val zstdCompressor = ZstdCompressor()
-private val zstdDecompressor = ZstdDecompressor()
+private val zstdCompressor: ThreadLocal<ZstdCompressor> = ThreadLocal.withInitial { ZstdCompressor() }
+private val zstdDecompressor: ThreadLocal<ZstdDecompressor> = ThreadLocal.withInitial { ZstdDecompressor() }
 
 internal fun pack(raw: ByteArray): ByteArray {
     require(raw.size in 1..MAX_BLOCK)
-    val out = ByteArray(zstdCompressor.maxCompressedLength(raw.size))
-    val len = zstdCompressor.compress(raw, 0, raw.size, out, 0, out.size)
+    val compressor = zstdCompressor.get()
+    val out = ByteArray(compressor.maxCompressedLength(raw.size))
+    val len = compressor.compress(raw, 0, raw.size, out, 0, out.size)
     require(len in 1..MAX_BLOCK)
     return out.copyOf(len)
 }
@@ -124,7 +125,7 @@ private fun unpack(bytes: ByteArray, size: Int): ByteArray {
     require(declared == size.toLong()) { "Wrong Zstd content size" }
     val dst = ByteArray(size)
     val actual = try {
-        zstdDecompressor.decompress(bytes, 0, bytes.size, dst, 0, size)
+        zstdDecompressor.get().decompress(bytes, 0, bytes.size, dst, 0, size)
     } catch (e: MalformedInputException) {
         throw IllegalArgumentException("Malformed Zstd frame: ${e.message}", e)
     }
