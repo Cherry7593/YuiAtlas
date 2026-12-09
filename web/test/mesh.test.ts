@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { meshLod0 } from '../src/mesh/lod0';
 import { meshLodGrid } from '../src/mesh/lodn';
 import { mapPalette, meshResources } from '../src/mesh/palette';
-import { FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, type LayerMesh } from '../src/mesh/vertex';
+import { decodeVertex, FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, type LayerMesh } from '../src/mesh/vertex';
 import { compileResources, Dir, Layer, TintKind, unitFace, type BakedJson } from '../src/resources/baked';
 import type { Lod0Section, LodGrid } from '../src/vmap/format';
 
@@ -63,12 +63,10 @@ function readQuads(layer: LayerMesh) {
   expect(layer.vertices.byteLength).toBe(layer.quads * QUAD_BYTES);
   const view = new DataView(layer.vertices);
   return Array.from({ length: layer.quads }, (_, q) => Array.from({ length: 4 }, (_, v) => {
-    const at = (q * 4 + v) * VERTEX_BYTES;
-    const point: Point = [view.getFloat32(at, true), view.getFloat32(at + 4, true), view.getFloat32(at + 8, true)];
-    const flags = view.getUint8(at + 34);
-    return { point, flags, dir: flags & 7, u: view.getFloat32(at + 12, true), v: view.getFloat32(at + 16, true),
-      tex: view.getUint16(at + 26, true), rgb: (view.getUint8(at + 28) << 16) | (view.getUint8(at + 29) << 8) | view.getUint8(at + 30),
-      ao: view.getUint8(at + 31), sky: view.getUint8(at + 32), block: view.getUint8(at + 33), emission: view.getUint8(at + 35) };
+    const d = decodeVertex(view, (q * 4 + v) * VERTEX_BYTES);
+    const point: Point = [d.x, d.y, d.z];
+    return { point, flags: d.flags, dir: d.flags & 7, u: d.u, v: d.v, tex: d.layer, rgb: d.rgb,
+      ao: d.ao, sky: d.sky, block: d.block, emission: d.emission };
   }));
 }
 
@@ -173,6 +171,30 @@ describe('LOD0 mesh render tracks', () => {
     expect(span(lavaTop!, 1)).toEqual([1.4375, 1.4375]);
     expect(lava.flat().every((v) => v.block === 255 && v.emission === 255 && (v.flags & FLAG_EMISSIVE) !== 0)).toBe(true);
     expect(lavaTop![0]!.tex).toBe(res.fluids.lavaStill);
+  });
+});
+
+describe('compact vertex heights', () => {
+  it('keeps legal but extreme VMAP heights exact through a per-mesh y origin', () => {
+    const { pal, res } = resources();
+    const m = meshLod0(0, 0, [section([[8, 1, 8, STONE]], 200)], pal, res, { skyDefault: 15 });
+    expect(m.yBase).not.toBe(0);
+    const view = new DataView(m.solid.vertices);
+    const ys = new Set(Array.from({ length: m.solid.quads * 4 }, (_, v) => decodeVertex(view, v * VERTEX_BYTES, m.yBase).y));
+    expect([...ys].sort((a, b) => a - b)).toEqual([3201, 3202]);
+    expect(m).toMatchObject({ minY: 3201, maxY: 3202 });
+    const g = grid(2, [{ x: 0, z: 0, state: STONE, y: -3000 }]);
+    const far = meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 });
+    const fv = new DataView(far.solid.vertices);
+    const tops = Array.from({ length: far.solid.quads * 4 }, (_, v) => decodeVertex(fv, v * VERTEX_BYTES, far.yBase))
+      .filter(d => (d.flags & 7) === Dir.UP).map(d => d.y);
+    expect(new Set(tops)).toEqual(new Set([-2999]));
+  });
+
+  it('uses no y origin for ordinary Minecraft heights', () => {
+    const { pal, res } = resources();
+    expect(meshLod0(0, 0, [section([[8, 1, 8, STONE]], -4)], pal, res, { skyDefault: 15 }).yBase).toBe(0);
+    expect(meshLod0(0, 0, [section([[8, 15, 8, STONE]], 126)], pal, res, { skyDefault: 15 }).yBase).toBe(0);
   });
 });
 

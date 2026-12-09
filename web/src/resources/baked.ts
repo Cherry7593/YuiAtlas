@@ -93,6 +93,60 @@ export const QI_AO = 9;
 /** Per quad tile affine (A.uv, B.uv, C.uv) in 1/32 sprite units; only valid when `quadTileable`. */
 export const QT = 6;
 export const TILE_SCALE = 32;
+/** Shared tile affine ids (identical in every table): fluid / LOD tops, fluid sides, then the six default unit faces. */
+export const AFFINE_TOP = 0;
+export const AFFINE_SIDE = 1;
+/** The compact vertex format stores the affine id in 10 bits. */
+export const MAX_AFFINES = 1024;
+
+/**
+ * Interned tile affines (6 × int8 in 1/32 sprite units each). The renderer uploads the table once; vertices
+ * only carry the id. Workers receive a sealed copy: a quad whose affine is not already known stays untiled
+ * (still correct, just not greedily merged), so ids never diverge between threads.
+ */
+export class AffineTable {
+  readonly values: number[] = [];
+  private readonly keys = new Map<string, number>();
+
+  constructor(flat?: ArrayLike<number> | null, readonly sealed = false) {
+    if (flat && flat.length) {
+      for (let i = 0; i + QT <= flat.length; i += QT) this.put(Array.prototype.slice.call(flat, i, i + QT) as number[]);
+      return;
+    }
+    this.put([0, 0, 32, 0, 0, 32]);
+    this.put([0, 32, 32, 0, 0, -32]);
+    const f = new Float32Array(QF);
+    for (let d = 0; d < 6; d++) {
+      const { pos, uv } = unitFace(d);
+      f.set(pos, 0);
+      f.set(uv, 12);
+      const a = tileAffine(f, 0, d);
+      if (a) this.put(a);
+    }
+  }
+
+  get count(): number { return this.values.length / QT; }
+
+  private put(a: readonly number[]): number {
+    const key = a.join(',');
+    const known = this.keys.get(key);
+    if (known !== undefined) return known;
+    const id = this.count;
+    this.keys.set(key, id);
+    for (let k = 0; k < QT; k++) this.values.push(a[k]!);
+    return id;
+  }
+
+  /** Id of an affine, interning it when allowed; -1 when unknown to a sealed table or the table is full. */
+  intern(a: readonly number[]): number {
+    const known = this.keys.get(a.join(','));
+    if (known !== undefined) return known;
+    if (this.sealed || this.count >= MAX_AFFINES) return -1;
+    return this.put(a);
+  }
+
+  flat(): Int8Array { return Int8Array.from(this.values); }
+}
 
 /** A weighted list of quad sets: `weights[i]` → `quads[i]`. */
 export interface Weighted {
@@ -137,6 +191,10 @@ export interface CompiledResources {
   quadI: Int32Array;
   quadT: Int8Array;
   quadTileable: Uint8Array;
+  /** Interned tile affine id per quad (-1 = not tileable). */
+  quadAffine: Int16Array;
+  /** Flat affine table (6 × int8 per id) shared with the renderer. */
+  affines: Int8Array;
   quadCount: number;
   blockNames: string[];
   blocks: CompiledBlock[];
@@ -252,14 +310,27 @@ export class QuadTable {
   i: Int32Array;
   t: Int8Array;
   tileable: Uint8Array;
+  affine: Int16Array;
   count: number;
+  readonly affines: AffineTable;
 
-  constructor(f: Float32Array, i: Int32Array, t: Int8Array, tileable: Uint8Array, count: number) {
+  constructor(f: Float32Array, i: Int32Array, t: Int8Array, tileable: Uint8Array, count: number,
+    affine?: Int16Array, affines: AffineTable = new AffineTable()) {
     this.f = f;
     this.i = i;
     this.t = t;
     this.tileable = tileable;
     this.count = count;
+    this.affines = affines;
+    this.affine = new Int16Array(tileable.length).fill(-1);
+    if (affine) this.affine.set(affine.subarray(0, Math.min(affine.length, this.affine.length)));
+    else for (let q = 0; q < count; q++) if (tileable[q]) this.affine[q] = this.lookup(q);
+  }
+
+  private lookup(q: number): number {
+    const id = this.affines.intern(Array.from(this.t.subarray(q * QT, q * QT + QT)));
+    if (id < 0) this.tileable[q] = 0;
+    return id;
   }
 
   static empty(capacity = 64): QuadTable {
@@ -276,6 +347,9 @@ export class QuadTable {
     t.set(this.t);
     const tl = new Uint8Array(cap);
     tl.set(this.tileable);
+    const af = new Int16Array(cap).fill(-1);
+    af.set(this.affine);
+    this.affine = af;
     this.f = f;
     this.i = i;
     this.t = t;
@@ -293,9 +367,11 @@ export class QuadTable {
     const dir = ints[QI_DIR]!;
     if (dir >= 0 && dir < 6 && fullFace(this.f, fb, dir)) {
       const aff = tileAffine(this.f, fb, dir);
-      if (aff) {
+      const id = aff ? this.affines.intern(aff) : -1;
+      if (id >= 0) {
         this.tileable[q] = 1;
-        for (let k = 0; k < QT; k++) this.t[q * QT + k] = aff[k]!;
+        this.affine[q] = id;
+        for (let k = 0; k < QT; k++) this.t[q * QT + k] = aff![k]!;
       }
     }
     return q;
@@ -448,6 +524,8 @@ export function compileResources(json: BakedJson | null, colormaps: Colormaps = 
     quadI: table.i,
     quadT: table.t,
     quadTileable: table.tileable,
+    quadAffine: table.affine,
+    affines: table.affines.flat(),
     quadCount: table.count,
     blockNames,
     blocks,

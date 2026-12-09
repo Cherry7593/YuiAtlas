@@ -1,28 +1,56 @@
-import { QUAD_BYTES, VERTEX_BYTES, type LayerMesh, type MeshResult } from '../../mesh/vertex';
+import { LAYER_OFFSET, QUAD_BYTES, VERTEX_BYTES, type LayerMesh, type MeshResult } from '../../mesh/vertex';
 import type { Vec3 } from '../math';
 import type { Materials } from './materials';
 
 type GL = WebGL2RenderingContext;
-interface Run { page: number; first: number; count: number }
-interface LayerBuffer {
+export interface Run { page: number; first: number; count: number }
+export interface LayerBuffer {
   vao: WebGLVertexArrayObject;
   vertices: WebGLBuffer;
   indices: WebGLBuffer | null;
+  quads: number;
+  /** One run per texture page in use (never one per alternating quad). */
   runs: Run[];
   sort?: (forward: Vec3) => void;
 }
 export interface ChunkBuffer {
+  /** Unique per upload: identifies this exact geometry (shadow cache signatures). */
+  id: number;
   x: number;
   z: number;
+  lod: number;
+  /** Packed y origin of this mesh (`MeshResult.yBase`). */
+  yBase: number;
   minY: number;
   maxY: number;
   layers: (LayerBuffer | null)[];
 }
 
+let nextChunkId = 1;
+
 function indices(dst: Uint32Array, at: number, q: number): void {
   const v = q * 4;
   dst[at] = v; dst[at + 1] = v + 1; dst[at + 2] = v + 2;
   dst[at + 3] = v; dst[at + 4] = v + 2; dst[at + 5] = v + 3;
+}
+
+/** Bind the compact 20-byte vertex layout (see mesh/vertex.ts) on the current VAO. */
+export function bindVertexLayout(gl: GL): void {
+  const S = VERTEX_BYTES;
+  const float = (i: number, size: number, type: number, off: number, normalized: boolean) => {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, size, type, normalized, S, off);
+  };
+  const int = (i: number, off: number) => {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribIPointer(i, 1, gl.UNSIGNED_INT, S, off);
+  };
+  float(0, 2, gl.UNSIGNED_SHORT, 0, false); // x, z (fixed point)
+  int(1, 4); // y | flags | emission
+  float(2, 4, gl.UNSIGNED_BYTE, 8, true); // tint rgb + ao
+  float(3, 2, gl.UNSIGNED_BYTE, 12, true); // sky, block light
+  float(4, 1, gl.UNSIGNED_SHORT, LAYER_OFFSET, false); // texture layer
+  int(5, 16); // uv or tile (s, t, affine id)
 }
 
 /** Most layers share the same immutable quad topology. Only blended geometry needs a sortable index buffer. */
@@ -56,7 +84,7 @@ export class Geometry {
     const pages = new Uint16Array(n);
     const counts = new Map<number, number>();
     for (let i = 0; i < n; i++) {
-      const global = layerIds[(i * QUAD_BYTES + 26) / 2]!;
+      const global = layerIds[(i * QUAD_BYTES + LAYER_OFFSET) / 2]!;
       if (global >= m.pageOf.length) throw new Error('网格与材质版本不匹配');
       const page = m.pageOf[global]!;
       pages[i] = page;
@@ -72,17 +100,15 @@ export class Geometry {
     }
     // Pack opaque batches together once. Translucent vertices keep their original quad ids for depth sorting.
     const src = new Uint8Array(mesh.vertices);
-    const data = m.pages.length === 1 ? src : new Uint8Array(src.length);
-    if (data !== src) {
-      const local = new Uint16Array(data.buffer);
-      for (let i = 0; i < n; i++) {
-        const page = pages[i]!;
-        const dst = blended ? i : cursors.get(page)!;
-        if (!blended) cursors.set(page, dst + 1);
-        data.set(src.subarray(i * QUAD_BYTES, (i + 1) * QUAD_BYTES), dst * QUAD_BYTES);
-        const slice = m.sliceOf[layerIds[(i * QUAD_BYTES + 26) / 2]!]!;
-        for (let k = 0; k < 4; k++) local[(dst * QUAD_BYTES + k * VERTEX_BYTES + 26) / 2] = slice;
-      }
+    const data = new Uint8Array(src.length);
+    const local = new Uint16Array(data.buffer);
+    for (let i = 0; i < n; i++) {
+      const page = pages[i]!;
+      const dst = blended || counts.size === 1 ? i : cursors.get(page)!;
+      if (!blended && counts.size > 1) cursors.set(page, dst + 1);
+      data.set(src.subarray(i * QUAD_BYTES, (i + 1) * QUAD_BYTES), dst * QUAD_BYTES);
+      const slice = m.sliceOf[layerIds[(i * QUAD_BYTES + LAYER_OFFSET) / 2]!]!;
+      for (let k = 0; k < 4; k++) local[(dst * QUAD_BYTES + k * VERTEX_BYTES + LAYER_OFFSET) / 2] = slice;
     }
     if (!blended) this.ensure(n);
     const vao = gl.createVertexArray(), vertices = gl.createBuffer();
@@ -95,22 +121,15 @@ export class Geometry {
     gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynamic ?? this.shared);
-    const attr = (i: number, size: number, type: number, off: number, normalized = false) => {
-      gl.enableVertexAttribArray(i);
-      gl.vertexAttribPointer(i, size, type, normalized, VERTEX_BYTES, off);
-    };
-    attr(0, 3, gl.FLOAT, 0); attr(1, 2, gl.FLOAT, 12);
-    attr(2, 4, gl.BYTE, 20); attr(3, 2, gl.BYTE, 24);
-    attr(4, 1, gl.UNSIGNED_SHORT, 26); attr(5, 4, gl.UNSIGNED_BYTE, 28, true);
-    attr(6, 4, gl.UNSIGNED_BYTE, 32);
+    bindVertexLayout(gl);
     gl.bindVertexArray(null);
-    const layer: LayerBuffer = { vao, vertices, indices: dynamic, runs };
+    const layer: LayerBuffer = { vao, vertices, indices: dynamic, quads: n, runs };
     if (dynamic) layer.sort = makeSorter(gl, vao, data, pages, runs);
     return layer;
   }
 
   upload(mesh: MeshResult, m: Materials): ChunkBuffer {
-    const c: ChunkBuffer = { x: mesh.scX * 64, z: mesh.scZ * 64, minY: mesh.minY, maxY: mesh.maxY, layers: [] };
+    const c: ChunkBuffer = { id: nextChunkId++, x: mesh.scX * 64, z: mesh.scZ * 64, lod: mesh.lod, yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, layers: [] };
     try {
       for (const [i, layer] of [mesh.solid, mesh.cutout, mesh.translucent].entries()) c.layers.push(this.layer(layer, m, i === 2));
       return c;
@@ -127,17 +146,45 @@ export class Geometry {
   dispose(): void { this.gl.deleteBuffer(this.shared); }
 }
 
-function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[]): (forward: Vec3) => void {
-  const n = pages.length, pos = new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4);
-  const centers = new Float32Array(n * 3), depths = new Float32Array(n);
-  const order = new Uint32Array(n), elements = new Uint32Array(n * 6);
+/** Quad centres (superchunk-relative) decoded from the packed positions. */
+export function quadCenters(data: Uint8Array, n: number): Float32Array {
+  const u16 = new Uint16Array(data.buffer, data.byteOffset, data.byteLength >> 1);
+  const u32 = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >> 2);
+  const centers = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) {
-    order[i] = i;
-    for (let j = 0; j < 3; j++) {
-      const v = i * QUAD_BYTES / 4 + j;
-      centers[i * 3 + j] = (pos[v]! + pos[v + 9]! + pos[v + 18]! + pos[v + 27]!) / 4;
+    let x = 0, y = 0, z = 0;
+    for (let k = 0; k < 4; k++) {
+      const v = i * 4 + k, h = v * VERTEX_BYTES >> 1;
+      x += u16[h]!;
+      z += u16[h + 1]!;
+      y += u32[(v * VERTEX_BYTES >> 2) + 1]! & 0xfffff;
     }
+    centers[i * 3] = x / 1024 - 32;
+    centers[i * 3 + 1] = y / 1024 - 2048;
+    centers[i * 3 + 2] = z / 1024 - 32;
   }
+  return centers;
+}
+
+/**
+ * Back-to-front sorter for one translucent layer. Quads are sorted by view depth, then stably bucketed by
+ * texture page, so the layer always draws with at most one run per page (normally exactly one): thousands of
+ * alternating water / glass quads never turn into thousands of draw calls.
+ */
+export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[]): (forward: Vec3) => void {
+  const n = pages.length;
+  const centers = quadCenters(data, n);
+  const depths = new Float32Array(n);
+  const order = new Uint32Array(n), elements = new Uint32Array(n * 6);
+  const distinct = [...new Set(pages)].sort((a, b) => a - b);
+  const counts = new Map(distinct.map(p => [p, 0]));
+  for (const p of pages) counts.set(p, counts.get(p)! + 1);
+  const starts = new Map<number, number>();
+  let at = 0;
+  for (const p of distinct) { starts.set(p, at); at += counts.get(p)!; }
+  const cursor = new Uint32Array(distinct.length);
+  const slot = new Map(distinct.map((p, i) => [p, i]));
+  for (let i = 0; i < n; i++) order[i] = i;
   let direction = -1;
   return (f) => {
     // Translation does not change relative view depths. Re-sort only after a noticeable rotation.
@@ -147,12 +194,10 @@ function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages
     for (let i = 0; i < n; i++) depths[i] = centers[i * 3]! * f[0] + centers[i * 3 + 1]! * f[1] + centers[i * 3 + 2]! * f[2];
     order.sort((a, b) => depths[b]! - depths[a]! || a - b);
     runs.length = 0;
-    let run: Run | undefined;
+    distinct.forEach((p, i) => { cursor[i] = starts.get(p)!; runs.push({ page: p, first: starts.get(p)!, count: counts.get(p)! }); });
     for (let i = 0; i < n; i++) {
-      const q = order[i]!, page = pages[q]!;
-      if (!run || run.page !== page) { run = { page, first: i, count: 0 }; runs.push(run); }
-      run.count++;
-      indices(elements, i * 6, q);
+      const q = order[i]!, s = slot.get(pages[q]!)!;
+      indices(elements, cursor[s]!++ * 6, q);
     }
     gl.bindVertexArray(vao);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.DYNAMIC_DRAW);

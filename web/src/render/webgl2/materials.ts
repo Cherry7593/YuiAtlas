@@ -1,25 +1,33 @@
-import { COLORMAP_IDS, compileResources, type BakedJson, type CompiledResources } from '../../resources/baked';
+import { COLORMAP_IDS, compileResources, QT, type BakedJson, type CompiledResources } from '../../resources/baked';
 
 interface Page {
   texture: WebGLTexture;
   width: number;
   height: number;
+  levels: number;
   layers: number[];
 }
-interface Animation {
+
+/** One animated layer: every frame keeps a CPU-side mip chain, so playback never regenerates mipmaps on the GPU. */
+export interface Animation {
   page: number;
   slice: number;
-  frames: Uint8Array[];
+  /** frames[i][level]: RGBA8 pixels of frame i at mip level `level`. */
+  frames: Uint8Array[][];
   ends: number[];
   order: number[];
-  blend: Uint8Array | null;
+  /** Scratch mip chain for interpolated frames, null for stepped animations. */
+  blend: Uint8Array[] | null;
   displayed: number;
 }
+
 export interface Materials {
   resources: CompiledResources;
   pages: Page[];
   pageOf: Uint16Array;
   sliceOf: Uint16Array;
+  /** Tile affine table (2 RGBA32F texels per id), sampled with texelFetch in the vertex shaders. */
+  affines: WebGLTexture;
   animate(tick: number): void;
   dispose(): void;
 }
@@ -37,12 +45,61 @@ export function averageRGB(px: Uint8Array): number {
   return a ? ((r / a) << 16) | ((g / a) << 8) | ((b / a) | 0) : 0;
 }
 
-function upload(gl: WebGL2RenderingContext, p: Page, z: number, rgba: Uint8Array): void {
-  gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
-  gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, z, p.width, p.height, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+export function mipLevels(width: number, height: number): number {
+  return 1 + Math.floor(Math.log2(Math.max(width, height)));
 }
 
-/** Keep full native frame resolution. Different sizes, animations, and hardware layer limits start new pages. */
+/** Box-filtered mip chain (level 0 is `px` itself), the same reduction GL's generateMipmap performs. */
+export function mipChain(px: Uint8Array, width: number, height: number, levels = mipLevels(width, height)): Uint8Array[] {
+  const out = [px];
+  let w = width, h = height, src = px;
+  for (let l = 1; l < levels; l++) {
+    const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1);
+    const dst = new Uint8Array(nw * nh * 4);
+    for (let y = 0; y < nh; y++) {
+      const y0 = Math.min(h - 1, y * 2), y1 = Math.min(h - 1, y * 2 + 1);
+      for (let x = 0; x < nw; x++) {
+        const x0 = Math.min(w - 1, x * 2), x1 = Math.min(w - 1, x * 2 + 1);
+        const a = (y0 * w + x0) * 4, b = (y0 * w + x1) * 4, c = (y1 * w + x0) * 4, d = (y1 * w + x1) * 4;
+        const o = (y * nw + x) * 4;
+        for (let k = 0; k < 4; k++) dst[o + k] = (src[a + k]! + src[b + k]! + src[c + k]! + src[d + k]! + 2) >> 2;
+      }
+    }
+    out.push(dst);
+    src = dst; w = nw; h = nh;
+  }
+  return out;
+}
+
+function upload(gl: WebGL2RenderingContext, p: Page, z: number, rgba: Uint8Array, level = 0): void {
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
+  const w = Math.max(1, p.width >> level), h = Math.max(1, p.height >> level);
+  gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, level, 0, 0, z, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+}
+
+function affineTexture(gl: WebGL2RenderingContext, flat: ArrayLike<number>): WebGLTexture {
+  const texture = gl.createTexture();
+  if (!texture) throw new Error('无法分配贴图仿射表');
+  const count = Math.max(1, Math.floor(flat.length / QT));
+  const data = new Float32Array(count * 8);
+  for (let i = 0; i * QT < flat.length; i++) {
+    for (let k = 0; k < 4; k++) data[i * 8 + k] = flat[i * QT + k]!;
+    data[i * 8 + 4] = flat[i * QT + 4]!;
+    data[i * 8 + 5] = flat[i * QT + 5]!;
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, count * 2, 1, 0, gl.RGBA, gl.FLOAT, data);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return texture;
+}
+
+/**
+ * Keep full native frame resolution. Every texture of the same size shares one array page (animated or
+ * not), so a superchunk's translucent water / ice / glass normally draws with a single page binding;
+ * only a different size or the hardware layer limit opens another page.
+ */
 export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | null): Materials {
   const resources = compileResources(json);
   const ids = resources.layerIds;
@@ -52,19 +109,20 @@ export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | 
   const pageOf = new Uint16Array(ids.length), sliceOf = new Uint16Array(ids.length);
   const pages: Page[] = [];
   const open = new Map<string, number>();
-  const dispose = () => { for (const p of pages) gl.deleteTexture(p.texture); };
+  let affines: WebGLTexture | null = null;
+  const dispose = () => { for (const p of pages) gl.deleteTexture(p.texture); gl.deleteTexture(affines); };
   try {
     for (let i = 0; i < ids.length; i++) {
       const t = i ? json?.textures[ids[i]!] : undefined;
       // White shares the most common (vanilla 16x16) page when possible.
       const width = t?.w ?? (json ? 16 : 1), height = t?.h ?? (json ? 16 : 1);
       if (!Number.isInteger(width) || !Number.isInteger(height) || Math.min(width, height) < 1 || Math.max(width, height) > maxSize) throw new Error(`不支持的纹理尺寸：${width}×${height}`);
-      const k = `${width}/${height}/${Boolean(t?.anim && t.anim.order.length > 1)}`;
+      const k = `${width}/${height}`;
       let page = open.get(k);
       if (page === undefined || pages[page]!.layers.length === limit) {
         const texture = gl.createTexture();
         if (!texture) throw new Error('无法分配纹理页');
-        page = pages.push({ texture, width, height, layers: [] }) - 1;
+        page = pages.push({ texture, width, height, levels: mipLevels(width, height), layers: [] }) - 1;
         open.set(k, page);
       }
       pageOf[i] = page;
@@ -75,17 +133,52 @@ export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | 
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
       if (anisotropic) gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisotropic.TEXTURE_MAX_ANISOTROPY_EXT,
         Math.min(4, gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
-      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1 + Math.floor(Math.log2(Math.max(p.width, p.height))), gl.RGBA8, p.width, p.height, p.layers.length);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, p.levels, gl.RGBA8, p.width, p.height, p.layers.length);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
     }
     const white = pages[0]!;
-    upload(gl, white, 0, new Uint8Array(white.width * white.height * 4).fill(255));
-    if (!json) gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    const blank = new Uint8Array(white.width * white.height * 4).fill(255);
+    mipChain(blank, white.width, white.height, white.levels).forEach((px, level) => upload(gl, white, 0, px, level));
+    affines = affineTexture(gl, resources.affines);
   } catch (err) { dispose(); throw err; }
-  return { resources, pageOf, sliceOf, pages, dispose, animate: () => {} };
+  return { resources, pageOf, sliceOf, pages, affines, dispose, animate: () => {} };
+}
+
+/**
+ * Playback for animated layers. Only the changed slices are re-uploaded, each mip level with its own
+ * texSubImage3D from the precomputed chain: the render loop never calls generateMipmap.
+ */
+export function animator(gl: WebGL2RenderingContext, pages: readonly Page[], animations: Animation[]): (tick: number) => void {
+  let lastTick = -1;
+  return (tick) => {
+    if (!animations.length || tick === lastTick) return;
+    lastTick = tick;
+    for (const a of animations) {
+      const t = tick % a.ends[a.ends.length - 1]!;
+      let i = 0;
+      while (t >= a.ends[i]!) i++;
+      const idx = a.order[i]!;
+      const start = i ? a.ends[i - 1]! : 0;
+      const stamp = a.blend ? t : idx;
+      if (stamp === a.displayed) continue;
+      a.displayed = stamp;
+      let chain = a.frames[idx]!;
+      if (a.blend && t !== start) {
+        const next = a.frames[a.order[(i + 1) % a.order.length]!]!;
+        const f = (t - start) / (a.ends[i]! - start);
+        for (let l = 0; l < chain.length; l++) {
+          const src = chain[l]!, dst = a.blend[l]!, nx = next[l]!;
+          for (let j = 0; j < src.length; j++) dst[j] = Math.round(src[j]! * (1 - f) + nx[j]! * f);
+        }
+        chain = a.blend;
+      }
+      const page = pages[a.page]!;
+      for (let l = 0; l < chain.length; l++) upload(gl, page, a.slice, chain[l]!, l);
+    }
+  };
 }
 
 /** Decode each unique source sheet once, then release it before the next decode. */
@@ -135,40 +228,20 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
         const ends: number[] = [];
         let end = 0;
         t.anim.order.forEach((f, i) => { frame(f); ends.push(end += Math.max(1, t.anim!.times[i] ?? 1)); });
-        animations.push({ page, slice, frames, ends, order: t.anim.order, blend: t.anim.interp ? new Uint8Array(px.length) : null, displayed: -1 });
+        const levels = m.pages[page]!.levels;
+        const chains: Uint8Array[][] = [];
+        frames.forEach((f, i) => { if (f) chains[i] = mipChain(f, t.w, t.h, levels); });
+        animations.push({
+          page, slice, frames: chains, ends, order: t.anim.order,
+          blend: t.anim.interp ? chains[first]!.map(l => new Uint8Array(l.length)) : null, displayed: -1,
+        });
       }
     }
   }
+  // One-time load step for the static layers; animations refresh their own mip chains afterwards.
   for (const p of m.pages) {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
     gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
   }
-  let lastTick = -1;
-  m.animate = (tick) => {
-    if (!animations.length || tick === lastTick) return;
-    lastTick = tick;
-    const dirty = new Set<number>();
-    for (const a of animations) {
-      const t = tick % a.ends[a.ends.length - 1]!;
-      const i = a.ends.findIndex((end) => t < end);
-      const idx = a.order[i]!;
-      const stamp = a.blend ? t : idx;
-      if (stamp === a.displayed) continue;
-      a.displayed = stamp;
-      let px = a.frames[idx]!;
-      const start = i ? a.ends[i - 1]! : 0;
-      if (a.blend && t !== start) {
-        const next = a.frames[a.order[(i + 1) % a.order.length]!]!;
-        const f = (t - start) / (a.ends[i]! - start);
-        for (let j = 0; j < px.length; j++) a.blend[j] = Math.round(px[j]! * (1 - f) + next[j]! * f);
-        px = a.blend;
-      }
-      upload(gl, m.pages[a.page]!, a.slice, px);
-      dirty.add(a.page);
-    }
-    for (const page of dirty) {
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, m.pages[page]!.texture);
-      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
-    }
-  };
+  m.animate = animator(gl, m.pages, animations);
 }

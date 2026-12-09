@@ -1,6 +1,7 @@
 /** Per-world palette → compiled blocks / biome colours, resolved inside mesh workers. */
 import { biomeColors, type BiomeColors } from '../resources/biomes';
 import {
+  AffineTable,
   QuadTable,
   syntheticBlock,
   type CompiledBlock,
@@ -22,7 +23,7 @@ export function meshResources(c: CompiledResources): MeshResources {
   c.blockNames.forEach((n, i) => byName.set(n, c.blocks[i]!));
   return {
     hasResources: c.hasResources,
-    quads: new QuadTable(c.quadF, c.quadI, c.quadT, c.quadTileable, c.quadCount),
+    quads: new QuadTable(c.quadF, c.quadI, c.quadT, c.quadTileable, c.quadCount, c.quadAffine, new AffineTable(c.affines, true)),
     byName,
     layerAvg: c.layerAvg,
     fluids: c.fluids,

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { meshLod0 } from '../src/mesh/lod0';
 import { meshLodGrid } from '../src/mesh/lodn';
 import { mapPalette, meshResources } from '../src/mesh/palette';
-import { QUAD_BYTES, VERTEX_BYTES, type LayerMesh } from '../src/mesh/vertex';
+import { decodeVertex, QUAD_BYTES, VERTEX_BYTES, type LayerMesh } from '../src/mesh/vertex';
 import { compileResources, Dir, Layer, Track, unitFace, WHITE_LAYER, type BakedJson } from '../src/resources/baked';
 import type { Lod0Section, LodGrid } from '../src/vmap/format';
 
@@ -89,14 +89,8 @@ function readQuads(layer: LayerMesh) {
   const view = new DataView(layer.vertices);
   return Array.from({ length: layer.quads }, (_, q) =>
     Array.from({ length: 4 }, (_, v) => {
-      const at = (q * 4 + v) * VERTEX_BYTES;
-      const flags = view.getUint8(at + 34);
-      return {
-        point: [view.getFloat32(at, true), view.getFloat32(at + 4, true), view.getFloat32(at + 8, true)] as [number, number, number],
-        dir: flags & 7,
-        tex: view.getUint16(at + 26, true),
-        rgb: (view.getUint8(at + 28) << 16) | (view.getUint8(at + 29) << 8) | view.getUint8(at + 30),
-      };
+      const d = decodeVertex(view, (q * 4 + v) * VERTEX_BYTES);
+      return { point: [d.x, d.y, d.z] as [number, number, number], dir: d.flags & 7, tex: d.layer, rgb: d.rgb };
     }),
   );
 }

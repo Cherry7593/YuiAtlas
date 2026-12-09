@@ -4,11 +4,11 @@
  * show background. Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
  * use the texture's average colour; biome tint and recorded lighting are preserved.
  */
-import { DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, QT, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
+import { AFFINE_TOP, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
 import type { LodGrid } from '../vmap/format';
 import { tintColor } from './lod0';
 import type { MeshResources, PaletteMapping } from './palette';
-import { FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, VertexWriter, emptyMesh, type MeshResult } from './vertex';
+import { FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, VertexWriter, emptyMesh, yBaseFor, type MeshResult } from './vertex';
 
 /** Rect corners 0=(s0,t0) 1=(s1,t0) 2=(s1,t1) 3=(s0,t1) in CCW-from-outside order per direction. */
 const ORDER: number[][] = [];
@@ -31,7 +31,6 @@ for (let d = 0; d < 6; d++) {
 }
 
 const LAVA_RGB = 0xd96415;
-const TILE_ID = new Int8Array([0, 0, 32, 0, 0, 32]);
 
 export interface LodOptions {
   skyDefault: number;
@@ -49,8 +48,8 @@ interface CellStyle {
   top: number;
   topLayer: number;
   topRgb: number;
-  topTile: Int8Array | null;
-  topTileOff: number;
+  /** Interned tile affine id of the top texture, -1 = flat colour. */
+  topAffine: number;
   sideRgb: number;
   flags: number;
   emission: number;
@@ -67,7 +66,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
     const b = pal.blocks[g.states[i]!]!;
     const biome = pal.biomes[g.biomes[i]!];
     const h = g.heights[i]!;
-    const st: CellStyle = { empty: false, top: h + 1, topLayer: WHITE_LAYER, topRgb: 0x808080, topTile: null, topTileOff: 0, sideRgb: 0x707070, flags: 0, emission: 0 };
+    const st: CellStyle = { empty: false, top: h + 1, topLayer: WHITE_LAYER, topRgb: 0x808080, topAffine: -1, sideRgb: 0x707070, flags: 0, emission: 0 };
     if (b.track === Track.AIR && b.fluid === Fluid.NONE) {
       st.empty = true;
       styles[i] = st;
@@ -96,7 +95,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
       st.topLayer = water ? res.fluids.waterStill : res.fluids.lavaStill;
       // Resource-less lava samples the white layer, so give it its own orange instead of white.
       st.topRgb = water ? tintColor(4, 0, biome) : st.topLayer === WHITE_LAYER ? LAVA_RGB : 0xffffff;
-      st.topTile = TILE_ID;
+      st.topAffine = AFFINE_TOP;
       st.sideRgb = water ? multiply(res.layerAvg[st.topLayer] ?? 0xffffff, st.topRgb) : LAVA_RGB;
       st.flags = FLAG_TILE | FLAG_OPAQUE | (water ? FLAG_WATER : FLAG_EMISSIVE);
       st.emission = water ? 0 : 15;
@@ -113,8 +112,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
       if (!b.lodFlat && Q.tileable[top]) {
         st.topLayer = tex;
         st.topRgb = tint;
-        st.topTile = Q.t;
-        st.topTileOff = top * QT;
+        st.topAffine = Q.affine[top]!;
         st.flags = FLAG_TILE;
       } else {
         st.topRgb = multiply(res.layerAvg[tex] ?? 0xffffff, tint);
@@ -132,6 +130,9 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
   if (!any) return emptyMesh(scX, scZ, g.lod);
 
   const writer = new VertexWriter(w * w * 4 * 3);
+  let hLo = Infinity, hHi = -Infinity;
+  for (let i = 0; i < w * w; i++) if (!styles[i]!.empty) { hLo = Math.min(hLo, styles[i]!.top); hHi = Math.max(hHi, styles[i]!.top); }
+  writer.yBase = yBaseFor(hLo - (step * 2 + 6), hHi);
   let minY = Infinity;
   let maxY = -Infinity;
   const skirt = step * 2 + 6;
@@ -146,8 +147,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
     t1: number,
     layer: number,
     rgb: number,
-    tile: Int8Array | null,
-    tileOff: number,
+    affine: number,
     flags: number,
     sky: number,
     blk: number,
@@ -165,7 +165,8 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
       p[axis] = plane;
       p[sa] = s;
       p[ta] = t;
-      wr.vertex(v + k, p[0]!, p[1]!, p[2]!, s, t, tile, tileOff, layer, rgb, 255, sky, blk, flags | dir, emission);
+      // Flat-colour quads sample the white layer: their uv does not matter.
+      wr.vertex(v + k, p[0]!, p[1]!, p[2]!, affine < 0 ? 0 : s, affine < 0 ? 0 : t, affine, layer, rgb, 255, sky, blk, flags | dir, emission);
     }
   };
 
@@ -180,7 +181,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
       const x0 = gx * step;
       const z0 = gz * step;
       const top = st.top;
-      rect(writer, 1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topTile, st.topTileOff, st.flags, sky, blk, st.emission * 17);
+      rect(writer, 1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17);
       if (top > maxY) maxY = top;
       // skirts: N(-z) S(+z) W(-x) E(+x)
       for (const dir of [2, 3, 4, 5]) {
@@ -198,7 +199,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
         const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
         const [sa] = tangentAxes(dir);
         const s0 = sa === 0 ? x0 : z0;
-        rect(writer, dir, plane, s0, s0 + step, bottom, top, WHITE_LAYER, st.sideRgb, null, 0, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 17), blk, st.emission * 17);
+        rect(writer, dir, plane, s0, s0 + step, bottom, top, WHITE_LAYER, st.sideRgb, -1, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 17), blk, st.emission * 17);
       }
       if (top < minY) minY = top;
     }
@@ -207,6 +208,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
     scX,
     scZ,
     lod: g.lod,
+    yBase: writer.yBase,
     solid: { vertices: writer.take(), quads: writer.quads },
     cutout: { vertices: new ArrayBuffer(0), quads: 0 },
     translucent: { vertices: new ArrayBuffer(0), quads: 0 },

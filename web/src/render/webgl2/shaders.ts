@@ -1,15 +1,35 @@
 /** GLSL ES 3.00 programs for the WebGL2 backend. */
 
+/** Compact 20-byte vertex (see mesh/vertex.ts), decoded once per vertex. */
 const COMMON_VS = /* glsl */ `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec2 aUV;
-layout(location = 2) in vec4 aTileAB;
-layout(location = 3) in vec2 aTileC;
+precision highp int;
+precision highp sampler2D;
+layout(location = 0) in vec2 aXZ;
+layout(location = 1) in uint aYFlags;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in vec2 aLight;
 layout(location = 4) in float aLayer;
-layout(location = 5) in vec4 aColor;
-layout(location = 6) in vec4 aLight;
+layout(location = 5) in uint aUV;
 uniform vec3 uOffset;
+uniform sampler2D uAffine;
+vec3 vertexPos() {
+  return vec3(aXZ.x / 256.0 - 32.0, float(aYFlags & 0xFFFFFu) / 256.0 - 2048.0, aXZ.y / 256.0 - 32.0);
+}
+int vertexFlags() { return int((aYFlags >> 20u) & 0xFFu); }
+float vertexEmission() { return float(aYFlags >> 28u) / 15.0; }
+/** Direct sprite uv, or tile (s, t) plus its sprite affine A + fract(s)·B + fract(t)·C. */
+vec2 vertexUV(int flags, out vec4 tileAB, out vec2 tileC) {
+  if ((flags & 8) != 0) {
+    int id = int(aUV >> 22u);
+    tileAB = texelFetch(uAffine, ivec2(id * 2, 0), 0) / 32.0;
+    tileC = texelFetch(uAffine, ivec2(id * 2 + 1, 0), 0).xy / 32.0;
+    return vec2(float(aUV & 2047u), float((aUV >> 11u) & 2047u)) / 16.0;
+  }
+  tileAB = vec4(0.0);
+  tileC = vec2(0.0);
+  return vec2(float(aUV & 65535u), float(aUV >> 16u)) / 4096.0 - 8.0;
+}
 `;
 
 const DIR_NORMAL = /* glsl */ `
@@ -31,27 +51,25 @@ export const MAIN_VS =
 uniform mat4 uViewProj;
 uniform mat4 uShadowMat;
 out vec2 vUV;
-out vec4 vTileAB;
-out vec2 vTileC;
+flat out vec4 vTileAB;
+flat out vec2 vTileC;
 flat out float vLayer;
 out vec4 vColor;
 out vec2 vLight;
-out float vEmission;
+flat out float vEmission;
 flat out int vFlags;
 out vec3 vRel;
 out vec4 vShadowPos;
 void main() {
-  vec3 rel = aPos + uOffset;
+  vec3 rel = vertexPos() + uOffset;
   vRel = rel;
   gl_Position = uViewProj * vec4(rel, 1.0);
-  vUV = aUV;
-  vTileAB = aTileAB / 32.0;
-  vTileC = aTileC / 32.0;
+  vFlags = vertexFlags();
+  vUV = vertexUV(vFlags, vTileAB, vTileC);
   vLayer = aLayer;
   vColor = aColor;
-  vLight = aLight.xy / 255.0;
-  vEmission = aLight.w / 255.0;
-  vFlags = int(aLight.z + 0.5);
+  vLight = aLight;
+  vEmission = vertexEmission();
   vec3 n = dirNormal(vFlags & 7);
   vShadowPos = uShadowMat * vec4(rel + n * 0.04, 1.0);
 }
@@ -76,12 +94,12 @@ uniform vec2 uFog;
 uniform float uShadowOn;
 uniform float uShadowTexel;
 in vec2 vUV;
-in vec4 vTileAB;
-in vec2 vTileC;
+flat in vec4 vTileAB;
+flat in vec2 vTileC;
 flat in float vLayer;
 in vec4 vColor;
 in vec2 vLight;
-in float vEmission;
+flat in float vEmission;
 flat in int vFlags;
 in vec3 vRel;
 in vec4 vShadowPos;
@@ -152,8 +170,9 @@ void main() {
   float sh = ndl > 0.0 ? shadowFactor(n) : 0.0;
   // sky contribution: hemisphere ambient + direct sun gated by sky exposure and shadow map
   vec3 skyLight = sky * (uAmbient * shade + uSunColor * ndl * sh * smoothstep(0.35, 0.9, vLight.x + uSkyless));
-  vec3 blockLight = blk * uBlockColor * (0.55 + 0.45 * shade);
-  vec3 lighting = skyLight + blockLight * (1.0 - 0.5 * clamp(length(skyLight), 0.0, 1.0));
+  // Torches / lamps / windows: warm, slightly boosted so lit buildings read clearly at night.
+  vec3 blockLight = blk * uBlockColor * (0.62 + 0.38 * shade) * 1.18;
+  vec3 lighting = skyLight + blockLight * (1.0 - 0.55 * clamp(length(skyLight), 0.0, 1.0));
   vec3 color = albedo * max(lighting, vec3(0.055, 0.06, 0.075)) * ao;
   if ((flags & 32) != 0 || vEmission > 0.0) color = max(color, albedo * max(vEmission, 0.85));
 
@@ -179,17 +198,15 @@ export const SHADOW_VS =
   /* glsl */ `
 uniform mat4 uShadowMat;
 out vec2 vUV;
-out vec4 vTileAB;
-out vec2 vTileC;
+flat out vec4 vTileAB;
+flat out vec2 vTileC;
 flat out float vLayer;
 flat out int vFlags;
 void main() {
-  gl_Position = uShadowMat * vec4(aPos + uOffset, 1.0);
-  vUV = aUV;
-  vTileAB = aTileAB / 32.0;
-  vTileC = aTileC / 32.0;
+  gl_Position = uShadowMat * vec4(vertexPos() + uOffset, 1.0);
+  vFlags = vertexFlags();
+  vUV = vertexUV(vFlags, vTileAB, vTileC);
   vLayer = aLayer;
-  vFlags = int(aLight.z + 0.5);
 }
 `;
 
@@ -200,12 +217,13 @@ precision highp sampler2DArray;
 uniform sampler2DArray uTex;
 uniform int uPass;
 in vec2 vUV;
-in vec4 vTileAB;
-in vec2 vTileC;
+flat in vec4 vTileAB;
+flat in vec2 vTileC;
 flat in float vLayer;
 flat in int vFlags;
 out vec4 outColor;
 void main() {
+  // Solid casters (uPass 0) never touch a texture; only cut-out casters test alpha.
   if (uPass == 1) {
     vec2 uv = ((vFlags & 8) != 0) ? vTileAB.xy + fract(vUV.x) * vTileAB.zw + fract(vUV.y) * vTileC : vUV;
     if (textureLod(uTex, vec3(uv, vLayer), 0.0).a < 0.4) discard;

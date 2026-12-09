@@ -19,7 +19,7 @@ describe('WebGL2 material and lighting contracts', () => {
       getParameter: (k: number) => k === 1 ? 2 : 1024,
       createTexture: () => ({}), deleteTexture: noop, bindTexture: noop,
       texStorage3D: (_t: number, _levels: number, _fmt: number, w: number, h: number, d: number) => storage.push([w, h, d]),
-      texParameteri: noop, texSubImage3D: noop,
+      texParameteri: noop, texSubImage3D: noop, texImage2D: noop,
     } as unknown as WebGL2RenderingContext;
     const sprite = { png: 0, w: 16, h: 16, present: true };
     const json: BakedJson = { format: 'yuiatlas-baked-v1', pngs: [], blocks: {}, quads: [], textures: { a: sprite, b: sprite, c: { ...sprite, w: 32 }, 'minecraft:colormap/grass': sprite } };

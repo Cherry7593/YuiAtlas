@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest';
+import { decodeVertex, emptyMesh, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, VertexWriter, type MeshResult } from '../src/mesh/vertex';
+import { Camera } from '../src/render/camera';
+import { initRenderer, type RenderSettings } from '../src/render/renderer';
+import { Geometry } from '../src/render/webgl2/geometry';
+import { allocateMaterials, animator, mipChain, type Animation } from '../src/render/webgl2/materials';
+import { AFFINE_TOP, type BakedJson } from '../src/resources/baked';
+import { fakeGl } from './fakeGl';
+
+const WATER = 'minecraft:block/water_still';
+const ICE = 'minecraft:block/ice';
+const GLASS = 'minecraft:block/red_stained_glass';
+const BIG = 'fixture:big_glass';
+
+function pack(extra: Record<string, { w: number; h: number }> = {}): BakedJson {
+  const t = (w = 16, h = 16) => ({ png: 0, w, h, present: true });
+  const textures: BakedJson['textures'] = {
+    [WATER]: { ...t(), anim: { order: [0, 1, 2, 3], times: [2, 2, 2, 2], interp: false } },
+    [ICE]: t(), [GLASS]: t(),
+  };
+  for (const [id, s] of Object.entries(extra)) textures[id] = t(s.w, s.h);
+  return { format: 'yuiatlas-baked-v1', pngs: [], blocks: {}, quads: [], textures };
+}
+
+/** A translucent superchunk with `n` alternating water / ice / glass quads scattered over 64×64. */
+function translucentMesh(layers: number[], n: number): MeshResult {
+  const w = new VertexWriter(n * 4);
+  for (let q = 0; q < n; q++) {
+    const x = (q * 7) % 64, z = (q * 13) % 64, y = 62 + (q % 5);
+    const v = w.beginQuad();
+    const corners = [[0, 0], [0, 1], [1, 1], [1, 0]];
+    corners.forEach(([dx, dz], k) => w.vertex(v + k, x + dx!, y + 0.875, z + dz!, dx!, dz!, AFFINE_TOP,
+      layers[q % layers.length]!, 0x3f76e4, 255, 255, 0, FLAG_TILE | FLAG_WATER | 1, 0));
+  }
+  const m = emptyMesh(0, 0, 0);
+  m.translucent = { vertices: w.take(), quads: w.quads };
+  m.minY = 62; m.maxY = 67;
+  return m;
+}
+
+describe('compact vertex format', () => {
+  it('packs a vertex into at most 20 bytes (was 36) without losing model precision', () => {
+    expect(VERTEX_BYTES).toBeLessThanOrEqual(20);
+    expect(QUAD_BYTES).toBe(VERTEX_BYTES * 4);
+    const w = new VertexWriter(4);
+    const v = w.beginQuad();
+    // 1/16-pixel model coordinates, a 1/256 overlay offset, deep and high Y, direct uv and emission
+    const pts = [[0.0625, -63.99609375, 63.9375], [-1.5, 319.875, 65.25], [8.125, 2031.5, 0.00390625], [64, -2032, 0]];
+    pts.forEach(([x, y, z], k) => w.vertex(v + k, x!, y!, z!, 0.1875 * k, 1 - 0.0625 * k, -1, 1041, 0x123456, 209, 136, 51, 5, 5 * 17));
+    const view = new DataView(w.take());
+    pts.forEach(([x, y, z], k) => {
+      const d = decodeVertex(view, k * VERTEX_BYTES);
+      expect([d.x, d.y, d.z]).toEqual([x, y, z]);
+      expect([d.u, d.v]).toEqual([0.1875 * k, 1 - 0.0625 * k]);
+      expect(d).toMatchObject({ layer: 1041, rgb: 0x123456, ao: 209, sky: 136, block: 51, flags: 5, emission: 85, affine: -1 });
+    });
+  });
+
+  it('rebases tiled (s, t) per quad by whole blocks and keeps the affine id', () => {
+    const w = new VertexWriter(4);
+    const v = w.beginQuad();
+    [[30, 300], [30 + 64, 300], [30 + 64, 300.875], [30, 300.875]].forEach(([s, t], k) =>
+      w.vertex(v + k, 0, 0, 0, s!, t!, 7, 1, 0, 255, 0, 0, FLAG_TILE, 0));
+    const view = new DataView(w.take());
+    const st = [0, 1, 2, 3].map(k => { const d = decodeVertex(view, k * VERTEX_BYTES); return [d.u, d.v, d.affine]; });
+    expect(st).toEqual([[0, 0, 7], [64, 0, 7], [64, 0.875, 7], [0, 0.875, 7]]);
+  });
+});
+
+describe('texture pages and animation', () => {
+  it('keeps animated and static 16×16 textures in one array page', () => {
+    const { gl } = fakeGl();
+    const m = allocateMaterials(gl, pack());
+    const layer = (id: string) => m.resources.layerIds.indexOf(id);
+    expect(m.pages).toHaveLength(1);
+    expect(new Set([WATER, ICE, GLASS].map(id => m.pageOf[layer(id)]))).toEqual(new Set([0]));
+  });
+
+  it('precomputes a 5-level 16×16 mip chain (1364 bytes)', () => {
+    const chain = mipChain(new Uint8Array(16 * 16 * 4).fill(200), 16, 16);
+    expect(chain.map(l => l.length)).toEqual([1024, 256, 64, 16, 4]);
+    expect(chain.reduce((n, l) => n + l.length, 0)).toBe(1364);
+    expect(chain[4]![0]).toBe(200);
+  });
+
+  it('plays animations with texSubImage3D only: generateMipmap is never called while rendering', () => {
+    const fake = fakeGl();
+    const m = allocateMaterials(fake.gl, pack());
+    const frames = [0, 64, 128, 255].map(v => mipChain(new Uint8Array(16 * 16 * 4).fill(v), 16, 16));
+    const anims: Animation[] = [
+      { page: 0, slice: 1, frames, ends: [2, 4, 6, 8], order: [0, 1, 2, 3], blend: null, displayed: -1 },
+      { page: 0, slice: 2, frames, ends: [3, 6, 9, 12], order: [0, 1, 2, 3], blend: frames[0]!.map(l => new Uint8Array(l.length)), displayed: -1 },
+    ];
+    m.animate = animator(fake.gl, m.pages, anims);
+    fake.reset();
+    for (let tick = 0; tick < 40; tick++) m.animate(tick);
+    expect(fake.count('generateMipmap')).toBe(0);
+    const uploads = fake.calls.filter(c => c.name === 'texSubImage3D');
+    expect(uploads.length).toBeGreaterThan(0);
+    expect(new Set(uploads.map(c => c.args[1]))).toEqual(new Set([0, 1, 2, 3, 4])); // every mip level, from the CPU
+    fake.reset();
+    m.animate(39); // same tick: nothing to do
+    expect(fake.calls).toHaveLength(0);
+  });
+});
+
+describe('translucent draw call ceiling', () => {
+  it('draws thousands of alternating water / ice / glass quads with at most 2 runs per superchunk', () => {
+    const { gl } = fakeGl();
+    const m = allocateMaterials(gl, pack());
+    const layers = [WATER, ICE, GLASS].map(id => m.resources.layerIds.indexOf(id));
+    const chunk = new Geometry(gl).upload(translucentMesh(layers, 3000), m);
+    const l = chunk.layers[2]!;
+    for (const f of [[0, -0.7, -0.7], [0.7, -0.7, 0], [-0.3, -0.9, 0.3]] as const) {
+      l.sort!([...f]);
+      expect(l.runs.length).toBeLessThanOrEqual(2);
+      expect(l.runs.reduce((n, r) => n + r.count, 0)).toBe(3000);
+    }
+    expect(l.runs).toHaveLength(1);
+  });
+
+  it('buckets quads by page when a translucent layer really spans two texture sizes', () => {
+    const { gl } = fakeGl();
+    const m = allocateMaterials(gl, pack({ [BIG]: { w: 32, h: 32 } }));
+    expect(m.pages).toHaveLength(2);
+    const layers = [WATER, BIG].map(id => m.resources.layerIds.indexOf(id));
+    const chunk = new Geometry(gl).upload(translucentMesh(layers, 2000), m);
+    const l = chunk.layers[2]!;
+    l.sort!([0, -0.6, -0.8]);
+    expect(l.runs).toHaveLength(2);
+    expect(l.runs.map(r => r.count)).toEqual([1000, 1000]);
+  });
+});
+
+describe('renderer frame costs', () => {
+  function scene() {
+    const fake = fakeGl();
+    const canvas = { clientWidth: 800, clientHeight: 600, width: 0, height: 0 } as unknown as HTMLCanvasElement;
+    const r = initRenderer(canvas, fake.gl);
+    const visible = new Set<string>();
+    for (let x = -1; x <= 1; x++) for (let z = -1; z <= 1; z++) {
+      const w = new VertexWriter(16);
+      for (let q = 0; q < 4; q++) {
+        const v = w.beginQuad();
+        [[0, 0], [0, 64], [64, 64], [64, 0]].forEach(([a, b], k) => w.vertex(v + k, a!, 63 + q, b!, a!, b!, AFFINE_TOP, 0, 0xffffff, 255, 255, 0, FLAG_TILE | 1, 0));
+      }
+      const mesh = emptyMesh(x, z, 0);
+      mesh.solid = { vertices: w.take(), quads: w.quads };
+      mesh.minY = 63; mesh.maxY = 67;
+      r.put(`${x}:${z}`, mesh);
+      visible.add(`${x}:${z}`);
+    }
+    const camera = new Camera();
+    camera.jumpTo([32, 64, 32], 120);
+    return { fake, r, visible, camera };
+  }
+  const noon: RenderSettings = { time: 6000, dimension: 'overworld', shadows: true, raining: false, quality: 'fancy' };
+
+  it('renders the shadow map once for ten still frames and reuses it', () => {
+    const { r, visible, camera } = scene();
+    for (let i = 0; i < 10; i++) r.draw(camera, noon, visible);
+    expect(r.stats.shadowPasses).toBe(1);
+    expect(r.stats.shadowDrawCalls).toBe(0);
+    expect(r.stats.drawCalls).toBeGreaterThan(0);
+    expect(r.stats.triangles).toBe(9 * 4 * 2);
+  });
+
+  it('re-renders shadows only when the anchor moves, the sun turns or the casters change', () => {
+    const { r, visible, camera } = scene();
+    r.draw(camera, noon, visible);
+    camera.jumpTo([35, 64, 30], 120); // inside the same 16-block anchor cell
+    r.draw(camera, noon, visible);
+    expect(r.stats.shadowPasses).toBe(1);
+    camera.jumpTo([32 + 48, 64, 32], 120);
+    r.draw(camera, noon, visible);
+    expect(r.stats.shadowPasses).toBe(2);
+    r.draw(camera, { ...noon, time: 7000 }, visible);
+    expect(r.stats.shadowPasses).toBe(3);
+    r.remove('1:1');
+    r.draw(camera, { ...noon, time: 7000 }, visible);
+    expect(r.stats.shadowPasses).toBe(4);
+    r.draw(camera, { ...noon, time: 7000, quality: 'fast' }, visible);
+    expect(r.stats.shadowPasses).toBe(4);
+    expect(r.stats.shadowDrawCalls).toBe(0);
+  });
+
+  it('draws solid shadow casters with one textureless call per superchunk', () => {
+    const { fake, r, visible, camera } = scene();
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(r.stats.shadowDrawCalls).toBe(9);
+    // shadow casters never bind an array texture: the only array binds belong to the main passes
+    const binds = fake.calls.filter(c => c.name === 'bindTexture' && c.args[0] === (fake.gl as unknown as Record<string, number>).TEXTURE_2D_ARRAY);
+    expect(binds.length).toBeLessThanOrEqual(2);
+  });
+
+  it('keeps far LODs out of the shadow pass', () => {
+    const { r, visible, camera } = scene();
+    const w = new VertexWriter(4);
+    const v = w.beginQuad();
+    [[0, 0], [0, 64], [64, 64], [64, 0]].forEach(([a, b], k) => w.vertex(v + k, a!, 64, b!, 0, 0, -1, 0, 0xffffff, 255, 255, 0, 1, 0));
+    const far = emptyMesh(0, 0, 3);
+    far.solid = { vertices: w.take(), quads: 1 };
+    far.minY = 64; far.maxY = 64;
+    r.put('0:0', far);
+    r.draw(camera, noon, visible);
+    expect(r.stats.shadowDrawCalls).toBe(8);
+  });
+});

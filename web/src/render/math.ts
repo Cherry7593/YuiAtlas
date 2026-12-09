@@ -135,8 +135,8 @@ export function smoothstep(e0: number, e1: number, x: number): number {
 }
 
 /** Frustum planes (a,b,c,d) extracted from a view-projection matrix; inside when ax+by+cz+d >= 0. */
-export function frustumPlanes(m: ArrayLike<number>): Float64Array {
-  const p = new Float64Array(24);
+export function frustumPlanes(m: ArrayLike<number>, out?: Float64Array): Float64Array {
+  const p = out ?? new Float64Array(24);
   const row = (r: number, c: number) => m[c * 4 + r]!;
   const set = (i: number, s: number, r: number) => {
     for (let c = 0; c < 4; c++) p[i * 4 + c] = row(3, c) + s * row(r, c);

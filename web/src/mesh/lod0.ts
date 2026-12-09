@@ -22,7 +22,8 @@ import {
   QI_TINT_KIND,
   QI_TINT_RGB,
   QF,
-  QT,
+  AFFINE_SIDE,
+  AFFINE_TOP,
   Track,
   WHITE_LAYER,
   tangentAxes,
@@ -39,6 +40,7 @@ import {
   VertexWriter,
   type MeshResult,
   emptyMesh,
+  yBaseFor,
 } from './vertex';
 
 const LAVA_RGB = 0xd96415;
@@ -70,9 +72,6 @@ const RECT_ORDER: number[][] = (() => {
   return out;
 })();
 
-/** Identity tile affine for fluids: top faces (u=s, v=t); side faces flip v so textures stand upright. */
-const TILE_TOP = new Int8Array([0, 0, 32, 0, 0, 32]);
-const TILE_SIDE = new Int8Array([0, 32, 32, 0, 0, -32]);
 
 /** Growable struct-of-arrays face list for greedy meshing. */
 class Faces {
@@ -170,7 +169,7 @@ export function meshLod0(
   const Q = res.quads;
   const qi = Q.i;
   const qf = Q.f;
-  const qt = Q.t;
+  const qa = Q.affine;
 
   // Index only recorded voxels. Use arithmetic, not 32-bit shifts, for signed world Y.
   const total = sections.reduce((sum, section) => sum + section.positions.length, 0);
@@ -281,6 +280,10 @@ export function meshLod0(
   };
 
   const writers = [new VertexWriter(4096), new VertexWriter(1024), new VertexWriter(1024)];
+  let yLo = Infinity, yHi = -Infinity;
+  for (let i = 0; i < n; i++) { if (vy[i]! < yLo) yLo = vy[i]!; if (vy[i]! > yHi) yHi = vy[i]!; }
+  const yBase = yBaseFor(yLo, yHi + 1);
+  for (const w of writers) w.yBase = yBase;
   faces.reset();
   let faceCount = 0;
   const subCount = new Uint32Array(6);
@@ -431,7 +434,7 @@ export function meshLod0(
       boundY(py);
       w.vertex(
         v0 + k, x + qf[p]! + offset * (dv?.[0] ?? 0), py, z + qf[p + 2]! + offset * (dv?.[2] ?? 0),
-        qf[fo + 12 + k * 2]!, qf[fo + 12 + k * 2 + 1]!, null, 0, tex, tint,
+        qf[fo + 12 + k * 2]!, qf[fo + 12 + k * 2 + 1]!, -1, tex, tint,
         interp(aoValues), interp(cSky), Math.max(interp(cBlk), em), flags, em,
       );
     }
@@ -551,8 +554,8 @@ export function meshLod0(
     else if (code >= 100 && code < 200) plane = faces.slice[f]! + (code - 100) / 16;
     else if (code >= 200) tTop = t0 + (code - 200) / 16;
     if (quad >= 0 && sub > 0) plane += (positive ? 1 : -1) * sub * (1 / 256);
-    const tile = quad >= 0 ? qt : dir < 2 ? TILE_TOP : TILE_SIDE;
-    const tileOff = quad >= 0 ? quad * QT : 0;
+    // Fluids use the identity affines: tops (u=s, v=t); sides flip v so textures stand upright.
+    const affine = quad >= 0 ? qa[quad]! : dir < 2 ? AFFINE_TOP : AFFINE_SIDE;
     const wr = writers[faces.layer[f]!] ?? writers[0]!;
     const aoP = faces.ao[f]!;
     const skyP = faces.sky[f]!;
@@ -579,8 +582,7 @@ export function meshLod0(
         p[2]!,
         s,
         t,
-        tile,
-        tileOff,
+        affine,
         faces.tex[f]!,
         faces.tint[f]!,
         AO_CURVE[(aoP >> (c * 2)) & 3]!,
@@ -598,6 +600,7 @@ export function meshLod0(
     scX,
     scZ,
     lod: 0,
+    yBase,
     solid: out(writers[0]!),
     cutout: out(writers[1]!),
     translucent: out(writers[2]!),

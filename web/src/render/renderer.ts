@@ -2,13 +2,26 @@ import type { MeshResult } from '../mesh/vertex';
 import type { BakedJson, CompiledResources } from '../resources/baked';
 import type { Camera } from './camera';
 import { boxVisible, frustumPlanes, invert, mat4, multiply, perspective, transformPoint, viewRotation, type Vec3 } from './math';
-import { Geometry, type ChunkBuffer } from './webgl2/geometry';
+import { Geometry, type ChunkBuffer, type LayerBuffer } from './webgl2/geometry';
 import { atmosphere, SHADOW_SIZE, shadowMatrix } from './webgl2/lighting';
 import { allocateMaterials, decodeMaterials } from './webgl2/materials';
 import { MAIN_FS, MAIN_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
 
-export interface RenderSettings { time: number; dimension: string; shadows: boolean; raining: boolean }
+/** 'fancy' = 光影 (shadows, DPR ≤ 1.5); 'fast' = 流畅 (no shadows, DPR 1). */
+export type Quality = 'fancy' | 'fast';
+export interface RenderSettings { time: number; dimension: string; shadows: boolean; raining: boolean; quality?: Quality }
+export interface RenderStats {
+  /** drawElements / drawArrays issued by the last frame (all passes). */
+  drawCalls: number;
+  triangles: number;
+  /** Draw calls of the last frame's shadow pass (0 when the cached map was reused). */
+  shadowDrawCalls: number;
+  /** Shadow map renders since creation (cache misses). */
+  shadowPasses: number;
+  chunks: number;
+}
 export interface Renderer {
+  readonly stats: RenderStats;
   loadResources(json: BakedJson | null): Promise<CompiledResources>;
   put(key: string, mesh: MeshResult): void;
   remove(key: string): void;
@@ -16,6 +29,14 @@ export interface Renderer {
   project(p: Vec3): [number, number] | null;
   dispose(): void;
 }
+
+/** Only near terrain casts sun shadows: LOD0 / LOD1 within this horizontal radius of the shadow anchor. */
+export const SHADOW_CASTER_RADIUS = 192;
+export const SHADOW_CASTER_MAX_LOD = 1;
+/** The shadow map follows the focus in steps of this many blocks (moves below it reuse the cached map). */
+export const SHADOW_ANCHOR_STEP = 16;
+/** Re-render the shadow map once the sun turned by more than ~0.25°. */
+const SUN_EPSILON = 1 - Math.cos(0.25 * Math.PI / 180);
 
 type GL = WebGL2RenderingContext;
 function program(gl: GL, vs: string, fs: string) {
@@ -69,10 +90,13 @@ function shadowTarget(gl: GL) {
 export function createRenderer(canvas: HTMLCanvasElement): Renderer {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance' });
   if (!gl) throw new Error('此浏览器未启用 WebGL2');
-  return init(canvas, gl);
+  return initRenderer(canvas, gl);
 }
 
-function init(canvas: HTMLCanvasElement, gl: GL): Renderer {
+const snap = (v: number) => Math.round(v / SHADOW_ANCHOR_STEP) * SHADOW_ANCHOR_STEP;
+
+/** Exposed for tests: any WebGL2-compatible context (including a recording fake). */
+export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
   const cleanup: (() => void)[] = [];
   const own = <T extends { dispose(): void }>(obj: T): T => { cleanup.push(() => obj.dispose()); return obj; };
   try {
@@ -84,37 +108,97 @@ function init(canvas: HTMLCanvasElement, gl: GL): Renderer {
     let materials = allocateMaterials(gl, null);
     let generation = 0, dead = false;
     const chunks = new Map<string, ChunkBuffer>();
-    const resetChunks = () => { chunks.forEach(c => geo.remove(c)); chunks.clear(); };
+    const resetChunks = () => { chunks.forEach(c => geo.remove(c)); chunks.clear(); shadowKey.valid = false; };
     let eye: Vec3 | null = null;
-    const vp = mat4(), inv = mat4();
+    // Per-frame scratch, reused to keep the render loop free of garbage.
+    const proj = mat4(), view = mat4(), vp = mat4(), inv = mat4(), shift = mat4(), mainShadow = mat4();
+    let light = mat4();
+    const frustum = new Float64Array(24), lightFrustum = new Float64Array(24);
+    const viewed: ChunkBuffer[] = [], casters: ChunkBuffer[] = [], transparent: ChunkBuffer[] = [];
+    const depthOf = new Map<ChunkBuffer, number>();
     let cssW = 0, cssH = 0;
+    const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0 };
+    /** What the cached shadow map was rendered for. */
+    const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0 };
+    const anchor: Vec3 = [0, 0, 0];
+
+    const bindAffines = () => {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, materials.affines);
+      gl.activeTexture(gl.TEXTURE0);
+    };
+
+    /** Draws one layer of a chunk list. `textured` false (solid shadow casters) = one call per chunk, no binding. */
+    const pass = (p: typeof main, list: readonly ChunkBuffer[], layer: number, ox: number, oy: number, oz: number,
+      f: Vec3 | null, textured: boolean, shadowPass: boolean) => {
+      gl.uniform1i(p.u('uPass'), layer);
+      const uOffset = p.u('uOffset');
+      let bound = -1;
+      for (const c of list) {
+        const l: LayerBuffer | null | undefined = c.layers[layer];
+        if (!l) continue;
+        if (f) l.sort?.(f);
+        gl.bindVertexArray(l.vao);
+        gl.uniform3f(uOffset, c.x - ox, c.yBase - oy, c.z - oz);
+        if (!textured) {
+          gl.drawElements(gl.TRIANGLES, l.quads * 6, gl.UNSIGNED_INT, 0);
+          stats.drawCalls++; stats.triangles += l.quads * 2;
+          if (shadowPass) stats.shadowDrawCalls++;
+          continue;
+        }
+        for (const run of l.runs) {
+          if (bound !== run.page) {
+            gl.bindTexture(gl.TEXTURE_2D_ARRAY, materials.pages[run.page]!.texture);
+            bound = run.page;
+          }
+          gl.drawElements(gl.TRIANGLES, run.count * 6, gl.UNSIGNED_INT, run.first * 24);
+          stats.drawCalls++; stats.triangles += run.count * 2;
+          if (shadowPass) stats.shadowDrawCalls++;
+        }
+      }
+    };
 
     function draw(camera: Camera, settings: RenderSettings, visible: Set<string>): void {
       if (dead || gl.isContextLost()) return;
+      stats.drawCalls = 0; stats.triangles = 0; stats.shadowDrawCalls = 0;
       cssW = canvas.clientWidth; cssH = canvas.clientHeight;
       if (!cssW || !cssH) { eye = null; return; }
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const fast = settings.quality === 'fast';
+      // 4K Retina at DPR 2 is 4× the fill rate of DPR 1 for little visible gain on a map.
+      const dpr = Math.min(fast ? 1 : 1.5, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1);
       const w = Math.max(1, Math.round(cssW * dpr)), h = Math.max(1, Math.round(cssH * dpr));
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
-      const e = camera.eye(), f = camera.forward();
+      const e = camera.eye(), f = camera.forward(), focus = camera.focus();
       eye = e;
-      multiply(vp, perspective(mat4(), camera.fov, w / h, camera.near, camera.far), viewRotation(mat4(), f));
+      multiply(vp, perspective(proj, camera.fov, w / h, camera.near, camera.far), viewRotation(view, f));
       invert(inv, vp);
       const env = atmosphere(settings.time, settings.dimension, settings.raining);
-      const light = shadowMatrix(e, camera.focus(), env.sun);
-      const shadows = settings.shadows && env.castsShadow;
-      const frustum = frustumPlanes(vp), lightFrustum = shadows ? frustumPlanes(light) : null;
-      const viewed: ChunkBuffer[] = [], casters: ChunkBuffer[] = [];
+      const shadows = settings.shadows && !fast && env.castsShadow;
+      frustumPlanes(vp, frustum);
+      viewed.length = 0; casters.length = 0;
+      anchor[0] = snap(focus[0]); anchor[1] = snap(focus[1]); anchor[2] = snap(focus[2]);
+      if (shadows) {
+        light = shadowMatrix(anchor, anchor, env.sun);
+        frustumPlanes(light, lightFrustum);
+      }
+      let count = 0, sum = 0, mix = 0;
+      const r2 = SHADOW_CASTER_RADIUS * SHADOW_CASTER_RADIUS;
       for (const key of visible) {
         const c = chunks.get(key);
         if (!c) continue;
         const x = c.x - e[0], z = c.z - e[2], y = c.minY - e[1], top = c.maxY - e[1];
         // Baked custom models (fences, signs, etc.) can extend outside their nominal cell.
-        const inBox = (p: Float64Array) => boxVisible(p, x - 2, y - 2, z - 2, x + 66, top + 2, z + 66);
-        if (inBox(frustum)) viewed.push(c);
-        if (lightFrustum && inBox(lightFrustum)) casters.push(c);
+        if (boxVisible(frustum, x - 2, y - 2, z - 2, x + 66, top + 2, z + 66)) viewed.push(c);
+        if (!shadows || c.lod > SHADOW_CASTER_MAX_LOD) continue;
+        const ax = c.x - anchor[0], az = c.z - anchor[2];
+        const dx = ax > 0 ? ax : ax + 64 < 0 ? -(ax + 64) : 0, dz = az > 0 ? az : az + 64 < 0 ? -(az + 64) : 0;
+        if (dx * dx + dz * dz > r2) continue;
+        if (!boxVisible(lightFrustum, ax - 2, c.minY - anchor[1] - 2, az - 2, ax + 66, c.maxY - anchor[1] + 2, az + 66)) continue;
+        casters.push(c);
+        count++; sum = (sum + c.id) % 2147483647; mix = (mix ^ Math.imul(c.id, 2654435761)) >>> 0;
       }
+      stats.chunks = viewed.length;
       gl.activeTexture(gl.TEXTURE0);
       materials.animate(Math.floor(performance.now() / 50));
       gl.enable(gl.CULL_FACE);
@@ -123,34 +207,33 @@ function init(canvas: HTMLCanvasElement, gl: GL): Renderer {
       gl.depthFunc(gl.LEQUAL);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
-      const pass = (p: typeof main, list: ChunkBuffer[], layer: number) => {
-        gl.uniform1i(p.u('uPass'), layer);
-        let bound = -1;
-        for (const c of list) {
-          const l = c.layers[layer];
-          if (!l) continue;
-          l.sort?.(f);
-          gl.bindVertexArray(l.vao);
-          gl.uniform3f(p.u('uOffset'), c.x - e[0], -e[1], c.z - e[2]);
-          for (const run of l.runs) {
-            if (bound !== run.page) {
-              const page = materials.pages[run.page]!;
-              gl.bindTexture(gl.TEXTURE_2D_ARRAY, page.texture);
-              bound = run.page;
-            }
-            gl.drawElements(gl.TRIANGLES, run.count * 6, gl.UNSIGNED_INT, run.first * 24);
-          }
-        }
-      };
+      bindAffines();
       if (shadows) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, shadow.fbo);
-        gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
-        gl.clear(gl.DEPTH_BUFFER_BIT);
-        caster.use();
-        gl.uniformMatrix4fv(caster.u('uShadowMat'), false, light);
-        gl.uniform1i(caster.u('uTex'), 0);
-        pass(caster, casters, 0); pass(caster, casters, 1);
-      }
+        const k = shadowKey;
+        const sun = env.sun;
+        const turned = 1 - (k.sun[0] * sun[0] + k.sun[1] * sun[1] + k.sun[2] * sun[2]) > SUN_EPSILON;
+        if (!k.valid || turned || k.ax !== anchor[0] || k.ay !== anchor[1] || k.az !== anchor[2] ||
+            k.count !== count || k.sum !== sum || k.mix !== mix) {
+          // Rendered relative to the anchor, so camera moves within one anchor cell reuse it unchanged.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, shadow.fbo);
+          gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
+          caster.use();
+          gl.uniformMatrix4fv(caster.u('uShadowMat'), false, light);
+          gl.uniform1i(caster.u('uTex'), 0);
+          gl.uniform1i(caster.u('uAffine'), 2);
+          pass(caster, casters, 0, anchor[0], anchor[1], anchor[2], null, false, true);
+          pass(caster, casters, 1, anchor[0], anchor[1], anchor[2], null, true, true);
+          stats.shadowPasses++;
+          Object.assign(k, { valid: true, ax: anchor[0], ay: anchor[1], az: anchor[2], count, sum, mix });
+          k.sun[0] = sun[0]; k.sun[1] = sun[1]; k.sun[2] = sun[2];
+        } else {
+          light = shadowMatrix(anchor, anchor, k.sun);
+        }
+        // Main pass vertices are eye-relative: shift them back into the anchor frame of the shadow map.
+        shift[12] = e[0] - anchor[0]; shift[13] = e[1] - anchor[1]; shift[14] = e[2] - anchor[2];
+        multiply(mainShadow, light, shift);
+      } else shadowKey.valid = false;
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
       gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -167,16 +250,17 @@ function init(canvas: HTMLCanvasElement, gl: GL): Renderer {
       gl.uniform1f(sky.u('uSkyless'), +env.skyless);
       gl.bindVertexArray(null);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+      stats.drawCalls++;
 
       gl.enable(gl.DEPTH_TEST);
       gl.depthMask(true);
       main.use();
       gl.uniformMatrix4fv(main.u('uViewProj'), false, vp);
-      gl.uniformMatrix4fv(main.u('uShadowMat'), false, light);
+      gl.uniformMatrix4fv(main.u('uShadowMat'), false, shadows ? mainShadow : light);
       gl.uniform3fv(main.u('uSunDir'), env.sun);
       gl.uniform3fv(main.u('uSunColor'), env.direct);
       gl.uniform3fv(main.u('uAmbient'), env.ambient);
-      gl.uniform3f(main.u('uBlockColor'), 1.0, 0.84, 0.63);
+      gl.uniform3f(main.u('uBlockColor'), 1.0, 0.8, 0.56);
       gl.uniform1f(main.u('uSkyless'), +env.skyless);
       gl.uniform3fv(main.u('uFogColor'), env.horizon);
       const focusDistance = camera.mode === 'fly' ? 0 : camera.distance;
@@ -186,22 +270,31 @@ function init(canvas: HTMLCanvasElement, gl: GL): Renderer {
       gl.uniform1f(main.u('uShadowTexel'), 1 / SHADOW_SIZE);
       gl.uniform1i(main.u('uTex'), 0);
       gl.uniform1i(main.u('uShadow'), 1);
+      gl.uniform1i(main.u('uAffine'), 2);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, shadow.depth);
       gl.activeTexture(gl.TEXTURE0);
-      pass(main, viewed, 0); pass(main, viewed, 1);
-      const depth = (c: ChunkBuffer) => (c.x - e[0] + 32) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + 32) * f[2];
-      const transparent = viewed.filter(c => c.layers[2]).sort((a, b) => depth(b) - depth(a));
+      pass(main, viewed, 0, e[0], e[1], e[2], null, true, false);
+      pass(main, viewed, 1, e[0], e[1], e[2], null, true, false);
+      transparent.length = 0;
+      depthOf.clear();
+      for (const c of viewed) {
+        if (!c.layers[2]) continue;
+        transparent.push(c);
+        depthOf.set(c, (c.x - e[0] + 32) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + 32) * f[2]);
+      }
+      transparent.sort((a, b) => depthOf.get(b)! - depthOf.get(a)!);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      pass(main, transparent, 2);
+      pass(main, transparent, 2, e[0], e[1], e[2], f, true, false);
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       gl.bindVertexArray(null);
     }
 
     return {
+      stats,
       async loadResources(json) {
         if (dead) throw new Error('渲染器已释放');
         const ticket = ++generation;
