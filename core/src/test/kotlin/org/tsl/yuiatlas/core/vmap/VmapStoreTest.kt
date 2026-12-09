@@ -1,0 +1,126 @@
+package org.tsl.yuiatlas.core.vmap
+
+import org.tsl.yuiatlas.core.extract.*
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.test.*
+
+internal fun assertChunk(expected: SuperChunkData, actual: SuperChunkData?) {
+    assertNotNull(actual)
+    assertEquals(expected.scX to expected.scZ, actual.scX to actual.scZ)
+    assertEquals(expected.sections.size, actual.sections.size)
+    for ((a, b) in expected.sections.zip(actual.sections)) {
+        assertEquals(listOf(a.localCx, a.localCz, a.sectionY), listOf(b.localCx, b.localCz, b.sectionY))
+        assertContentEquals(a.positions, b.positions); assertEquals(a.states, b.states)
+        assertContentEquals(a.lights, b.lights); assertEquals(a.biomes, b.biomes)
+    }
+    assertEquals(expected.lods.size, actual.lods.size)
+    for ((a, b) in expected.lods.zip(actual.lods)) {
+        assertContentEquals(a.heights, b.heights); assertEquals(a.states, b.states)
+        assertEquals(a.biomes, b.biomes); assertContentEquals(a.lights, b.lights)
+    }
+}
+
+internal fun withMap(action: (Path) -> Unit) {
+    val dir = Files.createTempDirectory(Files.createDirectories(Path.of("build/test-work")), "vmap-")
+    try { action(dir.resolve("region.vmap")) } finally { dir.toFile().deleteRecursively() }
+}
+
+class VmapStoreTest {
+    private fun chunk(x: Int, state: String) = SuperChunkData(x, -1, listOf(
+        SurfaceSection(0, 2, -4, intArrayOf(0, 130, 4095), List(3) { state }, byteArrayOf(-16, 33, 15), List(64) { "minecraft:plains" })
+    ), (1..4).map { lod ->
+        val n = 4096 shr (2 * lod)
+        LodGrid(IntArray(n) { it % 30 - 20 }, List(n) { state }, List(n) { "minecraft:forest" }, ByteArray(n) { it.toByte() })
+    })
+
+    @Test fun `increment, reopen, compact and selectively fetch exact ranges`() = withMap { path ->
+        val a = chunk(-3, "minecraft:dirt"); val b = chunk(1, "minecraft:ice"); val c = chunk(1, "minecraft:rail[shape=east_west]")
+        val store = VmapStore(path)
+        store.putAll(listOf(a, b), 7)
+        val old = store.read { it.readDirectory().filter { e -> e.key.scX == -3 } }
+        assertChunk(b, VmapStore(path).readSuperChunk(1, -1))
+        store.put(c, 9)
+        assertEquals(old, store.read { it.readDirectory().filter { e -> e.key.scX == -3 } })
+        assertChunk(a, store.readSuperChunk(-3, -1)); assertChunk(c, store.readSuperChunk(1, -1))
+        val size = Files.size(path); store.compact(); assertTrue(Files.size(path) < size)
+        assertChunk(a, store.readSuperChunk(-3, -1)); assertChunk(c, store.readSuperChunk(1, -1))
+        val image = Files.readAllBytes(path); val calls = mutableListOf<Pair<Long, Int>>()
+        val r = VmapReader(image.size.toLong()) { off, n -> calls += off to n; image.copyOfRange(off.toInt(), off.toInt()+n) }
+        val h = r.readHeader(); val e = r.readDirectory().first()
+        val raw = r.readEntry(e.dataOffset, e.compressedSize)
+        // Independent wire vector, not produced with the codec: 1 section, first position 0, deltas 130 and 3965.
+        assertContentEquals(byteArrayOf(1,0,0,2,-4,-1,3,0,0,-126,1,-3,30,0,0,0,-16,33,15) + ByteArray(64), raw)
+        assertEquals(listOf(0L to VMAP_HEADER_SIZE, h.indexOffset to 10*VMAP_ENTRY_SIZE, e.dataOffset to e.compressedSize), calls)
+        image[e.dataOffset.toInt()]++
+        assertContains(assertFailsWith<IllegalArgumentException> { r.readEntry(e.dataOffset, e.compressedSize) }.message!!, "CRC32")
+    }
+
+    @Test fun `CRC failures are not silently decoded and a torn header selects the old slot`() = withMap { path ->
+        val store = VmapStore(path); val a = chunk(1, "minecraft:dirt"); val b = chunk(1, "minecraft:ice")
+        store.put(a); store.put(b)
+        val image = Files.readAllBytes(path)
+        fun reader(bytes: ByteArray) = VmapReader(bytes.size.toLong()) { off, n -> bytes.copyOfRange(off.toInt(), off.toInt() + n) }
+        val valid = reader(image); val h = valid.readHeader(); val entry = valid.readDirectory().first()
+        assertEquals(listOf("minecraft:dirt", "minecraft:ice"), valid.readPalette().blockStates)
+        fun damaged(at: Long) = image.copyOf().also { it[at.toInt()]++ }
+        assertFailsWith<IllegalArgumentException> { reader(damaged(h.paletteOffset)).readPalette() }
+        assertFailsWith<IllegalArgumentException> { reader(damaged(h.indexOffset)).readDirectory() }
+        assertChunk(a, reader(damaged((h.generation % 2) * SLOT + 60)).readSuperChunk(1, -1))
+        Files.write(path, damaged(entry.dataOffset))
+        assertContains(assertFailsWith<IllegalArgumentException> { store.readSuperChunk(1, -1) }.message!!, "CRC32")
+    }
+
+    @Test fun `palette rejects concatenated frames even when CRC and raw size match`() = withMap { path ->
+        val store = VmapStore(path); store.put(chunk(1, "minecraft:ice")); store.compact()
+        val image = Files.readAllBytes(path)
+        assertContentEquals("VMAP".encodeToByteArray(), image.copyOfRange(0, 4))
+        val h = store.read { it.readHeader() }
+        val frames = image.copyOfRange(h.paletteOffset.toInt(), h.indexOffset.toInt()) + com.github.luben.zstd.Zstd.compress(byteArrayOf())
+        val bad = h.copy(generation = 0, paletteSize = frames.size, indexOffset = h.paletteOffset + frames.size, paletteCrc32 = crc(frames))
+        val r = VmapReader(bad.indexOffset + VMAP_ENTRY_SIZE * bad.indexCount) { off, _ ->
+            if (off == 0L) bad.encode() + ByteArray(SLOT) else frames
+        }
+        assertFailsWith<IllegalArgumentException> { r.readPalette() }
+    }
+
+    @Test fun `directory rejects overlap or missing LODs even with a valid CRC`() = withMap { path ->
+        val store = VmapStore(path); store.put(chunk(0, "minecraft:snow"))
+        val h = store.read { it.readHeader() }; val entries = store.read { it.readDirectory() }
+        fun checkInvalid(bad: List<VmapEntry>) {
+            val b = le(ByteArray(VMAP_ENTRY_SIZE * bad.size)); bad.forEach { it.write(b) }
+            val header = h.copy(indexCount = bad.size, indexCrc32 = crc(b.array())).encode() + ByteArray(SLOT)
+            val reader = VmapReader(Files.size(path)) { off, _ -> if (off == 0L) header else b.array() }
+            assertFailsWith<IllegalArgumentException> { reader.readDirectory() }
+        }
+        checkInvalid(entries.drop(1))
+        checkInvalid(entries.toMutableList().also { it[1] = it[1].copy(dataOffset = it[0].dataOffset + 1) })
+    }
+
+    @Test fun `a nested write from an input generator cannot overwrite an accepted commit`() = withMap { path ->
+        val store = VmapStore(path); val a = chunk(0, "minecraft:dirt"); store.put(a)
+        val generated = sequence { yield(a); store.put(chunk(0, "minecraft:ice")); yield(a) }
+        assertFailsWith<IllegalStateException> { store.putAll(generated.asIterable()) }
+        assertChunk(a, store.readSuperChunk(0, -1))
+    }
+
+    @Test fun `failed publication leaves prior generation and live snapshots untouched`() = withMap { path ->
+        val a = chunk(5, "minecraft:dirt"); val b = chunk(5, "minecraft:ice"); val store = VmapStore(path)
+        store.put(a)
+        val captured = CountDownLatch(1); val committed = CountDownLatch(1)
+        Executors.newSingleThreadExecutor().use { pool ->
+            val old = pool.submit<SuperChunkData?> {
+                store.read { r -> captured.countDown(); check(committed.await(10, TimeUnit.SECONDS)); r.readSuperChunk(5, -1) }
+            }
+            try {
+                assertTrue(captured.await(10, TimeUnit.SECONDS)); VmapStore(path).put(b); store.compact()
+            } finally { committed.countDown() }
+            assertChunk(a, old.get(10, TimeUnit.SECONDS)); assertChunk(b, store.readSuperChunk(5, -1))
+        }
+        assertFailsWith<IllegalArgumentException> { store.putAll(listOf(a, a.copy(lods = emptyList()))) }
+        assertChunk(b, store.readSuperChunk(5, -1))
+    }
+}
