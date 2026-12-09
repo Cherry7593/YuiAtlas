@@ -41,7 +41,8 @@ function setup(f: Fixture, options: VmapClientOptions = {}) {
     calls.push(call);
     return server.respond?.(call, server.file) ?? rangeResponse(call, server.file);
   };
-  const client = new VmapClient(URL, fetchFn, { sleep: async (ms) => { sleeps.push(ms); }, ...options });
+  // These Range-protocol tests pin the map.vmap directory path; the /index route has its own tests.
+  const client = new VmapClient(URL, fetchFn, { indexUrl: null, sleep: async (ms) => { sleeps.push(ms); }, ...options });
   client.onChange((c) => changes.push(c));
   client.onInvalidate((s) => invalidations.push(s));
   const ranges = () => calls.map(({ range, match }) => [range, match]);
@@ -356,5 +357,90 @@ describe('VMAP frame queue', () => {
     const nextRange = frameRange(f.entries[2]!);
     await expect(client.request(2, -2, 3, 0)).resolves.toMatchObject({ snapshot: 1 });
     expect(ranges().slice(3)).toEqual([[startedRange, f.etag], [nextRange, f.etag]]);
+  });
+});
+
+describe('compressed directory route (/index)', () => {
+  const INDEX = '/api/v1/worlds/world/index';
+  function indexBody(f: Fixture) {
+    const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(f.directoryRange)!;
+    return f.file.slice(Number(a), Number(b) + 1);
+  }
+
+  it('derives the route next to map.vmap and loads the directory from it instead of a Range', async () => {
+    const f = snapshot(2n);
+    const { client, server, calls, ranges } = setup(f, { indexUrl: undefined });
+    expect(client.indexUrl).toBe(INDEX);
+    server.respond = (call, file) => call.url === INDEX
+      ? (call.match === file.etag ? new Response(indexBody(file), { status: 200, headers: { ETag: file.etag } }) : new Response(null, { status: 412 }))
+      : undefined;
+    await client.open();
+    expect(client.superChunks()).toEqual([[-2, 3]]);
+    expect(client.stats).toMatchObject({ index: 1, directory: 0 });
+    expect(calls.find(c => c.url === INDEX)).toMatchObject({ match: f.etag, cache: 'no-store' });
+    expect(ranges().filter(([r]) => r === f.directoryRange)).toEqual([]);
+  });
+
+  it('falls back to the map.vmap Range on 404 and stops asking', async () => {
+    const f = snapshot(3n);
+    const { client, server, ranges } = setup(f, { indexUrl: INDEX });
+    server.respond = (call) => call.url === INDEX ? new Response('{"status":404}', { status: 404 }) : undefined;
+    await client.open();
+    expect(client.superChunks()).toEqual([[-2, 3]]);
+    expect(ranges().filter(([r]) => r !== null)).toEqual(metadataRanges(f));
+    await client.open('reset');
+    expect(client.stats).toMatchObject({ index: 1, directory: 2 });
+  });
+
+  it('ignores an answer that is not this snapshot directory (static hosting fallback page)', async () => {
+    const f = snapshot(3n);
+    const { client, server } = setup(f, { indexUrl: INDEX });
+    server.respond = (call) => call.url === INDEX ? new Response('<!doctype html>', { status: 200, headers: { ETag: '"spa"' } }) : undefined;
+    await client.open();
+    expect(client.state).toBe('ready');
+    expect(client.stats).toMatchObject({ index: 1, directory: 1 });
+  });
+
+  it('cancels an oversized /index body instead of buffering it and falls back to the Range read', async () => {
+    const f = snapshot(3n);
+    const { client, server } = setup(f, { indexUrl: INDEX });
+    let cancelled = false;
+    server.respond = (call, file) => {
+      if (call.url !== INDEX) return undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(c) { c.enqueue(new Uint8Array(1 << 16)); },
+        cancel() { cancelled = true; },
+      });
+      return new Response(stream, { status: 200, headers: { ETag: file.etag } });
+    };
+    await client.open();
+    expect(cancelled).toBe(true);
+    expect(client.superChunks()).toEqual([[-2, 3]]);
+    expect(client.stats).toMatchObject({ index: 1, directory: 1 });
+  });
+
+  it('still opens when /index answers 412 forever under an unchanged header ETag', async () => {
+    const f = snapshot(3n);
+    const { client, server } = setup(f, { indexUrl: INDEX });
+    server.respond = (call) => call.url === INDEX ? new Response(null, { status: 412 }) : undefined;
+    await client.open();
+    expect(client.state).toBe('ready');
+    expect(client.superChunks()).toEqual([[-2, 3]]);
+    expect(client.stats).toMatchObject({ index: 1, directory: 1 });
+  });
+
+  it('treats a 412 from /index like a stale snapshot and restarts the handshake', async () => {
+    const before = snapshot(1n), after = snapshot(2n);
+    const { client, server, invalidations } = setup(before, { indexUrl: INDEX });
+    let first = true;
+    server.respond = (call, file) => {
+      if (call.url !== INDEX) return undefined;
+      if (first) { first = false; server.file = after; return new Response(null, { status: 412 }); }
+      return new Response(indexBody(file), { status: 200, headers: { ETag: file.etag } });
+    };
+    await client.open();
+    expect(client.etag).toBe(after.etag);
+    expect(client.stats.stale).toBe(1);
+    expect(invalidations).toHaveLength(1); // the stale open escalated to one full invalidation
   });
 });

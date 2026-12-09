@@ -1,4 +1,7 @@
-/** Snapshot-pinned HTTP Range reader (docs/http-api-v1.md §5). */
+/**
+ * Snapshot-pinned HTTP Range reader (docs/http-api-v1.md §5). The directory is fetched from the
+ * gzip-capable `/index` route of the same snapshot when available (§5.4), else by Range from map.vmap.
+ */
 import { HttpError, type FetchFn } from './api';
 import {
   HEADER_SIZE, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
@@ -37,6 +40,8 @@ export interface SnapshotChange {
 export type ClientState = 'idle' | 'opening' | 'ready' | 'missing' | 'error';
 
 export interface VmapClientOptions {
+  /** Directory route (§5.4). Default: `…/index` next to a `…/map.vmap` URL; null disables it. */
+  indexUrl?: string | null;
   concurrency?: number;
   retries?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -185,7 +190,12 @@ export class VmapClient {
   // Do not send a rejected offset/size again under the same ETag, even after rereading the header.
   private rejectedTag: string | null = null;
   private readonly rejectedRanges = new Set<string>();
-  readonly stats = { header: 0, directory: 0, palette: 0, frames: 0, stale: 0 };
+  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0 };
+  readonly indexUrl: string | null;
+  /** Unknown until the first attempt; false after a 404 or an unusable answer (static hosting). */
+  private indexRoute: boolean | null = null;
+  /** Header ETag whose /index answered 412: if the header still carries it, read the directory by Range. */
+  private indexRejected: string | null = null;
 
   constructor(readonly url: string, private readonly fetchFn: FetchFn, opts: VmapClientOptions = {}) {
     this.concurrency = opts.concurrency ?? 6;
@@ -193,6 +203,7 @@ export class VmapClient {
     if (!Number.isSafeInteger(this.concurrency) || this.concurrency < 1 || !Number.isSafeInteger(this.retries) || this.retries < 0)
       throw new RangeError('invalid VMAP request limits');
     this.sleep = opts.sleep ?? defaultSleep;
+    this.indexUrl = opts.indexUrl !== undefined ? opts.indexUrl : /\/map\.vmap(?=$|[?#])/.test(url) ? url.replace(/\/map\.vmap(?=$|[?#])/, '/index') : null;
   }
 
   /** Fires after a new snapshot is pinned (never for a failed refresh). */
@@ -357,17 +368,67 @@ export class VmapClient {
       this.rejectedRanges.clear();
     }
     let dirBytes: Uint8Array = new Uint8Array(0);
+    let directory: VmapEntry[] | null = null;
     if (size) {
-      this.stats.directory++;
-      dirBytes = (await this.range(offset, size, etag, length, signal)).bytes;
+      const compact = await this.indexBytes(etag, size, signal);
+      checked(signal);
+      if (compact) {
+        try { directory = decodeDirectory(compact, header); } catch { this.indexRoute = false; }
+      }
+      if (!directory) {
+        this.stats.directory++;
+        dirBytes = (await this.range(offset, size, etag, length, signal)).bytes;
+      }
     }
     checked(signal);
-    const directory = decodeDirectory(dirBytes, header); // empty indexes still have a required CRC
+    directory ??= decodeDirectory(dirBytes, header); // empty indexes still have a required CRC
     this.stats.palette++;
     const pal = await this.range(header.paletteOffset, header.paletteSize, etag, length, signal);
     checked(signal);
     const palette = decodePalette(unpack(pal.bytes, header.paletteCrc32, header.paletteRawSize));
     return { etag, length, header, directory, palette };
+  }
+
+  /**
+   * The directory bytes of snapshot `etag` from the `/index` route (gzip on the wire), or null to fall back
+   * to a Range read: route missing (404 / static hosting), a transient failure, or any unexpected answer.
+   * 412 means the snapshot changed, exactly like a Range 412.
+   */
+  private async indexBytes(etag: string, size: number, signal: AbortSignal): Promise<Uint8Array | null> {
+    if (!this.indexUrl || this.indexRoute === false || this.indexRejected === etag) return null;
+    this.stats.index++;
+    let r: Response;
+    try {
+      r = await this.fetchFn(this.indexUrl, { headers: { 'If-Match': etag }, cache: 'no-store', signal });
+    } catch {
+      checked(signal);
+      return null;
+    }
+    const discard = () => { if (r.body && !r.bodyUsed) void r.body.cancel().catch(() => {}); };
+    checked(signal);
+    if (r.status === 412) {
+      // Normally a newer snapshot; a host whose /index never matches must not stall the map, so the
+      // same header ETag is next read through the map.vmap Range path (its own If-Match decides).
+      discard();
+      this.indexRejected = etag;
+      throw new StaleSnapshotError();
+    }
+    if (r.status !== 200 || r.headers.get('ETag') !== etag) {
+      discard();
+      if (r.status !== 503 && r.status !== 429 && !(r.status >= 500 && r.status < 600)) this.indexRoute = false;
+      return null;
+    }
+    let bytes: Uint8Array;
+    try {
+      // Bounded read: an oversized (decoded) body is cancelled at once instead of buffered.
+      bytes = await exactBody(r, size, signal);
+    } catch (e) {
+      checked(signal);
+      if (e instanceof HttpError && /body/.test(e.message)) this.indexRoute = false;
+      return null;
+    }
+    this.indexRoute = true;
+    return bytes;
   }
 
   private async range(start: bigint, len: number, etag: string | null, total: bigint | null, signal: AbortSignal) {
