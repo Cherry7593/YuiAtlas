@@ -1,0 +1,438 @@
+import { describe, expect, it } from 'vitest';
+import type { FetchFn } from '../src/net/api';
+import { emptyMesh, type MeshResult } from '../src/mesh/vertex';
+import {
+  CancelledError, StaleSnapshotError, VmapClient, type ClientState, type FrameData, type MacroData, type SnapshotChange,
+} from '../src/net/vmapClient';
+import { Camera, START_DISTANCE } from '../src/render/camera';
+import type { Renderer } from '../src/render/renderer';
+import { DETAIL_RANGES, MAX_DETAIL, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
+import type { MacroJob, MeshJob, MeshWorkerPool } from '../src/worker/pool';
+import { snapshot } from './vmapFixture';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+async function until(done: () => boolean) {
+  for (let i = 0; i < 50 && !done(); i++) await flush();
+  expect(done()).toBe(true);
+}
+
+// ------------------------------------------------------------------ VmapClient.fetchMacro
+
+describe('VmapClient.fetchMacro', () => {
+  const URL = '/api/v1/worlds/world/map.vmap';
+
+  function setup(respond: (url: string, match: string | null) => Response | undefined) {
+    const f = snapshot(2n);
+    const calls: { url: string; match: string | null }[] = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      const headers = new Headers(init?.headers);
+      const match = headers.get('If-Match');
+      if (url.includes('/macro')) {
+        calls.push({ url, match });
+        const r = respond(url, match);
+        if (r) return r;
+      }
+      const range = /^bytes=(\d+)-(\d+)$/.exec(headers.get('Range') ?? '');
+      if (!range) return new Response(null, { status: 404 });
+      const [start, end] = [Number(range[1]), Number(range[2])];
+      if (match !== null && match !== f.etag) return new Response(null, { status: 412 });
+      return new Response(f.file.slice(start, end + 1), { status: 206, headers: { ETag: f.etag, 'Content-Range': `bytes ${start}-${end}/${f.file.length}` } });
+    };
+    const invalidations: number[] = [];
+    const client = new VmapClient(URL, fetchFn, { indexUrl: null, sleep: async () => {} });
+    client.onInvalidate(s => invalidations.push(s));
+    return { client, calls, f, invalidations };
+  }
+
+  it('pins /macro to the snapshot ETag and returns the raw packet', async () => {
+    const body = Uint8Array.of(1, 2, 3, 4);
+    const { client, calls, f } = setup((_u, match) => new Response(body, { status: 200, headers: { ETag: match ?? '' } }));
+    expect(client.macroUrl).toBe('/api/v1/worlds/world/macro');
+    expect(client.macroSupported).toBeNull();
+    await client.open();
+    const data = await client.fetchMacro(3, -2, 5, 8);
+    expect(calls).toEqual([{ url: '/api/v1/worlds/world/macro?lod=3&mx=-2&mz=5&span=8', match: f.etag }]);
+    expect(data).toMatchObject({ lod: 3, span: 8, mx: -2, mz: 5, etag: f.etag, snapshot: client.snapshot });
+    expect([...new Uint8Array(data!.bytes)]).toEqual([1, 2, 3, 4]);
+    expect(client.macroSupported).toBe(true);
+    await expect(client.fetchMacro(1, 0, 0, 8)).rejects.toThrow(RangeError);
+    await expect(client.fetchMacro(2, 0, 0, 4)).rejects.toThrow(RangeError);
+  });
+
+  it('a 404 marks the route unsupported and is never asked again', async () => {
+    const { client, calls } = setup(() => new Response(null, { status: 404 }));
+    await client.open();
+    expect(await client.fetchMacro(2, 0, 0, 8)).toBeNull();
+    expect(client.macroSupported).toBe(false);
+    expect(await client.fetchMacro(2, 1, 0, 8)).toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('a host ignoring If-Match (200 with another ETag) counts as unsupported', async () => {
+    const { client } = setup(() => new Response(new Uint8Array(18), { status: 200, headers: { ETag: '"other"' } }));
+    await client.open();
+    expect(await client.fetchMacro(4, 0, 0, 16)).toBeNull();
+    expect(client.macroSupported).toBe(false);
+  });
+
+  it('412 rebuilds the snapshot like a frame 412', async () => {
+    const { client, invalidations } = setup(() => new Response(null, { status: 412 }));
+    await client.open();
+    const before = client.snapshot;
+    await expect(client.fetchMacro(2, 0, 0, 8)).rejects.toBeInstanceOf(StaleSnapshotError);
+    expect(invalidations).toEqual([before + 1]);
+    expect(client.macroSupported).toBeNull();
+  });
+
+  it('a second 412 under the same reread ETag disables /macro instead of wiping the map forever', async () => {
+    const { client, invalidations, calls } = setup(() => new Response(null, { status: 412 }));
+    await client.open();
+    await expect(client.fetchMacro(2, 0, 0, 8)).rejects.toBeInstanceOf(StaleSnapshotError);
+    await until(() => client.state === 'ready');
+    expect(await client.fetchMacro(2, 0, 0, 8)).toBeNull();
+    expect(client.macroSupported).toBe(false);
+    expect(invalidations).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('retries transient failures, then honours cancellation', async () => {
+    let n = 0;
+    const { client, calls } = setup((_u, match) => ++n < 3 ? new Response(null, { status: 503 }) : new Response(new Uint8Array(18), { status: 200, headers: { ETag: match ?? '' } }));
+    await client.open();
+    expect((await client.fetchMacro(2, 0, 0, 8))!.bytes.byteLength).toBe(18);
+    expect(calls).toHaveLength(3);
+    const abort = new AbortController();
+    abort.abort();
+    await expect(client.fetchMacro(2, 0, 0, 8, abort.signal)).rejects.toBeInstanceOf(CancelledError);
+  });
+
+  it('is disabled without a map.vmap sibling URL', () => {
+    const client = new VmapClient('https://cdn.example/world.bin', async () => new Response(null, { status: 404 }));
+    expect(client.macroUrl).toBeNull();
+    expect(client.macroSupported).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------ dual-layer WorldStream
+
+const frameKey = (lod: number, x: number, z: number) => `${lod}:${x}:${z}`;
+const tileKey = (span: number, mx: number, mz: number) => `${span}:${mx}:${mz}`;
+
+class FakeClient {
+  state: ClientState = 'idle';
+  snapshot = 0;
+  header: { dimension: number } | null = null;
+  palette: { blockStates: string[]; biomes: string[] } | null = null;
+  coords: [number, number][] = [];
+  lastError: Error | null = null;
+  macroSupported: boolean | null = null;
+  listeners: ((c: SnapshotChange) => void)[] = [];
+  invalidListeners: ((snapshot: number) => void)[] = [];
+  requests = new Map<string, ReturnType<typeof deferred<FrameData | null>>>();
+  macros = new Map<string, { lod: number; result: ReturnType<typeof deferred<MacroData | null>> }>();
+  /** Every /macro and Range frame request ever issued. */
+  macroLog: string[] = [];
+  frameLog: string[] = [];
+
+  onChange(cb: (c: SnapshotChange) => void) { this.listeners.push(cb); return () => { this.listeners = this.listeners.filter(l => l !== cb); }; }
+  onInvalidate(cb: (s: number) => void) { this.invalidListeners.push(cb); return () => { this.invalidListeners = this.invalidListeners.filter(l => l !== cb); }; }
+  superChunks(): [number, number][] { return this.coords.map(([x, z]) => [x, z]); }
+
+  publish(kind: SnapshotChange['kind'], superChunks: [number, number][] = []): void {
+    this.snapshot++;
+    this.state = 'ready';
+    this.header = { dimension: 0 };
+    this.palette = { blockStates: ['minecraft:air', 'minecraft:stone'], biomes: ['minecraft:plains'] };
+    for (const cb of [...this.listeners]) cb({ kind, superChunks, snapshot: this.snapshot, etag: `"g${this.snapshot}"` });
+  }
+
+  request(lod: number, scX: number, scZ: number): Promise<FrameData | null> {
+    const k = frameKey(lod, scX, scZ);
+    let r = this.requests.get(k);
+    if (!r) { this.requests.set(k, r = deferred()); this.frameLog.push(k); }
+    return r.promise;
+  }
+  setPriority(): void {}
+  cancel(lod: number, scX: number, scZ: number): void {
+    const k = frameKey(lod, scX, scZ);
+    const r = this.requests.get(k);
+    if (r) { this.requests.delete(k); r.reject(new CancelledError()); }
+  }
+
+  fetchMacro(lod: number, mx: number, mz: number, span: number, signal?: AbortSignal): Promise<MacroData | null> {
+    const k = tileKey(span, mx, mz);
+    const result = deferred<MacroData | null>();
+    this.macros.set(k, { lod, result });
+    this.macroLog.push(`${k}@${lod}`);
+    signal?.addEventListener('abort', () => { if (this.macros.get(k)?.result === result) this.macros.delete(k); result.reject(new CancelledError()); }, { once: true });
+    return result.promise;
+  }
+
+  resolveFrame(k: string): void {
+    const r = this.requests.get(k)!;
+    this.requests.delete(k);
+    const [lod, scX, scZ] = k.split(':').map(Number) as [number, number, number];
+    r.resolve({ entry: { scX, scZ, lod, dataOffset: 128n, compressedSize: 8, uncompressedSize: 8, crc32: 0, updatedAtSec: 0n }, bytes: new ArrayBuffer(8), etag: '"g"', snapshot: this.snapshot });
+  }
+
+  resolveMacro(k: string, data: 'ok' | 'missing' = 'ok'): void {
+    const m = this.macros.get(k)!;
+    this.macros.delete(k);
+    if (data === 'missing') { this.macroSupported = false; m.result.resolve(null); return; }
+    const [span, mx, mz] = k.split(':').map(Number) as [number, number, number];
+    this.macroSupported = true;
+    m.result.resolve({ lod: m.lod, span, mx, mz, bytes: new ArrayBuffer(18), etag: '"g"', snapshot: this.snapshot });
+  }
+}
+
+class FakePool {
+  palettes = new Set<string>();
+  jobs: { job: MeshJob; result: ReturnType<typeof deferred<MeshResult>> }[] = [];
+  macroJobs: { job: MacroJob; result: ReturnType<typeof deferred<MeshResult>> }[] = [];
+  setPalette(k: string): void { this.palettes.add(k); }
+  dropPalette(k: string): void { this.palettes.delete(k); }
+  hasPalette(k: string): boolean { return this.palettes.has(k); }
+  mesh(job: MeshJob): Promise<MeshResult> { const result = deferred<MeshResult>(); this.jobs.push({ job, result }); return result.promise; }
+  macro(job: MacroJob): Promise<MeshResult> { const result = deferred<MeshResult>(); this.macroJobs.push({ job, result }); return result.promise; }
+  finishAll(): void {
+    for (const { job, result } of this.jobs.splice(0)) {
+      const m = emptyMesh(job.scX, job.scZ, job.lod);
+      m.solid = { vertices: new ArrayBuffer(80), quads: 1 };
+      result.resolve(m);
+    }
+    for (const { job, result } of this.macroJobs.splice(0)) {
+      const m = emptyMesh(job.mx * job.span, job.mz * job.span, job.lod);
+      m.unitScale = job.span;
+      m.solid = { vertices: new ArrayBuffer(800), quads: 10 };
+      result.resolve(m);
+    }
+  }
+}
+
+class FakeRenderer {
+  meshes = new Map<string, MeshResult>();
+  puts: string[] = [];
+  put(k: string, m: MeshResult): void { this.meshes.set(k, m); this.puts.push(k.replace(/^w\d+:/, '')); }
+  remove(k: string): void { this.meshes.delete(k); }
+}
+
+function world(min: number, max: number): [number, number][] {
+  const out: [number, number][] = [];
+  for (let x = min; x <= max; x++) for (let z = min; z <= max; z++) out.push([x, z]);
+  return out;
+}
+
+function setup(coords: [number, number][], options: WorldStreamOptions = {}) {
+  const client = new FakeClient();
+  client.coords = coords;
+  client.publish('open');
+  const pool = new FakePool();
+  const renderer = new FakeRenderer();
+  const errors: Error[] = [];
+  const stream = new WorldStream(client as unknown as VmapClient, pool as unknown as MeshWorkerPool,
+    renderer as unknown as Renderer, e => errors.push(e), options);
+  const shown = () => [...stream.visible].map(k => k.replace(/^w\d+:/, '')).sort();
+  const shownTiles = () => shown().filter(k => k.startsWith('m')).map(k => k.slice(1));
+  return { client, pool, renderer, errors, stream, shown, shownTiles };
+}
+
+/** Runs frames, answering every request and mesh job, until nothing is pending. */
+async function settle(s: ReturnType<typeof setup>, camera: Camera, t: number, answer: 'ok' | 'missing' = 'ok'): Promise<number> {
+  for (let i = 0; i < 200; i++) {
+    s.stream.update(camera, t);
+    t += 110;
+    const queued = s.stream as unknown as { finished: Map<string, unknown>; macroFinished: Map<string, unknown> };
+    const busy = s.client.macros.size + s.client.requests.size + s.pool.jobs.length + s.pool.macroJobs.length +
+      queued.finished.size + queued.macroFinished.size;
+    for (const k of [...s.client.macros.keys()]) s.client.resolveMacro(k, answer);
+    for (const k of [...s.client.requests.keys()]) s.client.resolveFrame(k);
+    await flush();
+    s.pool.finishAll();
+    await flush();
+    if (!busy && i > 2) break;
+  }
+  return t;
+}
+
+/** Every superchunk of `coords` lies under exactly one displayed macro tile. */
+function coveredOnce(tiles: string[], coords: [number, number][]): boolean {
+  return coords.every(([x, z]) => tiles.filter(t => {
+    const [span, mx, mz] = t.split(':').map(Number) as [number, number, number];
+    return Math.floor(x / span) === mx && Math.floor(z / span) === mz;
+  }).length === 1);
+}
+
+describe('dual-layer WorldStream', () => {
+  it('opens at 860 blocks with macro tiles only: a 2,048×2,048 world in at most 25 requests, zero single superchunks', async () => {
+    const coords = world(-16, 15); // 32×32 superchunks = 1024 single-chunk requests in the old scheme
+    const s = setup(coords);
+    const camera = new Camera();
+    expect(camera.distance).toBe(START_DISTANCE);
+    camera.jumpTo([0, 64, 0], 860);
+    s.stream.update(camera, 0);
+    expect(s.client.macros.size).toBeGreaterThan(0);
+    expect(s.client.macros.size).toBeLessThanOrEqual(6); // 6 concurrent tile requests
+    await settle(s, camera, 1);
+    expect(s.client.frameLog).toEqual([]); // not a single LOD0 (or any) superchunk request
+    expect(s.client.macroLog.length).toBeLessThanOrEqual(25);
+    expect(s.client.macroLog.length * 40).toBeLessThan(coords.length); // ≥ 40× fewer requests than per superchunk
+    expect(s.stream.detailCount).toBe(0);
+    expect(s.stream.macroCount).toBe(s.client.macroLog.length);
+    expect(coveredOnce(s.shownTiles(), coords)).toBe(true);
+    expect(s.shownTiles().every(t => /^(8:-?\d+:-?\d+)|(16:-?\d+:-?\d+)$/.test(t))).toBe(true);
+    // one merged mesh per tile: unit scale = span
+    for (const [k, m] of s.renderer.meshes) expect(m.unitScale).toBe(Number(k.split(':')[1]!.slice(1)));
+  });
+
+  it('zooming in to 120 blocks adds LOD0 detail in front of the camera while the macro base stays', async () => {
+    const coords = world(-16, 15);
+    const s = setup(coords);
+    const camera = new Camera();
+    camera.jumpTo([0, 64, 0], 860);
+    let t = await settle(s, camera, 1);
+    const base = s.stream.macroCount;
+    const tiles = s.client.macroLog.length;
+    camera.jumpTo([0, 64, 0], 120);
+    s.stream.update(camera, t);
+    const first = [...s.client.requests.keys()];
+    expect(first.length).toBeGreaterThan(0);
+    expect(first.some(k => k.startsWith('0:'))).toBe(true);
+    expect(first.every(k => Number(k.split(':')[0]) < DETAIL_RANGES.length)).toBe(true); // only LOD0 / LOD1
+    expect(s.stream.macroCount).toBeGreaterThan(0); // the base never disappears meanwhile
+    t = await settle(s, camera, t + 1);
+    expect(s.client.frameLog.length).toBeLessThanOrEqual(MAX_DETAIL);
+    expect(s.client.frameLog.length).toBeGreaterThanOrEqual(9);
+    expect(s.client.frameLog.every(k => Number(k.split(':')[0]) <= 1)).toBe(true);
+    expect(s.stream.detailCount).toBe(s.client.frameLog.length);
+    expect(s.stream.macroCount).toBeGreaterThan(0);
+    expect(coveredOnce(s.shownTiles(), coords)).toBe(true); // still a complete base under the detail
+    expect(s.client.macroLog.length).toBeGreaterThanOrEqual(tiles); // finer macro LOD near the eye is allowed
+    expect(base).toBeGreaterThan(0);
+    // back up high: detail superchunks leave the display, the macro base remains
+    camera.jumpTo([0, 64, 0], 860);
+    await settle(s, camera, t + 1);
+    expect(s.stream.detailCount).toBe(0);
+    expect(coveredOnce(s.shownTiles(), coords)).toBe(true);
+  });
+
+  it('falls back to per-superchunk Range loading when /macro answers 404', async () => {
+    const coords = world(-8, 7);
+    const s = setup(coords, { viewDistance: 300 });
+    const camera = new Camera();
+    camera.jumpTo([0, 64, 0], 860);
+    s.stream.update(camera, 0);
+    expect(s.client.macros.size).toBeGreaterThan(0);
+    expect(s.stream.macroActive).toBe(true);
+    await settle(s, camera, 1, 'missing');
+    expect(s.stream.macroActive).toBe(false);
+    expect(s.client.macroLog.length).toBeLessThanOrEqual(6); // only the first batch was ever asked
+    expect(s.client.frameLog.length).toBeGreaterThan(0);
+    expect(s.client.frameLog.some(k => Number(k.split(':')[0]) >= 2)).toBe(true); // far LODs per superchunk again
+    expect(s.stream.macroCount + s.stream.detailCount).toBe(s.stream.visible.size); // far LOD2+ count as the base
+    expect(s.stream.detailCount).toBeLessThan(s.stream.visible.size);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('map_updated refreshes both the detail superchunk and the macro tiles containing it, swapping atomically', async () => {
+    const coords = world(-16, 15);
+    const s = setup(coords);
+    const camera = new Camera();
+    camera.jumpTo([32, 64, 32], 120);
+    let t = await settle(s, camera, 1);
+    expect(s.shown()).toContain('0:0');
+    const tile = s.shownTiles().find(k => k === '8:0:0' || k === '16:0:0')!;
+    expect(tile).toBeDefined();
+    const before = { macro: s.client.macroLog.length, frames: s.client.frameLog.length };
+    const shownBefore = s.shown();
+    s.client.publish('partial', [[0, 0]]);
+    expect(s.shown()).toEqual(shownBefore); // stale meshes stay until their replacement is ready
+    s.stream.update(camera, t);
+    expect([...s.client.requests.keys()]).toEqual([expect.stringMatching(/^[01]:0:0$/)]);
+    expect([...s.client.macros.keys()]).toEqual([tile]);
+    t = await settle(s, camera, t + 1);
+    expect(s.client.frameLog.length).toBe(before.frames + 1);
+    expect(s.client.macroLog.length).toBe(before.macro + 1);
+    expect(s.renderer.puts.filter(k => k === `m${tile}`).length).toBe(2); // same key: atomic replacement
+    expect(s.shown()).toEqual(shownBefore);
+    // an unrelated far tile is untouched
+    s.stream.update(camera, t + 500);
+    expect(s.client.macros.size + s.client.requests.size).toBe(0);
+  });
+
+  it('keeps a coarse LOD4 tile until all of its finer replacements are resident (no holes, no overlap)', async () => {
+    const coords = world(0, 15); // exactly one 16×16 group
+    const s = setup(coords);
+    const camera = new Camera();
+    camera.jumpTo([512, 64, 512], 6000);
+    let t = await settle(s, camera, 1);
+    expect(s.shownTiles()).toEqual(['16:0:0']);
+    camera.jumpTo([512, 64, 512], 860);
+    s.stream.update(camera, t);
+    const kids = [...s.client.macros.keys()].sort();
+    expect(kids).toEqual(['8:0:0', '8:0:1', '8:1:0', '8:1:1']);
+    for (const k of kids.slice(0, 3)) s.client.resolveMacro(k);
+    await flush();
+    s.pool.finishAll();
+    await flush();
+    s.stream.update(camera, (t += 200));
+    expect(s.shownTiles()).toEqual(['16:0:0']); // 3 of 4 ready: still the parent alone
+    s.client.resolveMacro(kids[3]!);
+    await flush();
+    s.pool.finishAll();
+    await flush();
+    s.stream.update(camera, (t += 200));
+    expect(s.shownTiles()).toEqual(kids);
+    expect(coveredOnce(s.shownTiles(), coords)).toBe(true);
+  });
+
+  it('never brings back a cached tile invalidated by map_updated while an up-to-date cover exists', async () => {
+    const coords = world(0, 15);
+    const s = setup(coords);
+    const camera = new Camera();
+    camera.jumpTo([512, 64, 512], 6000);
+    let t = await settle(s, camera, 1);
+    camera.jumpTo([512, 64, 512], 860);
+    t = await settle(s, camera, t);
+    const kids = ['8:0:0', '8:0:1', '8:1:0', '8:1:1'];
+    expect(s.shownTiles()).toEqual(kids);
+    s.client.publish('partial', [[3, 3]]); // inside 8:0:0 and the cached (now stale) parent 16:0:0
+    t = await settle(s, camera, t);
+    expect(s.shownTiles()).toEqual(kids);
+    // zoom out: the stale parent must not replace the refreshed children before it is refetched itself
+    camera.jumpTo([512, 64, 512], 6000);
+    s.stream.update(camera, (t += 200));
+    expect(s.shownTiles()).toEqual(kids);
+    expect([...s.client.macros.keys()]).toEqual(['16:0:0']);
+    t = await settle(s, camera, t);
+    expect(s.shownTiles()).toEqual(['16:0:0']);
+  });
+
+  it('a focus far outside the directory plans nothing and returns at once', () => {
+    const s = setup(world(-4, 3));
+    const camera = new Camera();
+    for (const p of [1e300, -1e300, 2 ** 53]) {
+      camera.jumpTo([p, 64, p], 860);
+      s.stream.update(camera, 0);
+      expect(s.client.macros.size + s.client.requests.size).toBe(0);
+    }
+  });
+
+  it('a full invalidation drops both layers', async () => {
+    const s = setup(world(-4, 3));
+    const camera = new Camera();
+    camera.jumpTo([0, 64, 0], 120);
+    await settle(s, camera, 1);
+    expect(s.stream.macroCount).toBeGreaterThan(0);
+    expect(s.stream.detailCount).toBeGreaterThan(0);
+    for (const cb of [...s.client.invalidListeners]) cb(s.client.snapshot + 1);
+    expect(s.stream.visible.size).toBe(0);
+    expect(s.stream.macroLoaded).toBe(0);
+    expect(s.renderer.meshes.size).toBe(0);
+  });
+});

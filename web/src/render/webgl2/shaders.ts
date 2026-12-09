@@ -13,8 +13,10 @@ layout(location = 4) in float aLayer;
 layout(location = 5) in uint aUV;
 uniform vec3 uOffset;
 uniform sampler2D uAffine;
+/** Blocks per packed x/z unit: 1 for superchunks, the span (8 / 16) for merged macro tiles. Y is never scaled. */
+uniform float uUnitScale;
 vec3 vertexPos() {
-  return vec3(aXZ.x / 256.0 - 32.0, float(aYFlags & 0xFFFFFu) / 256.0 - 2048.0, aXZ.y / 256.0 - 32.0);
+  return vec3((aXZ.x / 256.0 - 32.0) * uUnitScale, float(aYFlags & 0xFFFFFu) / 256.0 - 2048.0, (aXZ.y / 256.0 - 32.0) * uUnitScale);
 }
 int vertexFlags() { return int((aYFlags >> 20u) & 0xFFu); }
 float vertexEmission() { return float(aYFlags >> 28u) / 15.0; }
@@ -93,6 +95,11 @@ uniform vec3 uFogColor;
 uniform vec2 uFog;
 uniform float uShadowOn;
 uniform float uShadowTexel;
+/** Macro pass: discard where a resident detail superchunk (bit set in the 32×32 window) already draws. */
+uniform float uMacro;
+uniform uint uMask[32];
+/** Mask window origin relative to the eye (blocks). */
+uniform vec2 uMaskOrigin;
 in vec2 vUV;
 flat in vec4 vTileAB;
 flat in vec2 vTileC;
@@ -106,6 +113,18 @@ in vec4 vShadowPos;
 out vec4 outColor;
 
 float lightCurve(float l) { return l / (4.0 - 3.0 * l); }
+
+bool detailAt(vec2 p) {
+  vec2 c = floor(p / 64.0);
+  if (c.x < 0.0 || c.y < 0.0 || c.x > 31.0 || c.y > 31.0) return false;
+  return ((uMask[int(c.y)] >> uint(c.x)) & 1u) != 0u;
+}
+
+/** Strictly inside the detail area (boundary walls of the macro surface stay to seal the seam). */
+bool underDetail(vec2 p) {
+  const float e = 0.04;
+  return detailAt(p + vec2(-e, -e)) && detailAt(p + vec2(e, -e)) && detailAt(p + vec2(-e, e)) && detailAt(p + vec2(e, e));
+}
 
 float shadeOf(int d) {
   if (d == 0) return 0.5;
@@ -135,6 +154,7 @@ float shadowFactor(vec3 n) {
 }
 
 void main() {
+  if (uMacro > 0.5 && underDetail(vRel.xz - uMaskOrigin)) discard;
   int flags = vFlags;
   vec2 uv;
   vec2 gx;

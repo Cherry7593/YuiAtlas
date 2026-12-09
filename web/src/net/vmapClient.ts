@@ -1,12 +1,15 @@
 /**
  * Snapshot-pinned HTTP Range reader (docs/http-api-v1.md §5). The directory is fetched from the
  * gzip-capable `/index` route of the same snapshot when available (§5.4), else by Range from map.vmap.
+ * Far-field macro tiles (YMCR, §5.5) come from `/macro` pinned to the same ETag; a 404 there disables
+ * them (`macroSupported = false`) and the stream falls back to per-superchunk Range reads.
  */
 import { HttpError, type FetchFn } from './api';
 import {
   HEADER_SIZE, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
   type VmapEntry, type VmapHeader, type VmapPalette,
 } from '../vmap/format';
+import { MACRO_MAX_BYTES } from '../vmap/macro';
 
 export class StaleSnapshotError extends Error {
   constructor(message = 'VMAP snapshot changed (412)') {
@@ -20,6 +23,17 @@ export class CancelledError extends Error {
     super('cancelled');
     this.name = 'CancelledError';
   }
+}
+
+/** One `/macro` response (YMCR v1 bytes, decoded and meshed in a worker). */
+export interface MacroData {
+  lod: number;
+  span: number;
+  mx: number;
+  mz: number;
+  bytes: ArrayBuffer;
+  etag: string;
+  snapshot: number;
 }
 
 export interface FrameData {
@@ -42,6 +56,8 @@ export type ClientState = 'idle' | 'opening' | 'ready' | 'missing' | 'error';
 export interface VmapClientOptions {
   /** Directory route (§5.4). Default: `…/index` next to a `…/map.vmap` URL; null disables it. */
   indexUrl?: string | null;
+  /** Macro tile route (§5.5). Default: `…/macro` next to a `…/map.vmap` URL; null disables it. */
+  macroUrl?: string | null;
   concurrency?: number;
   retries?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -166,6 +182,36 @@ async function exactBody(r: Response, len: number, signal: AbortSignal): Promise
   }
 }
 
+/** Whole body, cancelled as soon as it exceeds `max` bytes. */
+async function boundedBody(r: Response, max: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = r.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const parts: Uint8Array[] = [];
+  let used = 0;
+  const abort = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      checked(signal);
+      if (done) break;
+      used += value.length;
+      if (used > max) throw new HttpError(413, 'macro response too large');
+      parts.push(value);
+    }
+  } catch (e) {
+    void reader.cancel().catch(() => {});
+    throw e;
+  } finally {
+    signal.removeEventListener('abort', abort);
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(used);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+
 export class VmapClient {
   state: ClientState = 'idle';
   etag: string | null = null;
@@ -190,8 +236,13 @@ export class VmapClient {
   // Do not send a rejected offset/size again under the same ETag, even after rereading the header.
   private rejectedTag: string | null = null;
   private readonly rejectedRanges = new Set<string>();
-  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0 };
+  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0 };
   readonly indexUrl: string | null;
+  readonly macroUrl: string | null;
+  /** `/macro` availability: null = not tried yet, false after a 404 or an unusable answer (static hosting). */
+  macroSupported: boolean | null = null;
+  /** ETag whose `/macro` answered 412: a second 412 under the same reread ETag disables the route. */
+  private macroRejected: string | null = null;
   /** Unknown until the first attempt; false after a 404 or an unusable answer (static hosting). */
   private indexRoute: boolean | null = null;
   /** Header ETag whose /index answered 412: if the header still carries it, read the directory by Range. */
@@ -203,7 +254,10 @@ export class VmapClient {
     if (!Number.isSafeInteger(this.concurrency) || this.concurrency < 1 || !Number.isSafeInteger(this.retries) || this.retries < 0)
       throw new RangeError('invalid VMAP request limits');
     this.sleep = opts.sleep ?? defaultSleep;
-    this.indexUrl = opts.indexUrl !== undefined ? opts.indexUrl : /\/map\.vmap(?=$|[?#])/.test(url) ? url.replace(/\/map\.vmap(?=$|[?#])/, '/index') : null;
+    const sibling = (name: string) => /\/map\.vmap(?=$|[?#])/.test(url) ? url.replace(/\/map\.vmap(?=$|[?#])/, `/${name}`) : null;
+    this.indexUrl = opts.indexUrl !== undefined ? opts.indexUrl : sibling('index');
+    this.macroUrl = opts.macroUrl !== undefined ? opts.macroUrl : sibling('macro');
+    if (!this.macroUrl) this.macroSupported = false;
   }
 
   /** Fires after a new snapshot is pinned (never for a failed refresh). */
@@ -499,6 +553,77 @@ export class VmapClient {
       this.pump();
     }
     return q.result.promise;
+  }
+
+  /**
+   * One macro tile of the pinned snapshot (`If-Match`), or null when the route is unavailable (404, static
+   * hosting, a host ignoring `If-Match`): `macroSupported` is then false and callers fall back to `request`.
+   * 412 retires the snapshot exactly like a frame 412 (full rebuild) and rejects with `StaleSnapshotError`.
+   * Transient failures (429/5xx, network) are retried with backoff, then rejected.
+   */
+  async fetchMacro(lod: number, mx: number, mz: number, span: number, signal?: AbortSignal): Promise<MacroData | null> {
+    if (this.disposed) throw new CancelledError();
+    if (!this.macroUrl || this.macroSupported === false) return null;
+    if (![2, 3, 4].includes(lod) || ![8, 16].includes(span) || !Number.isSafeInteger(mx) || !Number.isSafeInteger(mz) ||
+        mx < -(2 ** 31) || mx >= 2 ** 31 || mz < -(2 ** 31) || mz >= 2 ** 31) throw new RangeError('invalid macro tile');
+    if (this.state !== 'ready' || !this.etag) throw new StaleSnapshotError('snapshot not ready');
+    const etag = this.etag, snapshot = this.snapshot;
+    const sig = signal ?? new AbortController().signal;
+    const [path, query] = this.macroUrl.split('?', 2) as [string, string | undefined];
+    const url = `${path}?${query ? `${query}&` : ''}lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`;
+    for (let attempt = 0; ; attempt++) {
+      checked(sig);
+      this.stats.macro++;
+      let r: Response | undefined;
+      let delay = Math.min(8000, 400 * 2 ** (attempt + 1));
+      try {
+        try {
+          r = await this.fetchFn(url, { headers: { 'If-Match': etag }, cache: 'no-store', signal: sig });
+        } catch (e) {
+          checked(sig);
+          throw new HttpError(503, `macro fetch failed: ${(e as Error)?.message ?? e}`);
+        }
+        checked(sig);
+        if (r.status === 404 || r.status === 400 || r.status === 405 || r.status === 501) {
+          this.macroSupported = false;
+          return null;
+        }
+        if (r.status === 412) {
+          this.stats.stale++;
+          if (this.macroRejected === etag) {
+            // The rebuilt snapshot still carries this ETag (map.vmap's own If-Match accepts it): a host whose
+            // /macro never matches must not wipe the map forever. Use per-superchunk Range reads instead.
+            this.macroSupported = false;
+            return null;
+          }
+          this.macroRejected = etag;
+          // Same as a frame 412 (§5.3 step 5): rebuild once, unless a newer snapshot is already pinned/opening.
+          if (!this.disposed && this.snapshot === snapshot && this.etag === etag) void this.open('reset').catch(() => {});
+          throw new StaleSnapshotError();
+        }
+        if (r.status !== 200) {
+          const retry = Number(r.headers.get('Retry-After'));
+          if (Number.isFinite(retry) && retry > 0) delay = Math.min(10, retry) * 1000;
+          throw new HttpError(r.status, `macro: expected 200, got ${r.status}`);
+        }
+        if (r.headers.get('ETag') !== etag) {
+          // A 200 for another representation means If-Match was ignored: not a usable macro route.
+          this.macroSupported = false;
+          return null;
+        }
+        const cl = r.headers.get('Content-Length');
+        if (cl !== null && (!/^\d+$/.test(cl) || Number(cl) > MACRO_MAX_BYTES)) throw new HttpError(413, 'macro response too large');
+        const bytes = await boundedBody(r, MACRO_MAX_BYTES, sig);
+        checked(sig);
+        this.macroSupported = true;
+        return { lod, span, mx, mz, bytes: bytes.buffer, etag, snapshot };
+      } catch (e) {
+        if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
+        checked(sig);
+        if (e instanceof StaleSnapshotError || !(e instanceof HttpError) || !transient(e.status) || attempt >= this.retries) throw e;
+        await this.backoff(delay, sig);
+      }
+    }
   }
 
   setPriority(lod: number, scX: number, scZ: number, priority: number): void {

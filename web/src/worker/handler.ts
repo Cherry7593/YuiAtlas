@@ -1,10 +1,11 @@
 /** Mesh job handler shared by Web Workers and the synchronous in-thread fallback. */
 import type { CompiledResources } from '../resources/baked';
 import { meshLod0 } from '../mesh/lod0';
-import { meshLodGrid } from '../mesh/lodn';
+import { meshLodGrid, meshMacroLodN } from '../mesh/lodn';
 import { mapPalette, meshResources, type MeshResources, type PaletteMapping } from '../mesh/palette';
 import { transferables, type MeshResult } from '../mesh/vertex';
-import { decodeLod0, decodeLodGrid, unpack } from '../vmap/format';
+import { decodeLod0, decodeLodGrid, unpack, type LodGrid } from '../vmap/format';
+import { decodeMacro } from '../vmap/macro';
 
 export type WorkerRequest =
   | { type: 'init'; resources: CompiledResources }
@@ -20,6 +21,18 @@ export type WorkerRequest =
       compressed: ArrayBuffer;
       crc32: number;
       rawSize: number;
+      skyDefault: number;
+    }
+  | {
+      /** A whole YMCR macro tile (docs/http-api-v1.md §5.5) → ONE merged far-field mesh. */
+      type: 'macro';
+      job: number;
+      paletteKey: string;
+      lod: number;
+      span: number;
+      mx: number;
+      mz: number;
+      payload: ArrayBuffer;
       skyDefault: number;
     };
 
@@ -44,6 +57,26 @@ export class MeshHandler {
       case 'drop-palette':
         this.palettes.delete(msg.key);
         return null;
+      case 'macro': {
+        const t0 = now();
+        try {
+          if (!this.res) throw new Error('resources not initialised');
+          const p = this.palettes.get(msg.paletteKey);
+          if (!p) throw new Error(`unknown palette ${msg.paletteKey}`);
+          if (!p.mapped) p.mapped = mapPalette(this.res, p.blockStates, p.biomes);
+          const packet = decodeMacro(new Uint8Array(msg.payload), { lod: msg.lod, span: msg.span, mx: msg.mx, mz: msg.mz });
+          const grids: (LodGrid | null)[] = new Array(msg.span * msg.span).fill(null);
+          // Per sub-frame: CRC32 → Zstd → LOD grid, then every grid goes into one shared vertex writer.
+          for (const r of packet.records) {
+            const raw = unpack(r.bytes, r.crc32, r.uncompressedSize);
+            grids[r.localZ * msg.span + r.localX] = decodeLodGrid(raw, msg.lod, p.blockStates.length, p.biomes.length);
+          }
+          const result = meshMacroLodN(msg.lod, msg.span, msg.mx, msg.mz, grids, p.mapped, this.res, { skyDefault: msg.skyDefault });
+          return { response: { type: 'mesh', job: msg.job, result, ms: now() - t0 }, transfer: transferables(result) };
+        } catch (e) {
+          return { response: { type: 'error', job: msg.job, message: (e as Error).message ?? String(e) }, transfer: [] };
+        }
+      }
       case 'mesh': {
         const t0 = now();
         try {

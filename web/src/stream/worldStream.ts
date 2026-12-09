@@ -1,5 +1,16 @@
 /**
- * Streams VMAP superchunks around the camera into the renderer.
+ * Streams the map around the camera into the renderer, BlueMap-style, in two independent layers:
+ *
+ * - Macro layer (when the server has `/macro`, docs/http-api-v1.md §5.5): span×span superchunks of one far
+ *   LOD come back in ONE request and are merged by a worker into ONE mesh (1-2 draw calls). LOD2 / LOD3 tiles
+ *   cover 512×512 blocks (span 8), LOD4 tiles 1024×1024 (span 16); a dozen requests cover the opening view.
+ *   A coarse tile stays displayed until the finer tiles replacing it all are resident (no holes, no overlap);
+ *   the renderer draws this layer after the detail layer, pushed back in depth and cut out under it.
+ * - Detail layer: single superchunks at LOD0 (eye distance < 190) / LOD1 (< 360), at most `maxDetail` of them
+ *   in front of the camera. None at all from high above: the macro base covers everything there.
+ * - Fallback (no `/macro`: 404 or static hosting): the detail layer alone streams LOD 0..4 as before.
+ *
+ * Detail layer details:
  *
  * - Plans at most every ~100 ms (immediately after a snapshot change): a bucketed spatial index limits
  *   the directory lookup to the coordinate range around the focus point.
@@ -20,7 +31,7 @@
  * - Results are only uploaded if they belong to the current stream generation (full invalidation,
  *   resource reload, dispose) and to a snapshot not older than a partial invalidation.
  */
-import { CancelledError, type FrameData, type SnapshotChange, type VmapClient } from '../net/vmapClient';
+import { CancelledError, StaleSnapshotError, type FrameData, type SnapshotChange, type VmapClient } from '../net/vmapClient';
 import type { MeshResult } from '../mesh/vertex';
 import type { Camera } from '../render/camera';
 import type { Renderer } from '../render/renderer';
@@ -40,6 +51,19 @@ export const VIEW_DISTANCE = 1024;
 export const MAX_RADIUS = 3072;
 export const GPU_BUDGET_BYTES = 256 * 1024 * 1024;
 export const UPLOADS_PER_FRAME = 3;
+/** Detail layer bands while macro tiles are available: LOD0 below 190, LOD1 below 360 blocks, else macro only. */
+export const DETAIL_RANGES: readonly number[] = [190, 360];
+/** Detail superchunks at most (≈ 5×5 in front of the camera). */
+export const MAX_DETAIL = 25;
+/** Macro bands (eye distance to the tile): LOD2 below 1100 blocks, LOD3 below 2400, LOD4 (span 16) beyond. */
+export const MACRO_LOD_RANGES: readonly number[] = [1100, 2400];
+/** Macro candidate radius around the focus at ground level; grows by twice the camera height. */
+export const MACRO_VIEW_DISTANCE = 1600;
+export const MACRO_MAX_RADIUS = 9000;
+export const MAX_MACRO_TASKS = 6;
+export const MACRO_BUDGET_BYTES = 192 * 1024 * 1024;
+const MACRO_TILE = 8 * 64;
+const MACRO_GROUP = 16 * 64;
 /** Priority discount (fraction of distance) for superchunks straight ahead of the camera. */
 const FORWARD_BIAS = 0.35;
 /** Ground reference for free-fly cameras, which have no orbit target. */
@@ -56,6 +80,15 @@ export interface WorldStreamOptions {
   lodRanges?: readonly number[];
   /** Mesh uploads between two `update` calls; the rest wait for the next frames. */
   uploadsPerFrame?: number;
+  /** Detail LOD0 / LOD1 upper eye distances while the macro layer is active. */
+  detailRanges?: readonly number[];
+  maxDetail?: number;
+  /** Macro LOD2 / LOD3 upper eye distances; farther tiles are LOD4. */
+  macroLodRanges?: readonly number[];
+  macroViewDistance?: number;
+  macroMaxRadius?: number;
+  maxMacroTasks?: number;
+  macroBudgetBytes?: number;
 }
 
 /**
@@ -72,12 +105,21 @@ export function pickLod(distance: number, current?: number, ranges: readonly num
   return lod;
 }
 
+/** Distance from `(x, z)` to the nearest column of the square `[x0, x0+size) × [z0, z0+size)`, combined with a height. */
+export function rectDistance(x: number, z: number, height: number, x0: number, z0: number, size: number): number {
+  const dx = x < x0 ? x0 - x : x > x0 + size ? x - x0 - size : 0;
+  const dz = z < z0 ? z0 - z : z > z0 + size ? z - z0 - size : 0;
+  return Math.hypot(dx, dz, height);
+}
+
 /** Distance from `(x, z)` to the nearest column of superchunk `(scX, scZ)`, combined with a height. */
 export function superChunkDistance(x: number, z: number, height: number, scX: number, scZ: number): number {
-  const x0 = scX * SUPER_CHUNK, z0 = scZ * SUPER_CHUNK;
-  const dx = x < x0 ? x0 - x : x > x0 + SUPER_CHUNK ? x - x0 - SUPER_CHUNK : 0;
-  const dz = z < z0 ? z0 - z : z > z0 + SUPER_CHUNK ? z - z0 - SUPER_CHUNK : 0;
-  return Math.hypot(dx, dz, height);
+  return rectDistance(x, z, height, scX * SUPER_CHUNK, scZ * SUPER_CHUNK, SUPER_CHUNK);
+}
+
+/** Key of the macro tile (`span` 8 or 16) containing superchunk `(scX, scZ)`. */
+export function macroKeyOf(span: number, scX: number, scZ: number): string {
+  return `${span}:${Math.floor(scX / span)}:${Math.floor(scZ / span)}`;
 }
 
 const coordKey = (x: number, z: number) => `${x}:${z}`;
@@ -148,6 +190,13 @@ interface Want { coord: string; scX: number; scZ: number; lod: number; priority:
 interface Failure { lod: number; count: number; until: number }
 interface Ready { task: Task; mesh: MeshResult; snapshot: number }
 
+interface MacroWant { key: string; span: number; mx: number; mz: number; lod: number; priority: number }
+interface MacroTask {
+  key: string; span: number; mx: number; mz: number; lod: number; gen: number;
+  stage: 'fetch' | 'mesh'; orphan: boolean; abort: AbortController;
+}
+interface MacroReady { task: MacroTask; mesh: MeshResult; snapshot: number }
+
 let nextStreamId = 1;
 
 export class WorldStream {
@@ -192,6 +241,32 @@ export class WorldStream {
   private dirty = true;
   private now = 0;
 
+  private readonly detailRanges: readonly number[];
+  private readonly maxDetail: number;
+  private readonly macroLodRanges: readonly number[];
+  private readonly macroViewDistance: number;
+  private readonly macroMaxRadius: number;
+  private readonly maxMacroTasks: number;
+  private readonly macroBudget: number;
+  /** Set once `/macro` turned out unavailable: the detail layer alone streams every LOD from then on. */
+  private macroOff = false;
+  /** Keys (`span:mx:mz`) of macro tiles containing at least one superchunk of the directory. */
+  private macroIndex: Set<string> | null = null;
+  /** Span-16 group range of the directory: planning never loops outside it (huge or far coordinates). */
+  private macroBounds = { a0: 0, a1: -1, b0: 0, b1: -1 };
+  private macroWants = new Map<string, MacroWant>();
+  private macroQueue: MacroWant[] = [];
+  private macroHead = 0;
+  private readonly macroTasks = new Map<string, MacroTask>();
+  private macroOrphans = 0;
+  private readonly macroResidents = new Map<string, Resident>();
+  private macroBytes = 0;
+  private readonly macroFinished = new Map<string, MacroReady>();
+  private readonly macroFailures = new Map<string, Failure>();
+  private readonly macroSince = new Map<string, number>();
+  /** Macro keys currently in `visible`. */
+  private readonly macroShown = new Set<string>();
+
   constructor(
     private readonly client: VmapClient,
     private readonly pool: MeshWorkerPool,
@@ -207,6 +282,13 @@ export class WorldStream {
     this.interval = options.planIntervalMs ?? PLAN_INTERVAL_MS;
     this.lodRanges = options.lodRanges ?? LOD_RANGES;
     this.uploadsPerFrame = Math.max(1, options.uploadsPerFrame ?? UPLOADS_PER_FRAME);
+    this.detailRanges = options.detailRanges ?? DETAIL_RANGES;
+    this.maxDetail = options.maxDetail ?? MAX_DETAIL;
+    this.macroLodRanges = options.macroLodRanges ?? MACRO_LOD_RANGES;
+    this.macroViewDistance = options.macroViewDistance ?? MACRO_VIEW_DISTANCE;
+    this.macroMaxRadius = options.macroMaxRadius ?? MACRO_MAX_RADIUS;
+    this.maxMacroTasks = options.maxMacroTasks ?? MAX_MACRO_TASKS;
+    this.macroBudget = options.macroBudgetBytes ?? MACRO_BUDGET_BYTES;
     const offChange = client.onChange(this.handleChange);
     const offInvalidate = client.onInvalidate(this.handleInvalidate);
     this.unsubscribe = () => { offChange(); offInvalidate(); };
@@ -222,13 +304,48 @@ export class WorldStream {
     return this.residents.size;
   }
 
+  /** Resident macro tile meshes (visible or cached). */
+  get macroLoaded(): number {
+    return this.macroResidents.size;
+  }
+
+  /** Base-layer meshes on screen (HUD «大块»): macro tiles, or far LOD2+ superchunks in the fallback mode. */
+  get macroCount(): number {
+    return this.macroShown.size + this.countShownSingles(lod => lod >= this.detailRanges.length);
+  }
+
+  /** LOD0 / LOD1 superchunks on screen (HUD «高清»). */
+  get detailCount(): number {
+    return this.countShownSingles(lod => lod < this.detailRanges.length);
+  }
+
+  private countShownSingles(test: (lod: number) => boolean): number {
+    let n = 0;
+    for (const coord of this.wants.keys()) {
+      const r = this.residents.get(coord);
+      if (r && test(r.lod) && this.visible.has(this.prefix + coord)) n++;
+    }
+    return n;
+  }
+
+  /** True while the macro layer is in use (the server answers `/macro`, or has not been asked yet). */
+  get macroActive(): boolean {
+    const c = this.client as Partial<Pick<VmapClient, 'fetchMacro' | 'macroSupported'>>;
+    return !this.macroOff && typeof c.fetchMacro === 'function' && c.macroSupported !== false;
+  }
+
   /** Occupied task slots (fetching, meshing, and cancelled meshes still running). */
   get inFlight(): number {
     return this.tasks.size + this.orphans;
   }
 
+  /** Occupied macro task slots. */
+  get macroInFlight(): number {
+    return this.macroTasks.size + this.macroOrphans;
+  }
+
   get gpuBytes(): number {
-    return this.bytes;
+    return this.bytes + this.macroBytes;
   }
 
   update(camera: Camera, now: number): void {
@@ -265,12 +382,19 @@ export class WorldStream {
   dispose(): void {
     if (this.disposed) return;
     for (const t of [...this.tasks.values()]) this.cancel(t);
+    for (const t of [...this.macroTasks.values()]) this.cancelMacro(t);
     this.disposed = true;
     this.gen++;
     this.unsubscribe();
     this.finished.clear();
+    this.macroFinished.clear();
     for (const c of [...this.residents.keys()]) this.drop(c);
+    for (const k of [...this.macroResidents.keys()]) this.dropMacro(k);
     this.visible.clear();
+    this.macroShown.clear();
+    this.macroWants = new Map();
+    this.macroQueue = [];
+    this.macroIndex = null;
     this.wants = new Map();
     this.queue = [];
     this.head = 0;
@@ -304,7 +428,18 @@ export class WorldStream {
         // The stale mesh stays displayed until its replacement is installed by the same renderer key,
         // unless the superchunk left the directory and no replacement will ever come.
         if (!this.index!.has(coord)) this.drop(coord);
+        // The macro tiles containing it are refreshed the same way (both spans: either may be displayed).
+        for (const span of [8, 16]) {
+          const k = macroKeyOf(span, x, z);
+          this.macroSince.set(k, c.snapshot);
+          const mt = this.macroTasks.get(k);
+          if (mt) this.cancelMacro(mt);
+          this.macroFinished.delete(k);
+          this.macroFailures.delete(k);
+          if (!this.macroIndex!.has(k)) this.dropMacro(k);
+        }
       }
+      this.showMacro();
     } else {
       // open / reset (compact, 412 recovery, generation gap, dimension change): nothing survives.
       this.invalidateAll();
@@ -316,7 +451,19 @@ export class WorldStream {
   private adopt(snapshot: number): void {
     this.snapshot = snapshot;
     this.dimension = this.client.header?.dimension ?? -1;
-    this.index = new CoordIndex(this.client.superChunks());
+    const coords = this.client.superChunks();
+    this.index = new CoordIndex(coords);
+    const macro = new Set<string>();
+    const bounds = { a0: Infinity, a1: -Infinity, b0: Infinity, b1: -Infinity };
+    for (const [x, z] of coords) {
+      macro.add(macroKeyOf(8, x, z));
+      macro.add(macroKeyOf(16, x, z));
+      const a = Math.floor(x / 16), b = Math.floor(z / 16);
+      bounds.a0 = Math.min(bounds.a0, a); bounds.a1 = Math.max(bounds.a1, a);
+      bounds.b0 = Math.min(bounds.b0, b); bounds.b1 = Math.max(bounds.b1, b);
+    }
+    this.macroIndex = macro;
+    this.macroBounds = bounds;
     this.installPalette();
     this.dirty = true;
   }
@@ -347,39 +494,93 @@ export class WorldStream {
     this.wants = new Map();
     this.queue = [];
     this.head = 0;
+    this.clearMacro();
     this.visible.clear();
     this.dirty = true;
+  }
+
+  /** Cancels and evicts the whole macro layer (full invalidation, or `/macro` unavailable). */
+  private clearMacro(): void {
+    for (const t of [...this.macroTasks.values()]) this.cancelMacro(t);
+    for (const k of [...this.macroResidents.keys()]) this.dropMacro(k);
+    this.macroFinished.clear();
+    this.macroSince.clear();
+    this.macroFailures.clear();
+    this.macroWants = new Map();
+    this.macroQueue = [];
+    this.macroHead = 0;
+    for (const k of this.macroShown) this.visible.delete(this.prefix + 'm' + k);
+    this.macroShown.clear();
   }
 
   private plan(camera: Camera, now: number): void {
     const eye = camera.eye(), focus = camera.focus(), fwd = camera.forward();
     const refY = camera.mode === 'fly' ? Math.min(eye[1], FLY_GROUND_Y) : camera.target[1];
     const height = Math.max(0, eye[1] - refY);
-    const radius = Math.min(this.maxRadius, this.viewDistance + height);
-    const outer = radius * (1 + RADIUS_HYSTERESIS);
     const fl = Math.hypot(fwd[0], fwd[2]);
     const cx = focus[0], cz = focus[2];
     const prev = this.wants;
     const wants = new Map<string, Want>();
-    this.index!.forEach(
-      Math.floor((cx - outer) / SUPER_CHUNK), Math.floor((cx + outer) / SUPER_CHUNK),
-      Math.floor((cz - outer) / SUPER_CHUNK), Math.floor((cz + outer) / SUPER_CHUNK),
-      (scX, scZ) => {
-        const coord = coordKey(scX, scZ);
-        const was = prev.get(coord);
-        if (superChunkDistance(cx, cz, 0, scX, scZ) > (was ? outer : radius)) return;
-        const resident = this.residents.get(coord);
-        const d = superChunkDistance(eye[0], eye[2], height, scX, scZ);
-        const lod = pickLod(d, was?.lod ?? resident?.lod, this.lodRanges);
-        const dx = scX * SUPER_CHUNK + SUPER_CHUNK / 2 - eye[0], dz = scZ * SUPER_CHUNK + SUPER_CHUNK / 2 - eye[2];
-        const dl = Math.hypot(dx, dz);
-        // Looking straight down (fl ≈ 0) has no horizontal forward direction.
-        const dot = fl > 1e-6 && dl > 1e-6 ? (fwd[0] * dx + fwd[2] * dz) / (fl * dl) : 0;
-        let priority = d * (1 - FORWARD_BIAS * dot * Math.min(1, fl));
-        if (!resident) priority *= 0.5; // fill holes before refining
-        wants.set(coord, { coord, scX, scZ, lod, priority });
-      },
-    );
+    /** Distance discounted for squares straight ahead of the camera. */
+    const priorityOf = (x0: number, z0: number, size: number, d: number) => {
+      const dx = x0 + size / 2 - eye[0], dz = z0 + size / 2 - eye[2];
+      const dl = Math.hypot(dx, dz);
+      // Looking straight down (fl ≈ 0) has no horizontal forward direction.
+      const dot = fl > 1e-6 && dl > 1e-6 ? (fwd[0] * dx + fwd[2] * dz) / (fl * dl) : 0;
+      return d * (1 - FORWARD_BIAS * dot * Math.min(1, fl));
+    };
+    const macro = this.macroActive;
+    if (macro) {
+      // Detail only where the eye is close: LOD0 / LOD1 superchunks, capped, nearest-ahead first.
+      const bands = this.detailRanges.length;
+      const reach = this.detailRanges[bands - 1]! * (1 + LOD_HYSTERESIS);
+      const near: Want[] = [];
+      if (height < reach) {
+        const hr = Math.sqrt(reach * reach - height * height);
+        this.index!.forEach(
+          Math.floor((eye[0] - hr) / SUPER_CHUNK), Math.floor((eye[0] + hr) / SUPER_CHUNK),
+          Math.floor((eye[2] - hr) / SUPER_CHUNK), Math.floor((eye[2] + hr) / SUPER_CHUNK),
+          (scX, scZ) => {
+            const coord = coordKey(scX, scZ);
+            const was = prev.get(coord);
+            const resident = this.residents.get(coord);
+            const d = superChunkDistance(eye[0], eye[2], height, scX, scZ);
+            const lod = pickLod(d, was?.lod ?? (resident && resident.lod < bands ? resident.lod : undefined), this.detailRanges);
+            if (lod >= bands) return;
+            near.push({ coord, scX, scZ, lod, priority: priorityOf(scX * SUPER_CHUNK, scZ * SUPER_CHUNK, SUPER_CHUNK, d) });
+          },
+        );
+      }
+      if (near.length > this.maxDetail) {
+        // Sticky cap on the plain view priority: superchunks already wanted keep their place against equally
+        // close newcomers (residency must not reorder the cap, or loaded and missing ones would swap forever).
+        const rank = (w: Want) => w.priority * (prev.has(w.coord) ? 0.8 : 1);
+        near.sort((a, b) => rank(a) - rank(b));
+        near.length = this.maxDetail;
+      }
+      for (const w of near) {
+        if (!this.residents.has(w.coord)) w.priority *= 0.5; // fill holes before refining
+        wants.set(w.coord, w);
+      }
+    } else {
+      const radius = Math.min(this.maxRadius, this.viewDistance + height);
+      const outer = radius * (1 + RADIUS_HYSTERESIS);
+      this.index!.forEach(
+        Math.floor((cx - outer) / SUPER_CHUNK), Math.floor((cx + outer) / SUPER_CHUNK),
+        Math.floor((cz - outer) / SUPER_CHUNK), Math.floor((cz + outer) / SUPER_CHUNK),
+        (scX, scZ) => {
+          const coord = coordKey(scX, scZ);
+          const was = prev.get(coord);
+          if (superChunkDistance(cx, cz, 0, scX, scZ) > (was ? outer : radius)) return;
+          const resident = this.residents.get(coord);
+          const d = superChunkDistance(eye[0], eye[2], height, scX, scZ);
+          const lod = pickLod(d, was?.lod ?? resident?.lod, this.lodRanges);
+          let priority = priorityOf(scX * SUPER_CHUNK, scZ * SUPER_CHUNK, SUPER_CHUNK, d);
+          if (!resident) priority *= 0.5; // fill holes before refining
+          wants.set(coord, { coord, scX, scZ, lod, priority });
+        },
+      );
+    }
     this.wants = wants;
     for (const task of [...this.tasks.values()]) {
       const w = wants.get(task.coord);
@@ -402,7 +603,249 @@ export class WorldStream {
     this.queue = queue;
     this.head = 0;
     this.evict();
+    if (macro) this.planMacro(eye, cx, cz, height, priorityOf, now);
+    else if (this.macroResidents.size || this.macroTasks.size || this.macroWants.size) this.clearMacro();
     this.pump();
+    this.pumpMacro();
+  }
+
+  /**
+   * Macro wants as a two-level quadtree: a 1024-block group beyond the LOD3 band is one LOD4 tile (span 16);
+   * nearer groups split into their 512-block children at LOD2 / LOD3 (span 8). Wanted tiles never overlap.
+   */
+  private planMacro(eye: readonly number[], cx: number, cz: number, height: number,
+    priorityOf: (x0: number, z0: number, size: number, d: number) => number, now: number): void {
+    const idx = this.macroIndex!;
+    const radius = Math.min(this.macroMaxRadius, this.macroViewDistance + 2 * height);
+    const outer = radius * (1 + RADIUS_HYSTERESIS);
+    const prev = this.macroWants;
+    const wants = new Map<string, MacroWant>();
+    const [lod2, lod3] = [this.macroLodRanges[0]!, this.macroLodRanges[1]!];
+    // Intersect with the directory first: a far-away focus (e.g. a marker at 1e300) must not spin forever.
+    const mb = this.macroBounds;
+    const a0 = Math.max(mb.a0, Math.floor((cx - outer) / MACRO_GROUP)), a1 = Math.min(mb.a1, Math.floor((cx + outer) / MACRO_GROUP));
+    const b0 = Math.max(mb.b0, Math.floor((cz - outer) / MACRO_GROUP)), b1 = Math.min(mb.b1, Math.floor((cz + outer) / MACRO_GROUP));
+    const want = (span: number, mx: number, mz: number, lod: number, d: number) => {
+      const key = `${span}:${mx}:${mz}`, size = span * SUPER_CHUNK;
+      let priority = priorityOf(mx * size, mz * size, size, d);
+      if (!this.macroResidents.has(key)) priority *= 0.5;
+      wants.set(key, { key, span, mx, mz, lod, priority });
+    };
+    for (let a = a0; a <= a1; a++) {
+      for (let b = b0; b <= b1; b++) {
+        const group = `16:${a}:${b}`;
+        if (!idx.has(group)) continue;
+        const kids: [number, number][] = [[2 * a, 2 * b], [2 * a + 1, 2 * b], [2 * a, 2 * b + 1], [2 * a + 1, 2 * b + 1]];
+        const wasCoarse = prev.has(group);
+        const wasFine = kids.some(([x, z]) => prev.has(`8:${x}:${z}`));
+        if (rectDistance(cx, cz, 0, a * MACRO_GROUP, b * MACRO_GROUP, MACRO_GROUP) > (wasCoarse || wasFine ? outer : radius)) continue;
+        const d16 = rectDistance(eye[0]!, eye[2]!, height, a * MACRO_GROUP, b * MACRO_GROUP, MACRO_GROUP);
+        const coarse = d16 > lod3 * (wasCoarse ? 1 - LOD_HYSTERESIS : wasFine ? 1 + LOD_HYSTERESIS : 1);
+        if (coarse) {
+          want(16, a, b, 4, d16);
+          continue;
+        }
+        for (const [x, z] of kids) {
+          const key = `8:${x}:${z}`;
+          if (!idx.has(key)) continue;
+          const d8 = rectDistance(eye[0]!, eye[2]!, height, x * MACRO_TILE, z * MACRO_TILE, MACRO_TILE);
+          const cur = prev.get(key)?.lod ?? this.macroResidents.get(key)?.lod;
+          want(8, x, z, 2 + pickLod(d8, cur === undefined ? undefined : cur - 2, [lod2]), d8);
+        }
+      }
+    }
+    this.macroWants = wants;
+    for (const task of [...this.macroTasks.values()]) {
+      const w = wants.get(task.key);
+      if (!w || w.lod !== task.lod) this.cancelMacro(task);
+    }
+    const queue: MacroWant[] = [];
+    for (const w of wants.values()) {
+      if (this.macroFresh(w) || this.macroTasks.has(w.key) || this.macroFinished.has(w.key) || this.macroBackedOff(w)) continue;
+      queue.push(w);
+    }
+    queue.sort((a, b) => a.priority - b.priority);
+    this.macroQueue = queue;
+    this.macroHead = 0;
+    this.showMacro(now);
+    this.evictMacro();
+  }
+
+  /**
+   * Which macro meshes to display: a wanted tile when resident; else whatever covers its area without
+   * overlapping (the old coarse parent until ALL its wanted finer children are resident, or the resident
+   * children while the wanted coarse parent loads).
+   */
+  private showMacro(now = this.now): void {
+    for (const k of this.macroShown) this.visible.delete(this.prefix + 'm' + k);
+    this.macroShown.clear();
+    if (!this.macroIndex) return;
+    const show = (k: string): boolean => {
+      const r = this.macroResidents.get(k);
+      if (!r) return false;
+      r.used = now;
+      this.macroShown.add(k);
+      this.visible.add(this.prefix + 'm' + k);
+      return true;
+    };
+    const groups = new Map<string, { a: number; b: number; coarse: boolean; fine: MacroWant[] }>();
+    for (const w of this.macroWants.values()) {
+      const a = w.span === 16 ? w.mx : Math.floor(w.mx / 2), b = w.span === 16 ? w.mz : Math.floor(w.mz / 2);
+      const gk = `${a}:${b}`;
+      let g = groups.get(gk);
+      if (!g) groups.set(gk, g = { a, b, coarse: false, fine: [] });
+      if (w.span === 16) g.coarse = true;
+      else g.fine.push(w);
+    }
+    const has = (k: string) => this.macroResidents.has(k);
+    /** Resident and not older than a partial invalidation of its tile. */
+    const valid = (k: string) => {
+      const r = this.macroResidents.get(k);
+      return r !== undefined && r.snapshot >= (this.macroSince.get(k) ?? this.base);
+    };
+    for (const g of groups.values()) {
+      const parent = `16:${g.a}:${g.b}`;
+      const kids = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, z]) => `8:${2 * g.a + x!}:${2 * g.b + z!}`)
+        .filter(k => this.macroIndex!.has(k));
+      // Never trade an up-to-date complete cover for a stale one: a cached tile invalidated by map_updated
+      // only stays on screen while nothing current covers the same area.
+      const fine = g.coarse ? kids : g.fine.map(w => w.key);
+      const fineComplete = fine.length > 0 && fine.every(has);
+      const fineCurrent = fineComplete && fine.every(valid);
+      if (g.coarse) {
+        if (valid(parent) || (has(parent) && !fineCurrent)) show(parent);
+        else if (fineComplete || !has(parent)) for (const k of kids) show(k);
+        else show(parent);
+        continue;
+      }
+      if (fineCurrent || (fineComplete && !valid(parent)) || !has(parent)) for (const k of fine) show(k);
+      else show(parent);
+    }
+  }
+
+  private macroFresh(w: MacroWant): boolean {
+    const r = this.macroResidents.get(w.key);
+    return r !== undefined && r.lod === w.lod && r.snapshot >= (this.macroSince.get(w.key) ?? this.base);
+  }
+
+  private macroBackedOff(w: MacroWant): boolean {
+    const f = this.macroFailures.get(w.key);
+    return f !== undefined && f.lod === w.lod && f.until > this.now;
+  }
+
+  private pumpMacro(): void {
+    if (!this.ready() || !this.macroActive) return;
+    while (this.macroTasks.size + this.macroOrphans < this.maxMacroTasks &&
+        this.macroFinished.size + this.macroTasks.size < this.maxMacroTasks * 2 && this.macroHead < this.macroQueue.length) {
+      const w = this.macroQueue[this.macroHead++]!;
+      if (this.macroWants.get(w.key) !== w || this.macroTasks.has(w.key) || this.macroFinished.has(w.key) ||
+          this.macroFresh(w) || this.macroBackedOff(w)) continue;
+      const task: MacroTask = {
+        key: w.key, span: w.span, mx: w.mx, mz: w.mz, lod: w.lod, gen: this.gen, stage: 'fetch', orphan: false,
+        abort: new AbortController(),
+      };
+      this.macroTasks.set(w.key, task);
+      void this.runMacro(task);
+    }
+  }
+
+  private cancelMacro(task: MacroTask): void {
+    if (this.macroTasks.get(task.key) === task) this.macroTasks.delete(task.key);
+    if (task.stage === 'fetch') task.abort.abort();
+    else if (!task.orphan) {
+      task.orphan = true;
+      this.macroOrphans++;
+    }
+  }
+
+  private currentMacro(task: MacroTask, snapshot: number | null): boolean {
+    return !this.disposed && task.gen === this.gen && this.macroTasks.get(task.key) === task &&
+      this.snapshot === this.client.snapshot && this.client.state === 'ready' &&
+      (snapshot === null || snapshot >= (this.macroSince.get(task.key) ?? this.base));
+  }
+
+  private async runMacro(task: MacroTask): Promise<void> {
+    try {
+      const data = await this.client.fetchMacro(task.lod, task.mx, task.mz, task.span, task.abort.signal);
+      if (!this.currentMacro(task, null) || !this.paletteKey) return;
+      if (!data) {
+        // No `/macro` here (404 / static hosting): stream every LOD superchunk by superchunk instead.
+        this.disableMacro();
+        return;
+      }
+      if (!this.currentMacro(task, data.snapshot)) return;
+      if (data.snapshot !== this.snapshot) {
+        // Fetched under an older ETag than the palette now installed in the workers: never mix them (§5.5).
+        this.dirty = true;
+        return;
+      }
+      task.stage = 'mesh';
+      const mesh = await this.pool.macro({
+        paletteKey: this.paletteKey, lod: task.lod, span: task.span, mx: task.mx, mz: task.mz, payload: data.bytes,
+        skyDefault: this.dimension === 1 ? 0 : 15,
+      });
+      if (!this.currentMacro(task, data.snapshot)) return;
+      if (this.uploads < this.uploadsPerFrame) {
+        this.uploads++;
+        this.installMacro(task, mesh, data.snapshot);
+      } else this.macroFinished.set(task.key, { task, mesh, snapshot: data.snapshot });
+    } catch (e) {
+      if (this.disposed || e instanceof CancelledError || task.gen !== this.gen || this.macroTasks.get(task.key) !== task) return;
+      // A 412 already started the full rebuild; only real failures are reported.
+      this.failMacro(task, e instanceof StaleSnapshotError ? null : e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      if (task.orphan) {
+        task.orphan = false;
+        this.macroOrphans--;
+      }
+      if (this.macroTasks.get(task.key) === task) this.macroTasks.delete(task.key);
+      if (!this.disposed) this.pumpMacro();
+    }
+  }
+
+  private disableMacro(): void {
+    if (this.macroOff) return;
+    this.macroOff = true;
+    this.clearMacro();
+    this.dirty = true;
+  }
+
+  private failMacro(task: MacroTask, err: Error | null): void {
+    const prev = this.macroFailures.get(task.key);
+    const count = prev && prev.lod === task.lod ? prev.count + 1 : 1;
+    this.macroFailures.set(task.key, { lod: task.lod, count, until: this.now + Math.min(60_000, 2000 * 2 ** (count - 1)) });
+    if (err) this.onError(err, true);
+  }
+
+  private installMacro(task: MacroTask, mesh: MeshResult, snapshot: number): void {
+    const bytes = mesh.solid.vertices.byteLength + mesh.cutout.vertices.byteLength + mesh.translucent.vertices.byteLength;
+    this.renderer.put(this.prefix + 'm' + task.key, mesh); // replaces the previous LOD of this tile in one step
+    const prev = this.macroResidents.get(task.key);
+    this.macroBytes += bytes - (prev?.bytes ?? 0);
+    this.macroResidents.set(task.key, { lod: task.lod, bytes, used: this.now, snapshot });
+    this.macroFailures.delete(task.key);
+    this.showMacro();
+    this.evictMacro();
+  }
+
+  private dropMacro(key: string): void {
+    const r = this.macroResidents.get(key);
+    if (!r) return;
+    this.macroResidents.delete(key);
+    this.macroBytes -= r.bytes;
+    if (this.macroShown.delete(key)) this.visible.delete(this.prefix + 'm' + key);
+    this.renderer.remove(this.prefix + 'm' + key);
+  }
+
+  /** Least-recently-used eviction of macro meshes neither wanted nor displayed. */
+  private evictMacro(): void {
+    if (this.macroBytes <= this.macroBudget) return;
+    const idle = [...this.macroResidents].filter(([k]) => !this.macroWants.has(k) && !this.macroShown.has(k))
+      .sort((a, b) => a[1].used - b[1].used);
+    for (const [k] of idle) {
+      if (this.macroBytes <= this.macroBudget) break;
+      this.dropMacro(k);
+    }
   }
 
   /** Resident at the wanted LOD and not older than a partial invalidation of its coordinate. */
@@ -479,6 +922,21 @@ export class WorldStream {
 
   /** Upload queued meshes that are still current and still wanted at their LOD, up to this frame's budget. */
   private drainReady(): void {
+    // The macro base first: it fills holes, detail only refines.
+    for (const [key, r] of this.macroFinished) {
+      if (this.uploads >= this.uploadsPerFrame) break;
+      this.macroFinished.delete(key);
+      const want = this.macroWants.get(key);
+      if (this.disposed || r.task.gen !== this.gen || this.snapshot !== this.client.snapshot || this.client.state !== 'ready' ||
+          r.snapshot < (this.macroSince.get(key) ?? this.base) || !want || want.lod !== r.task.lod) continue;
+      this.uploads++;
+      try {
+        this.installMacro(r.task, r.mesh, r.snapshot);
+      } catch (e) {
+        this.failMacro(r.task, e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+    this.pumpMacro();
     for (const [coord, r] of this.finished) {
       if (this.uploads >= this.uploadsPerFrame) break;
       this.finished.delete(coord);

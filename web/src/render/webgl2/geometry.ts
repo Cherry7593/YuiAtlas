@@ -19,6 +19,10 @@ export interface ChunkBuffer {
   x: number;
   z: number;
   lod: number;
+  /** Blocks per packed x/z unit (`MeshResult.unitScale`): 1 = superchunk, 8 / 16 = macro tile. */
+  unitScale: number;
+  /** Horizontal footprint edge in blocks (64 · unitScale). */
+  extent: number;
   /** Packed y origin of this mesh (`MeshResult.yBase`). */
   yBase: number;
   minY: number;
@@ -129,7 +133,12 @@ export class Geometry {
   }
 
   upload(mesh: MeshResult, m: Materials): ChunkBuffer {
-    const c: ChunkBuffer = { id: nextChunkId++, x: mesh.scX * 64, z: mesh.scZ * 64, lod: mesh.lod, yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, layers: [] };
+    const unitScale = mesh.unitScale ?? 1;
+    if (!(unitScale >= 1 && unitScale <= 64 && Number.isInteger(unitScale))) throw new Error('无效的网格单位缩放');
+    const c: ChunkBuffer = {
+      id: nextChunkId++, x: mesh.scX * 64, z: mesh.scZ * 64, lod: mesh.lod, unitScale, extent: 64 * unitScale,
+      yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, layers: [],
+    };
     try {
       for (const [i, layer] of [mesh.solid, mesh.cutout, mesh.translucent].entries()) c.layers.push(this.layer(layer, m, i === 2));
       return c;

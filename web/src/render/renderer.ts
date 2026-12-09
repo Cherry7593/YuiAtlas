@@ -19,6 +19,8 @@ export interface RenderStats {
   /** Shadow map renders since creation (cache misses). */
   shadowPasses: number;
   chunks: number;
+  /** Macro tiles (merged far-field meshes) drawn by the last frame. */
+  macroChunks: number;
 }
 export interface Renderer {
   readonly stats: RenderStats;
@@ -35,6 +37,10 @@ export const SHADOW_CASTER_RADIUS = 192;
 export const SHADOW_CASTER_MAX_LOD = 1;
 /** The shadow map follows the focus in steps of this many blocks (moves below it reuse the cached map). */
 export const SHADOW_ANCHOR_STEP = 16;
+/** Macro tiles are pushed back in depth so coplanar detail superchunks always win (no z-fighting). */
+export const MACRO_POLYGON_OFFSET: readonly [factor: number, units: number] = [2, 4];
+/** Detail-coverage mask window edge, in superchunks (one uint32 row per z). */
+const MASK = 32;
 /** Re-render the shadow map once the sun turned by more than ~0.25°. */
 const SUN_EPSILON = 1 - Math.cos(0.25 * Math.PI / 180);
 
@@ -114,10 +120,11 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
     const proj = mat4(), view = mat4(), vp = mat4(), inv = mat4(), shift = mat4(), mainShadow = mat4();
     let light = mat4();
     const frustum = new Float64Array(24), lightFrustum = new Float64Array(24);
-    const viewed: ChunkBuffer[] = [], casters: ChunkBuffer[] = [], transparent: ChunkBuffer[] = [];
+    const viewed: ChunkBuffer[] = [], macros: ChunkBuffer[] = [], casters: ChunkBuffer[] = [], transparent: ChunkBuffer[] = [];
+    const mask = new Uint32Array(MASK);
     const depthOf = new Map<ChunkBuffer, number>();
     let cssW = 0, cssH = 0;
-    const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0 };
+    const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0 };
     /** What the cached shadow map was rendered for. */
     const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0 };
     const anchor: Vec3 = [0, 0, 0];
@@ -132,12 +139,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
     const pass = (p: typeof main, list: readonly ChunkBuffer[], layer: number, ox: number, oy: number, oz: number,
       f: Vec3 | null, textured: boolean, shadowPass: boolean) => {
       gl.uniform1i(p.u('uPass'), layer);
-      const uOffset = p.u('uOffset');
-      let bound = -1;
+      const uOffset = p.u('uOffset'), uScale = p.u('uUnitScale');
+      let bound = -1, scale = -1;
       for (const c of list) {
         const l: LayerBuffer | null | undefined = c.layers[layer];
         if (!l) continue;
         if (f) l.sort?.(f);
+        if (c.unitScale !== scale) { gl.uniform1f(uScale, c.unitScale); scale = c.unitScale; }
         gl.bindVertexArray(l.vao);
         gl.uniform3f(uOffset, c.x - ox, c.yBase - oy, c.z - oz);
         if (!textured) {
@@ -171,12 +179,17 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
       if (canvas.height !== h) canvas.height = h;
       const e = camera.eye(), f = camera.forward(), focus = camera.focus();
       eye = e;
-      multiply(vp, perspective(proj, camera.fov, w / h, camera.near, camera.far), viewRotation(view, f));
+      const focusDistance = camera.mode === 'fly' ? 0 : camera.distance;
+      // A high overview never has terrain right at the lens: a farther near plane keeps depth precision.
+      const near = Math.max(camera.near, Math.min(8, focusDistance / 300));
+      multiply(vp, perspective(proj, camera.fov, w / h, near, camera.far), viewRotation(view, f));
       invert(inv, vp);
       const env = atmosphere(settings.time, settings.dimension, settings.raining);
       const shadows = settings.shadows && !fast && env.castsShadow;
       frustumPlanes(vp, frustum);
-      viewed.length = 0; casters.length = 0;
+      viewed.length = 0; macros.length = 0; casters.length = 0;
+      mask.fill(0);
+      const mox = Math.floor(e[0] / 64) - MASK / 2, moz = Math.floor(e[2] / 64) - MASK / 2;
       anchor[0] = snap(focus[0]); anchor[1] = snap(focus[1]); anchor[2] = snap(focus[2]);
       if (shadows) {
         light = shadowMatrix(anchor, anchor, env.sun);
@@ -187,10 +200,16 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
       for (const key of visible) {
         const c = chunks.get(key);
         if (!c) continue;
-        const x = c.x - e[0], z = c.z - e[2], y = c.minY - e[1], top = c.maxY - e[1];
+        const x = c.x - e[0], z = c.z - e[2], y = c.minY - e[1], top = c.maxY - e[1], ext = c.extent;
+        const macro = c.unitScale !== 1;
         // Baked custom models (fences, signs, etc.) can extend outside their nominal cell.
-        if (boxVisible(frustum, x - 2, y - 2, z - 2, x + 66, top + 2, z + 66)) viewed.push(c);
-        if (!shadows || c.lod > SHADOW_CASTER_MAX_LOD) continue;
+        if (boxVisible(frustum, x - 2, y - 2, z - 2, x + ext + 2, top + 2, z + ext + 2)) (macro ? macros : viewed).push(c);
+        if (!macro) {
+          // Detail coverage: the macro pass discards its surface under every displayed detail superchunk.
+          const mx = Math.round(c.x / 64) - mox, mz = Math.round(c.z / 64) - moz;
+          if (mx >= 0 && mx < MASK && mz >= 0 && mz < MASK) mask[mz] = (mask[mz]! | (1 << mx)) >>> 0;
+        }
+        if (!shadows || macro || c.lod > SHADOW_CASTER_MAX_LOD) continue;
         const ax = c.x - anchor[0], az = c.z - anchor[2];
         const dx = ax > 0 ? ax : ax + 64 < 0 ? -(ax + 64) : 0, dz = az > 0 ? az : az + 64 < 0 ? -(az + 64) : 0;
         if (dx * dx + dz * dz > r2) continue;
@@ -198,7 +217,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
         casters.push(c);
         count++; sum = (sum + c.id) % 2147483647; mix = (mix ^ Math.imul(c.id, 2654435761)) >>> 0;
       }
-      stats.chunks = viewed.length;
+      stats.chunks = viewed.length + macros.length;
+      stats.macroChunks = macros.length;
       gl.activeTexture(gl.TEXTURE0);
       materials.animate(Math.floor(performance.now() / 50));
       gl.enable(gl.CULL_FACE);
@@ -263,25 +283,40 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
       gl.uniform3f(main.u('uBlockColor'), 1.0, 0.8, 0.56);
       gl.uniform1f(main.u('uSkyless'), +env.skyless);
       gl.uniform3fv(main.u('uFogColor'), env.horizon);
-      const focusDistance = camera.mode === 'fly' ? 0 : camera.distance;
-      const farFog = Math.min(camera.far, focusDistance + (env.skyless ? 420 : settings.raining ? 680 : 1550));
+      // Overviews (up to 6000 blocks away) keep 2,500-4,000 blocks of landscape clear before the fog closes.
+      const farFog = Math.min(camera.far, focusDistance * 1.6 + (env.skyless ? 420 : settings.raining ? 680 : 1800));
       gl.uniform2f(main.u('uFog'), farFog * 0.48, farFog);
       gl.uniform1f(main.u('uShadowOn'), +shadows);
       gl.uniform1f(main.u('uShadowTexel'), 1 / SHADOW_SIZE);
       gl.uniform1i(main.u('uTex'), 0);
       gl.uniform1i(main.u('uShadow'), 1);
       gl.uniform1i(main.u('uAffine'), 2);
+      gl.uniform1f(main.u('uMacro'), 0);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, shadow.depth);
       gl.activeTexture(gl.TEXTURE0);
+      // Detail layer first (normal depth), then the macro base layer pushed back by a polygon offset and
+      // discarded under detail superchunks: no z-fighting, and early-Z rejects most of the base.
       pass(main, viewed, 0, e[0], e[1], e[2], null, true, false);
       pass(main, viewed, 1, e[0], e[1], e[2], null, true, false);
+      if (macros.length) {
+        gl.uniform1f(main.u('uMacro'), 1);
+        gl.uniform1uiv(main.u('uMask'), mask);
+        gl.uniform2f(main.u('uMaskOrigin'), mox * 64 - e[0], moz * 64 - e[2]);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(MACRO_POLYGON_OFFSET[0], MACRO_POLYGON_OFFSET[1]);
+        pass(main, macros, 0, e[0], e[1], e[2], null, true, false);
+        pass(main, macros, 1, e[0], e[1], e[2], null, true, false);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.uniform1f(main.u('uMacro'), 0);
+      }
       transparent.length = 0;
       depthOf.clear();
-      for (const c of viewed) {
+      for (const list of [viewed, macros]) for (const c of list) {
         if (!c.layers[2]) continue;
         transparent.push(c);
-        depthOf.set(c, (c.x - e[0] + 32) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + 32) * f[2]);
+        const half = c.extent / 2;
+        depthOf.set(c, (c.x - e[0] + half) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + half) * f[2]);
       }
       transparent.sort((a, b) => depthOf.get(b)! - depthOf.get(a)!);
       gl.enable(gl.BLEND);

@@ -22,11 +22,11 @@ const DEG = Math.PI / 180;
 export const PITCH_MIN = -89.5 * DEG;
 export const PITCH_MAX = 89.5 * DEG;
 const TOP_PITCH = -89.4 * DEG;
-/** Opening view: high above the spawn so the light far LODs fill the whole landscape at once. */
-export const START_DISTANCE = 480;
-export const START_PITCH = -52 * DEG;
+/** Opening view: high above the spawn so a dozen macro tiles fill the whole landscape at once. */
+export const START_DISTANCE = 860;
+export const START_PITCH = -58 * DEG;
 export const MIN_DISTANCE = 6;
-export const MAX_DISTANCE = 4000;
+export const MAX_DISTANCE = 6000;
 /** Smoothing rates (1/s): position + zoom, angles. */
 const K_MOVE = 13;
 const K_TURN = 16;
@@ -40,7 +40,7 @@ function easeInOut(t: number): number {
 
 /**
  * Pitch the orbit camera settles to at a distance while the player has not set one by hand: close views
- * flatten toward building facades, far views tilt up to overlook the map. -52° at the 480-block start.
+ * flatten toward building facades, far views tilt up to overlook the map. About -58° at the 860-block start.
  */
 export function autoPitch(distance: number): number {
   const t = clamp((Math.log(Math.max(1, distance)) - Math.log(30)) / (Math.log(1200) - Math.log(30)), 0, 1);
@@ -58,7 +58,8 @@ export class Camera {
   fov = 55 * DEG;
   flyPos: Vec3 = [0, 100, 0];
   near = 0.5;
-  far = 6000;
+  /** Covers a 6000-block overview plus its fogged horizon. */
+  far = 20000;
   /** Pose the damped orbit/top view is easing toward. */
   readonly goal: { target: Vec3; yaw: number; pitch: number; distance: number } = {
     target: [0, 64, 0], yaw: 35 * DEG, pitch: START_PITCH, distance: START_DISTANCE,

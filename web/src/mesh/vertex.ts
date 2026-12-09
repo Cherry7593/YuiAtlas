@@ -230,6 +230,12 @@ export interface MeshResult {
   lod: number;
   /** Added to every packed y (see `yBaseFor`); absent / 0 for ordinary heights. */
   yBase?: number;
+  /**
+   * Blocks per packed x/z unit (absent = 1). Macro tiles merge span×span superchunks into one mesh and use
+   * `unitScale = span`: the unchanged 16-bit x/z then spans 64·span blocks at 1/256·span precision (1/32 block
+   * for 512-block tiles), far finer than the 4..16-block LOD2..4 cells. Heights are never scaled.
+   */
+  unitScale?: number;
   solid: LayerMesh;
   cutout: LayerMesh;
   translucent: LayerMesh;

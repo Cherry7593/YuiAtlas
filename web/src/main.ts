@@ -69,7 +69,7 @@ async function start() {
     const useLink = initial && (!link.world || link.world === world.id);
     const [x, y, z] = world.spawn;
     const linked = useLink && (link.x !== null || link.z !== null);
-    // Open high above the spawn (light far LODs fill the view at once); deep links open closer.
+    // Open high above the spawn (a dozen macro tiles fill the view at once); deep links open closer.
     camera.jumpTo(useLink ? [link.x ?? x, link.y ?? y, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
     const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn);
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
@@ -145,8 +145,9 @@ async function start() {
       const s = renderer.stats;
       canvas.dataset.drawCalls = String(s.drawCalls); canvas.dataset.triangles = String(s.triangles);
       canvas.dataset.shadowPasses = String(s.shadowPasses); canvas.dataset.chunks = String(s.chunks);
+      canvas.dataset.macroChunks = String(s.macroChunks);
     }
-    hud.update(dt, fps, stream?.loaded ?? 0, p => renderer.project(p));
+    hud.update(dt, fps, { macro: stream?.macroCount ?? 0, detail: stream?.detailCount ?? 0 }, p => renderer.project(p));
     if (world && now - lastLink > 750) {
       lastLink = now;
       const url = buildDeepLink(base, world.id, ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()));

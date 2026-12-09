@@ -203,7 +203,7 @@ export class Hud {
     if (m !== 'fly' && document.pointerLockElement === this.canvas) document.exitPointerLock();
   }
 
-  update(dt: number, fps: number, chunks: number, project: (p: Vec3) => [number, number] | null): void {
+  update(dt: number, fps: number, loaded: { macro: number; detail: number }, project: (p: Vec3) => [number, number] | null): void {
     this.syncMode(); this.input.update(dt);
     const focus = this.camera.focus();
     this.places.project(focus, project, this.camera.yaw);
@@ -211,10 +211,16 @@ export class Hud {
     if (now - this.statsAt >= 140) {
       this.statsAt = now;
       const [x, y, z] = (this.camera.mode === 'fly' ? this.camera.flyPos : focus).map(Math.floor);
-      const coords = `X ${x}  Y ${y}  Z ${z}`, stats = `${Math.round(fps)} FPS · ${chunks} 区块`;
+      const coords = `X ${x}  Y ${y}  Z ${z}`, stats = statsText(fps, loaded.macro, loaded.detail);
       if (this.coords.textContent !== coords) this.coords.textContent = coords;
       if (this.stats.textContent !== stats) this.stats.textContent = stats;
       this.needle.style.transform = `rotate(${-this.camera.yaw}rad)`;
     }
   }
+}
+
+/** Status line: `{fps} FPS · {n} 大块`, plus ` · {m} 高清` while detail superchunks are displayed. */
+export function statsText(fps: number, macro: number, detail: number): string {
+  const base = `${Math.round(fps)} FPS · ${macro} 大块`;
+  return detail > 0 ? `${base} · ${detail} 高清` : base;
 }

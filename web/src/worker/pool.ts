@@ -18,6 +18,17 @@ export interface MeshJob {
   skyDefault: number;
 }
 
+/** A YMCR macro tile to merge into one far-field mesh (the payload buffer is transferred). */
+export interface MacroJob {
+  paletteKey: string;
+  lod: number;
+  span: number;
+  mx: number;
+  mz: number;
+  payload: ArrayBuffer;
+  skyDefault: number;
+}
+
 interface Endpoint {
   post(msg: WorkerRequest, transfer?: Transferable[]): void;
   onmessage: ((r: WorkerResponse) => void) | null;
@@ -166,6 +177,15 @@ export class MeshWorkerPool {
 
   /** Runs a mesh job on the least busy worker. The compressed buffer is transferred. */
   mesh(job: MeshJob): Promise<MeshResult> {
+    return this.dispatch(id => ({ type: 'mesh', job: id, ...job }), job.compressed);
+  }
+
+  /** Decodes and merges a whole macro tile into one mesh on the least busy worker. The payload is transferred. */
+  macro(job: MacroJob): Promise<MeshResult> {
+    return this.dispatch(id => ({ type: 'macro', job: id, ...job }), job.payload);
+  }
+
+  private dispatch(message: (id: number) => WorkerRequest, transfer: ArrayBuffer): Promise<MeshResult> {
     if (this.disposed) return Promise.reject(new Error('pool disposed'));
     if (!this.resources) return Promise.reject(new Error('resources not set'));
     if (this.endpoints.length === 0) return Promise.reject(new Error('no worker endpoints'));
@@ -176,7 +196,7 @@ export class MeshWorkerPool {
     return new Promise<MeshResult>((resolve, reject) => {
       this.pending.set(id, { resolve, reject, ep });
       try {
-        ep.post({ type: 'mesh', job: id, ...job }, [job.compressed]);
+        ep.post(message(id), [transfer]);
       } catch (e) {
         this.failEndpoint(ep, e instanceof Error ? e : new Error(String(e)));
         if (this.pending.delete(id)) reject(e instanceof Error ? e : new Error(String(e)));

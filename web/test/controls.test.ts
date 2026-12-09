@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { autoPitch, Camera, START_DISTANCE, START_PITCH } from '../src/render/camera';
+import { autoPitch, Camera, MAX_DISTANCE, START_DISTANCE, START_PITCH } from '../src/render/camera';
 import { Gestures } from '../src/ui/input';
 
 const W = 1000, H = 800;
@@ -28,19 +28,21 @@ function drag(g: Gestures, button: number, from: [number, number], to: [number, 
 }
 
 describe('BlueMap-style camera', () => {
-  it('opens high above the map, looking down at -52°', () => {
+  it('opens high above the map (860 blocks), looking down at -58°', () => {
     const c = new Camera();
-    expect(c.distance).toBeGreaterThanOrEqual(400);
-    expect(START_DISTANCE).toBeGreaterThanOrEqual(400);
+    expect(c.distance).toBe(860);
+    expect(START_DISTANCE).toBe(860);
     expect(c.pitch).toBeCloseTo(START_PITCH, 6);
-    expect(START_PITCH / DEG).toBeCloseTo(-52, 6);
-    expect(autoPitch(START_DISTANCE) / DEG).toBeCloseTo(-52, 0);
-    expect(c.eye()[1] - c.target[1]).toBeGreaterThan(350);
+    expect(START_PITCH / DEG).toBeCloseTo(-58, 6);
+    expect(autoPitch(START_DISTANCE) / DEG).toBeCloseTo(-58, 0);
+    expect(c.eye()[1] - c.target[1]).toBeGreaterThan(700);
+    expect(MAX_DISTANCE).toBe(6000);
+    expect(c.far).toBeGreaterThan(MAX_DISTANCE * 2);
   });
 
   it('zooming in flattens the pitch toward facades and zooming out tilts it up, until tilted by hand', () => {
     const { camera: c } = rig(0, 0, START_DISTANCE);
-    for (let i = 0; i < 8; i++) c.zoom(0.7, null);
+    for (let i = 0; i < 10; i++) c.zoom(0.7, null);
     let t = settle(c, 0);
     expect(c.distance).toBeLessThan(40);
     expect(c.pitch).toBeGreaterThan(-30 * DEG);
@@ -119,7 +121,7 @@ describe('BlueMap mouse mapping', () => {
     settle(c, start, 2000);
     expect(c.target[0]).toBeCloseTo(p[0], 4);
     expect(c.target[2]).toBeCloseTo(p[2], 4);
-    expect(c.distance).toBeLessThanOrEqual(120);
+    expect(c.distance).toBeLessThanOrEqual(120 + 1e-9);
     expect(c.distance).toBeCloseTo(Math.min(START_DISTANCE * 0.45, 120), 4);
   });
 
