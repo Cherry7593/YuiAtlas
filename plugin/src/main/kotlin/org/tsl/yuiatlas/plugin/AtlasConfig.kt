@@ -76,7 +76,7 @@ data class AtlasConfig(
         const val DEFAULT_BIND = "0.0.0.0"
         val DEFAULT_CORS_ORIGINS = listOf("*")
         const val DEFAULT_WORKER_THREADS = 2
-        const val DEFAULT_FLUSH_INTERVAL_SECONDS = 5L
+        const val DEFAULT_FLUSH_INTERVAL_SECONDS = 60L
         const val DEFAULT_COMPACT_DEAD_RATIO = 0.35
         const val DEFAULT_PLAYER_UPDATE_INTERVAL_MS = 1000L
         const val MAX_THREADS = 64

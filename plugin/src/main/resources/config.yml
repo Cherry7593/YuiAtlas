@@ -19,8 +19,8 @@ web:
 render:
   # 后台渲染线程数
   worker-threads: 2
-  # 脏区块合并写盘间隔，单位秒
-  flush-interval-seconds: 5
+  # 脏区块合并写盘间隔，单位秒（实时玩家坐标走独立 WebSocket，不受此间隔影响）
+  flush-interval-seconds: 60
   # 地图归档中废弃数据占比超过该值时自动整理，范围 0~1，填 1 表示关闭自动整理
   compact-dead-ratio: 0.35
   # 服务器启动时自动后台扫描全部已启用的世界

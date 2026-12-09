@@ -11,6 +11,7 @@ import { Hud } from './ui/hud';
 
 const EMPTY = '该世界暂无地图数据，可在游戏内执行 /yuiatlas render all 开始生成';
 const NO_PACK = '尚未加载原版资源包，当前以纯色方块预览';
+const MAP_UPDATE_COOLDOWN_MS = 30_000;
 const base = pageBase(location);
 
 async function copyLink(url: string) {
@@ -46,6 +47,43 @@ async function start() {
     spawn: () => { if (world) camera.flyTo(world.spawn, 140); },
     copy: () => copyLink(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
   });
+  let pendingUpdate: { worldId: string; etag: string; coords: Map<string, [number, number]>; reset: boolean } | null = null;
+  let lastMapReload = 0;
+  let mapReloadTimer: number | undefined;
+  const clearPendingUpdate = () => {
+    pendingUpdate = null;
+    if (mapReloadTimer !== undefined) { clearTimeout(mapReloadTimer); mapReloadTimer = undefined; }
+  };
+  const flushMapUpdate = () => {
+    if (mapReloadTimer !== undefined) { clearTimeout(mapReloadTimer); mapReloadTimer = undefined; }
+    if (stopped || !pendingUpdate || !world || !client || pendingUpdate.worldId !== world.id) {
+      pendingUpdate = null; return;
+    }
+    // Never abort an in-flight header/index download: on slow links that would livelock map startup.
+    if (client.state === 'opening') return;
+    if (client.state === 'ready' && client.etag === pendingUpdate.etag) { pendingUpdate = null; return; }
+    const wait = lastMapReload + MAP_UPDATE_COOLDOWN_MS - performance.now();
+    if (wait > 0 && client.state === 'ready') {
+      mapReloadTimer = window.setTimeout(flushMapUpdate, wait);
+      return;
+    }
+    const u = pendingUpdate;
+    pendingUpdate = null;
+    lastMapReload = performance.now();
+    client.mapUpdated(u.etag, u.reset ? [] : [...u.coords.values()]).catch(report);
+    void scheduleMeta();
+  };
+  const queueMapUpdate = (id: string, etag: string, coords: [number, number][]) => {
+    if (world?.id !== id) return;
+    if (!pendingUpdate || pendingUpdate.worldId !== id) {
+      pendingUpdate = { worldId: id, etag, coords: new Map(), reset: coords.length === 0 };
+    } else {
+      pendingUpdate.etag = etag;
+      if (!coords.length) { pendingUpdate.reset = true; pendingUpdate.coords.clear(); }
+    }
+    if (!pendingUpdate.reset) for (const [x, z] of coords) pendingUpdate.coords.set(`${x}:${z}`, [x, z]);
+    flushMapUpdate();
+  };
   const syncLive = () => { if (world) hud.live(live.players, live.markers.get(world.id) ?? [], world.id); };
   const live = new LiveSocket(api.liveUrl(), {
     status: s => hud.status(s), players: syncLive, markers: syncLive,
@@ -54,13 +92,11 @@ async function start() {
       if (missed) client?.open('reset').catch(report);
       void scheduleMeta();
     },
-    mapUpdated: (id, etag, _generation, coords) => {
-      if (world?.id === id) client?.mapUpdated(etag, coords).catch(report);
-      scheduleMeta(); // the publication may introduce new block models as well as map bytes
-    },
+    mapUpdated: (id, etag, _generation, coords) => queueMapUpdate(id, etag, coords),
   });
 
   function select(id: string, initial: boolean) {
+    clearPendingUpdate();
     stream?.dispose(); client?.dispose(); stream = undefined; client = undefined;
     world = worlds.find(w => w.id === id) ?? worlds[0];
     hud.worlds(worlds, world?.id ?? '');
@@ -76,7 +112,10 @@ async function start() {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
     });
-    current.onChange(() => { message = ''; notices(); });
+    current.onChange(() => {
+      message = ''; notices(); lastMapReload = performance.now();
+      if (pendingUpdate) flushMapUpdate();
+    });
     current.open().catch(err => { if (client === current) report(err); });
   }
 
@@ -118,7 +157,7 @@ async function start() {
   let timer: number | undefined;
   const stop = () => {
     if (stopped) return;
-    stopped = true; cancelAnimationFrame(frame); clearInterval(timer); live.stop();
+    stopped = true; clearPendingUpdate(); cancelAnimationFrame(frame); clearInterval(timer); live.stop();
     stream?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
   };
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); stop(); hud.notice('error', '图形设备连接中断，正在恢复'); });
