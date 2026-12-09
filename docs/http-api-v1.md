@@ -36,6 +36,7 @@
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/index` | 无 | `no-cache` + 强 ETag | 同一快照的目录区间原字节，可 gzip，不支持 Range |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/macro` | 无 | `no-cache, no-transform` + 强 ETag | 同一快照的 LOD2..4 大块低清聚合（YMCR v1），不支持 Range |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
 | `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
 
@@ -329,6 +330,66 @@ ETag: "…"
 3. `412`：丢弃缓存，回到步骤 1。
 4. `/index` 返回 `404`（老服务端，或 `map.vmap` 托管在不提供该路由的静态对象存储）或响应不合法（长度/CRC 不符、非 200）：回退到 5.3 第 2 步，用 `map.vmap` Range 读目录。
 
+### 5.5 `GET`/`HEAD` `/api/v1/worlds/{world}/macro`
+
+一次请求取回一整片相邻超区块的同一远景 LOD 帧，供高空俯瞰「大块秒铺」。只是对同一快照里已有 VMAP 帧的**原字节聚合**，服务端不解压、不重压；`.vmap` 磁盘格式不变。
+
+请求：
+
+```text
+GET /api/v1/worlds/{world}/macro?lod=<2|3|4>&mx=<int>&mz=<int>&span=<8|16>
+```
+
+- `lod`：只允许 `2`、`3`、`4`。
+- `span`：只允许 `8`（8×8 超区块 = 512×512 格）或 `16`（16×16 超区块 = 1024×1024 格）。
+- `mx` / `mz`：有符号 32 位十进制整数（可带前导 `-`，不允许 `+`、前导零、小数）。覆盖 `scX ∈ [mx*span, mx*span+span-1]`、`scZ ∈ [mz*span, mz*span+span-1]`（按 64 位整数计算，不回绕）。
+- 任一参数缺失、格式非法或不在白名单内：`400`。未知世界：`404`。
+
+响应头：
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Content-Encoding: identity
+Cache-Control: no-cache, no-transform
+Accept-Ranges: none
+ETag: "…"
+```
+
+- 强 ETag 与同一快照的 `map.vmap` `ETag` 是**同一个字符串**。客户端应带 `If-Match: <ETag>`：不符 → `412`（带当前 `ETag`、`Accept-Ranges: none`、`Content-Encoding: identity`，JSON 错误体），按 5.3 第 5 步重建快照。`If-None-Match` 弱比较命中 → `304`，无实体。顺序先 `If-Match` 后 `If-None-Match`。
+- 不支持 Range（忽略 `Range` / `If-Range`），`HEAD` 回与 `GET` 相同的头与 `Content-Length`，无实体。
+- 响应总长（含头）上限 16 MiB，超出回 `413`（正常地图远低于此值：真实 8×8 大块 LOD2 约 23 KB、LOD4 约 6 KB）。
+
+正文为 **YMCR v1**，全部小端：
+
+| 偏移 | 类型 | 字段 |
+|---:|---|---|
+| 0 | 4 字节 ASCII | `YMCR` |
+| 4 | u8 | `version` = 1 |
+| 5 | u8 | `lod`（2/3/4，等于请求值） |
+| 6 | u8 | `span`（8/16，等于请求值） |
+| 7 | u8 | 保留，0 |
+| 8 | i32 | `mx` |
+| 12 | i32 | `mz` |
+| 16 | u16 | `count`：实际存在的子超区块数，`0..span²` |
+
+随后 `count` 条变长记录，按 `(scX, scZ)` 升序：
+
+| 类型 | 字段 |
+|---|---|
+| u8 | `localScX`（`0..span-1`，`scX = mx*span + localScX`） |
+| u8 | `localScZ`（`0..span-1`） |
+| u32 | `compressedSize` |
+| u32 | `uncompressedSize` |
+| u32 | `crc32`：原 VMAP 目录项的 IEEE CRC32（对压缩字节） |
+| `compressedSize` 字节 | 原 VMAP 帧（单个 Zstd 帧），与 `map.vmap` 中该目录项区间逐字节相同 |
+
+- 区域内没有任何超区块时为合法的 18 字节空包（`count = 0`），状态 `200`。
+- 客户端必须严格校验：魔数、`version = 1`、`lod`/`span`/`mx`/`mz` 与请求一致、`localScX`/`localScZ` 在范围内且不重复、记录恰好读到正文末尾（无尾随字节）。每帧按 `vmap-spec-v1.md` 校验 CRC32、单帧边界与解压长度后，按对应 LOD 网格解码。
+- 调色板 id 引用**同一快照**的调色板；不同 ETag 的大块与调色板不得混用。
+
+客户端回退：`/macro` 返回 `404`（老服务端，或只托管静态 `map.vmap` 的对象存储）时，标记本服务器不支持大块聚合，改回 5.3 的逐超区块 Range 读取；`503`/`429`/`5xx` 为临时故障，可对同一 ETag 退避重试。收到非空 `map_updated.superChunks` 时，包含所列 `(scX, scZ)` 的大块（`floor(scX/span)`, `floor(scZ/span)`）与该坐标的逐块帧一并失效。
+
 ## 6. WebSocket `GET /ws/v1/live`
 
 握手要求 `GET`、`Upgrade: websocket`、`Connection` 含 `upgrade`、`Sec-WebSocket-Version: 13`、`Sec-WebSocket-Key` 为 16 字节的标准 Base64。不协商扩展和子协议。不接受 URL token。
@@ -422,5 +483,5 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 只有 `baked.json` 与 `/index` 可能是 gzip；`map.vmap` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
+- 只有 `baked.json` 与 `/index` 可能是 gzip；`map.vmap` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。

@@ -1,6 +1,7 @@
 package org.tsl.yuiatlas.plugin
 
 import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
+import org.tsl.yuiatlas.core.vmap.VmapSnapshot
 import java.io.EOFException
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -328,6 +329,7 @@ class AtlasHttpServer(
             }
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "map.vmap" -> serveMap(ex, path[1])
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "index" -> serveIndex(ex, path[1])
+            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "macro" -> serveMacro(ex, path[1])
             else -> sendError(ex, 404)
         }
     }
@@ -444,6 +446,65 @@ class AtlasHttpServer(
             }
         }
         return out.toByteArray()
+    }
+
+    private val macroIndexCache = ConcurrentHashMap<String, Pair<String, MacroTiles.Index>>()
+    private val macroIndexLocks = ConcurrentHashMap<String, Any>()
+
+    /**
+     * 大块低清聚合（YMCR v1，见 [MacroTiles]）：同一快照强 ETag，If-Match 不符 412，If-None-Match 命中 304；
+     * 帧字节直接从快照原样流式输出（零解压/重压），`identity`、不支持 Range。目录列式索引按世界单飞构建并按 ETag 缓存。
+     */
+    private fun serveMacro(ex: Exchange, world: String) {
+        val store = api.map(world) ?: return sendError(ex, 404)
+        val req = ex.req!!
+        val q = MacroTiles.parse(req.query) ?: return sendError(ex, 400)
+        store.snapshot { s ->
+            val etag = s.etag
+            fun base(status: Int) = HttpResponseHead(status)
+                .set("Cache-Control", CACHE_VMAP).set("ETag", etag)
+                .set("Accept-Ranges", "none").set("Content-Encoding", "identity")
+            req.header("if-match")?.let { im ->
+                if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
+            }
+            req.header("if-none-match")?.let { inm ->
+                if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
+            }
+            val records = macroIndex(world, s).records(q)
+            val total = MacroTiles.responseSize(records)
+            if (total > MacroTiles.MAX_RESPONSE) return@snapshot sendError(ex, 413, base(413))
+            commit(ex, base(200).set("Content-Type", "application/octet-stream"), total)
+            val out = ex.conn.output
+            if (!ex.isHead) {
+                out.write(MacroTiles.header(q, records.size))
+                for (r in records) {
+                    out.write(MacroTiles.recordHeader(r))
+                    var at = 0L
+                    while (at < r.compressedSize) {
+                        val n = minOf(r.compressedSize - at, limits.chunkSize.toLong()).toInt()
+                        val bytes = s.read(r.offset + at, n)
+                        if (bytes.size != n) throw EOFException("short macro frame read")
+                        out.write(bytes)
+                        at += n
+                    }
+                }
+            }
+            out.flush()
+        }
+    }
+
+    private fun macroIndex(world: String, s: VmapSnapshot): MacroTiles.Index {
+        val etag = s.etag
+        macroIndexCache[world]?.takeIf { it.first == etag }?.let { return it.second }
+        return synchronized(macroIndexLocks.computeIfAbsent(world) { Any() }) {
+            macroIndexCache[world]?.takeIf { it.first == etag }?.second ?: run {
+                val h = s.header
+                val size = VMAP_ENTRY_SIZE * h.indexCount
+                val bytes = if (size == 0) ByteArray(0) else s.read(h.indexOffset, size)
+                if (bytes.size != size) throw EOFException("short index read")
+                MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset).also { macroIndexCache[world] = etag to it }
+            }
+        }
     }
 
     /** VMAP：按原字节 Range 读取，显式 Content-Encoding: identity；非法/多段 Range 一律 416；ETag 来自同一快照，If-Match 不符回 412 */
