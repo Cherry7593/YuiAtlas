@@ -2,124 +2,90 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#182522">
   <meta name="referrer" content="no-referrer">
-  <title>YuiAtlas · 服务器状态</title>
-  <link rel="stylesheet" href="assets/app.css">
-  <script src="assets/app.js" defer></script>
+  <title>YuiAtlas 3D 地图</title>
+  <script type="module" crossorigin src="./assets/app.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/app.css">
 </head>
 <body>
-  <a class="skip-link" href="#main">跳到主要内容</a>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
+    <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="top" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="fly" viewBox="0 0 24 24"><path d="m21 3-7 18-4-7-7-4zM10 14 21 3"/></symbol>
+    <symbol id="locate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
+    <symbol id="link" viewBox="0 0 24 24"><path d="m10 14 4-4m-6.5 2-2 2a4.6 4.6 0 0 0 6.5 6.5l3-3m1.5-5.5 2-2A4.6 4.6 0 0 0 12 3.5l-3 3"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="panel-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+  </defs></svg>
+  <main aria-label="YuiAtlas 3D 地图">
+    <canvas id="map" tabindex="0" aria-label="三维地图，拖动旋转视角，方向键或 WASD 移动，数字键 1 至 3 切换模式">你的浏览器无法显示三维地图</canvas>
+    <div id="pins" aria-hidden="true"></div>
 
-  <header class="topbar">
-    <div class="wrap topbar__inner">
-      <div class="brand">
-        <svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-          <path d="M16 3 28 10v12l-12 7-12-7V10z" fill="currentColor" opacity=".18"/>
-          <path d="M16 3 28 10 16 17 4 10z" fill="currentColor" opacity=".55"/>
-          <path d="M16 17v12M4 10l12 7 12-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
-        </svg>
-        <div>
-          <p class="brand__name">YuiAtlas</p>
-          <p class="brand__sub">服务器地图状态</p>
-        </div>
-      </div>
-
-      <div class="sync">
-        <p class="sync__status" id="sync-status" role="status" aria-live="polite" data-state="loading">
-          <span class="dot" aria-hidden="true"></span>
-          <span id="sync-text">正在连接…</span>
-        </p>
-        <button type="button" class="btn" id="refresh-btn" aria-describedby="sync-status">
-          <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M16 10a6 6 0 1 1-1.76-4.24M16 4v3.5h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>刷新</span>
-        </button>
+    <div class="corner">
+      <header class="brand glass">
+        <svg aria-hidden="true"><use href="#cube"/></svg>
+        <div><h1>YuiAtlas 3D 地图</h1><p id="sync" role="status" data-state="connecting">连接中…</p></div>
+      <label class="world" title="当前世界"><span class="sr-only">当前世界</span><select id="world" disabled><option>加载中…</option></select></label>
+      </header>
+      <div class="coord-badge glass" role="group" aria-label="当前坐标">
+        <div class="compass" aria-hidden="true"><span>N</span><i id="needle"></i></div>
+        <div><div id="coords">X —  Y —  Z —</div><div id="stats">— FPS · — 区块</div></div>
       </div>
     </div>
-  </header>
 
-  <main id="main" class="wrap" tabindex="-1">
-    <noscript>
-      <p class="notice notice--error">此页面需要启用 JavaScript 才能显示实时状态。你仍可直接访问下方列出的 API 地址。</p>
-    </noscript>
+    <nav class="controls glass" aria-label="地图控制">
+      <div class="seg" role="group" aria-label="视图模式">
+        <button data-mode="orbit" aria-pressed="true" title="3D 透视（1）"><svg aria-hidden="true"><use href="#cube"/></svg><span class="label">3D 透视</span></button>
+        <button data-mode="top" aria-pressed="false" title="2D 俯视（2）"><svg aria-hidden="true"><use href="#top"/></svg><span class="label">2D 俯视</span></button>
+        <button data-mode="fly" aria-pressed="false" title="自由飞行（3）"><svg aria-hidden="true"><use href="#fly"/></svg><span class="label">自由飞行</span></button>
+      </div>
+      <span class="divider" aria-hidden="true"></span>
+      <button id="copy" title="复制坐标链接"><svg aria-hidden="true"><use href="#link"/></svg><span class="label sr-only">复制坐标链接</span></button>
+      <button id="spawn" title="回到出生点" disabled><svg aria-hidden="true"><use href="#locate"/></svg><span class="label sr-only">回到出生点</span></button>
+      <button id="panel-toggle" aria-controls="panel" aria-expanded="false" title="展开面板"><svg aria-hidden="true"><use href="#panel-icon"/></svg><span class="label">展开面板</span></button>
+    </nav>
 
-    <section class="stats" aria-label="概览">
-      <div class="stat">
-        <p class="stat__label">在线玩家</p>
-        <p class="stat__value" id="stat-players">—</p>
-      </div>
-      <div class="stat">
-        <p class="stat__label">世界</p>
-        <p class="stat__value" id="stat-worlds">—</p>
-      </div>
-      <div class="stat">
-        <p class="stat__label">插件版本</p>
-        <p class="stat__value stat__value--text" id="stat-version">—</p>
-      </div>
-      <div class="stat">
-        <p class="stat__label">最近更新</p>
-        <p class="stat__value stat__value--text" id="stat-updated">—</p>
-      </div>
-    </section>
-
-    <div class="grid">
-      <section class="panel" aria-labelledby="worlds-title" aria-busy="true" id="worlds-panel">
-        <header class="panel__head">
-          <h2 id="worlds-title">世界列表</h2>
-          <span class="badge" id="worlds-badge" hidden></span>
-        </header>
-        <div class="panel__body" id="worlds-body">
-          <p class="placeholder">正在加载世界列表…</p>
+    <aside id="panel" class="panel glass" aria-label="地图面板" data-open="false" inert>
+      <section class="block" aria-labelledby="layers-title">
+        <h2 id="layers-title">图层</h2>
+        <label class="switch"><span>太阳阴影</span><input id="shadows" type="checkbox" role="switch" checked></label>
+        <label class="switch"><span>在线玩家</span><input id="show-players" type="checkbox" role="switch" checked></label>
+        <label class="switch"><span>地标</span><input id="show-markers" type="checkbox" role="switch" checked></label>
+      </section>
+      <section class="block" aria-labelledby="time-title">
+        <h2 id="time-title">时间</h2>
+        <div class="chips" role="group" aria-labelledby="time-title">
+          <button data-time="" aria-pressed="true">跟随服务器</button>
+          <button data-time="0" aria-pressed="false">清晨</button>
+          <button data-time="6000" aria-pressed="false">正午</button>
+          <button data-time="12000" aria-pressed="false">黄昏</button>
+          <button data-time="18000" aria-pressed="false">夜晚</button>
+        </div>
+        <div class="slider" data-following="true">
+          <label for="time">手动时间</label><output id="time-out" for="time">跟随服务器</output>
+          <input id="time" type="range" min="0" max="23750" step="250" value="6000">
         </div>
       </section>
-
-      <section class="panel" aria-labelledby="players-title" aria-busy="true" id="players-panel">
-        <header class="panel__head">
-          <h2 id="players-title">在线玩家</h2>
-          <span class="badge" id="players-badge" hidden></span>
-        </header>
-        <div class="panel__body" id="players-body">
-          <p class="placeholder">正在加载在线玩家…</p>
-        </div>
+      <section class="block places" aria-labelledby="places-title">
+        <h2 id="places-title">查找</h2>
+        <div class="tabs" role="group" aria-label="查找类别"><button id="players-tab" aria-pressed="true">在线玩家 <b id="players-count">0</b></button><button id="markers-tab" aria-pressed="false">地标 <b id="markers-count">0</b></button></div>
+        <label class="search"><svg aria-hidden="true"><use href="#search"/></svg><span class="sr-only">搜索玩家或地标</span><input id="places-search" type="search" placeholder="搜索玩家或地标" autocomplete="off" spellcheck="false" enterkeyhint="search"></label>
+        <div id="places-list" class="list"></div>
       </section>
+    </aside>
 
-      <section class="panel panel--wide" aria-labelledby="api-title" id="api-panel">
-        <header class="panel__head">
-          <h2 id="api-title">API 入口</h2>
-          <span class="panel__hint">只读 · JSON</span>
-        </header>
-        <div class="panel__body">
-          <ul class="api" id="api-list">
-            <li class="api__item">
-              <span class="method">GET</span>
-              <a class="api__path" href="api/v1/meta"><code>/api/v1/meta</code></a>
-              <span class="api__desc">服务器信息、世界与在线人数</span>
-            </li>
-            <li class="api__item">
-              <span class="method">GET</span>
-              <a class="api__path" href="api/v1/players"><code>/api/v1/players</code></a>
-              <span class="api__desc">在线玩家名单</span>
-            </li>
-            <li class="api__item">
-              <span class="method">GET</span>
-              <a class="api__path" href="api/v1/status"><code>/api/v1/status</code></a>
-              <span class="api__desc">管线状态（配置 token 时需 Bearer 鉴权）</span>
-            </li>
-            <li class="api__item">
-              <span class="method">GET</span>
-              <a class="api__path" href="api/v1/resources/baked.json"><code>/api/v1/resources/baked.json</code></a>
-              <span class="api__desc">烘焙方块资源</span>
-            </li>
-          </ul>
-          <ul class="api" id="api-worlds" aria-label="各世界数据入口"></ul>
-        </div>
-      </section>
-    </div>
+    <div id="notice" class="notice glass" role="status" hidden></div>
+    <div id="toast" class="toast glass" role="status" hidden></div>
+
+    <div class="zoom glass" role="group" aria-label="缩放"><button id="zoom-in" aria-label="放大" title="放大">+</button><button id="zoom-out" aria-label="缩小" title="缩小">−</button></div>
+
+    <div id="hint" class="hint glass" role="note"><span>左键旋转 · 右键平移 · 滚轮缩放 · WASD 飞行</span><button id="hint-close" class="close" aria-label="关闭提示" title="关闭提示">×</button></div>
+
+    <div id="flight" aria-label="飞行控制" hidden><div class="flight-pad glass"><button data-key="KeyW" aria-label="前进">↑</button><button data-key="KeyA" aria-label="向左">←</button><button data-key="KeyS" aria-label="后退">↓</button><button data-key="KeyD" aria-label="向右">→</button></div><div class="altitude glass"><button data-key="Space">上升</button><button data-key="ShiftLeft">下降</button></div></div>
+    <noscript>请启用 JavaScript 以查看三维地图</noscript>
   </main>
-
-  <footer class="wrap footer">
-    <p>YuiAtlas · MIT © Chryui · 页面每 15 秒自动刷新，切到后台时暂停</p>
-  </footer>
 </body>
 </html>

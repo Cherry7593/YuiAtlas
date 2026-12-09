@@ -32,7 +32,36 @@ tasks.test {
     doFirst { scratch.mkdirs() }
 }
 
+// Vite writes the embeddable bundle directly to the classpath source directory.
+val webDir = rootProject.layout.projectDirectory.dir("web")
+val npmCommand = if (System.getProperty("os.name").lowercase().contains("win")) "npm.cmd" else "npm"
+
+val webNpmCi = tasks.register<Exec>("webNpmCi") {
+    group = "build"
+    description = "npm ci for web/ (reproducible, lockfile-driven)"
+    workingDir = webDir.asFile
+    commandLine(npmCommand, "ci")
+    inputs.files(webDir.file("package.json"), webDir.file("package-lock.json"), webDir.file(".npmrc"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(webDir.dir("node_modules"))
+}
+
+val webBuild = tasks.register<Exec>("webBuild") {
+    group = "build"
+    description = "Build the embedded 3D map"
+    dependsOn(webNpmCi)
+    workingDir = webDir.asFile
+    commandLine(npmCommand, "run", "build")
+    inputs.files(webDir.file("package.json"), webDir.file("package-lock.json"), webDir.file(".npmrc"), webDir.file("index.html"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(webDir.asFileTree.matching {
+        include("src/**", "public/**", "tsconfig*.json", "vite.config.*")
+    }).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(layout.projectDirectory.dir("src/main/resources/web"))
+}
+
 tasks.processResources {
+    dependsOn(webBuild)
     inputs.property("version", project.version)
     filteringCharset = "UTF-8"
     filesMatching("plugin.yml") {
@@ -56,4 +85,21 @@ tasks.jar {
 
 tasks.assemble {
     dependsOn(tasks.shadowJar)
+}
+
+// 本地前端联调：真实 fixture + 内置 AtlasRuntime（仅测试源集，不进单 Jar）
+tasks.register<JavaExec>("devServer") {
+    group = "application"
+    description = "Serve .local-fixtures through AtlasRuntime for web viewer development"
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("org.tsl.yuiatlas.plugin.DevServer")
+    workingDir = rootProject.projectDir
+    maxHeapSize = "2g"
+    systemProperty("yuiatlas.devRoot", rootProject.layout.buildDirectory.dir("dev-server").get().asFile.absolutePath)
+    systemProperty("java.io.tmpdir", rootProject.layout.buildDirectory.dir("tmp").get().asFile.absolutePath)
+    args(
+        (findProperty("devPort") ?: "8765").toString(),
+        (findProperty("devStatic") ?: "").toString(),
+    )
+    doFirst { rootProject.layout.buildDirectory.dir("tmp").get().asFile.mkdirs() }
 }

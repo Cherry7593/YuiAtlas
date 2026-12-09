@@ -110,11 +110,57 @@ class AtlasFixtureTest {
             }
         }
 
+        assertWebAssets(http)
+
         val baked = awaitBaked(http)
         val json = JsonParser.parseString(baked).asJsonObject
         assertEquals("yuiatlas-baked-v1", json.get("format").asString)
         assertEquals(1472, scan.sourceStates.size)
         assertEquals(scan.sourceStates, json.getAsJsonObject("blocks").keySet())
+
+        val meta = http.exchange("GET", "/api/v1/meta", mapOf("Accept-Encoding" to "identity"))
+        assertEquals(200, meta.statusCode())
+        val metaJson = JsonParser.parseString(meta.text()).asJsonObject
+        val bakedHash = http.exchange("GET", "/api/v1/resources/baked.json", mapOf("Accept-Encoding" to "identity"))
+            .header("etag").trim('"')
+        assertEquals(bakedHash, metaJson.get("resourcesHash").asString)
+        assertTrue(meta.text().contains(worldId), "meta should list $worldId: ${meta.text().take(300)}")
+    }
+
+    /** 从 `/` 与 `/assets/app.js` 发现 CSS / JS / worker 资源，校验 MIME 与正文非空 */
+    private fun assertWebAssets(http: Probe) {
+        val index = http.exchange("GET", "/", mapOf("Accept-Encoding" to "identity"))
+        assertEquals(200, index.statusCode())
+        assertTrue(index.header("content-type").startsWith("text/html"), index.header("content-type"))
+        val html = index.text()
+        assertTrue(html.contains("<canvas", ignoreCase = true), "index.html should be the built viewer")
+
+        val app = http.exchange("GET", "/assets/app.js", mapOf("Accept-Encoding" to "identity"))
+        assertEquals(200, app.statusCode())
+        assertTrue(app.header("content-type").startsWith("text/javascript"), app.header("content-type"))
+        val appJs = app.text()
+        assertTrue(appJs.length > 1000, "app.js unexpectedly small: ${appJs.length}")
+
+        val ref = Regex("""["'`(=]\s*(?:\.?/)?(?:[\w.-]+/)*?(?:assets/)?([\w.-]+\.(?:js|css))""")
+        val names = (ref.findAll(html) + ref.findAll(appJs)).map { it.groupValues[1] }.toSet()
+        val css = names.filter { it.endsWith(".css") }
+        val js = names.filter { it.endsWith(".js") && it != "app.js" }
+        val workers = js.filter { it.contains("worker", ignoreCase = true) }
+        assertTrue(css.isNotEmpty(), "no CSS asset referenced, found=$names")
+        assertTrue(workers.isNotEmpty(), "no worker asset referenced from app.js/index.html, found=$names")
+
+        for (name in css) {
+            val res = http.exchange("GET", "/assets/$name", mapOf("Accept-Encoding" to "identity"))
+            assertEquals(200, res.statusCode(), name)
+            assertTrue(res.header("content-type").startsWith("text/css"), "$name: ${res.header("content-type")}")
+            assertTrue(res.body().isNotEmpty(), name)
+        }
+        for (name in workers) {
+            val res = http.exchange("GET", "/assets/$name", mapOf("Accept-Encoding" to "identity"))
+            assertEquals(200, res.statusCode(), name)
+            assertTrue(res.header("content-type").startsWith("text/javascript"), "$name: ${res.header("content-type")}")
+            assertTrue(res.text().length > 100, name)
+        }
     }
 
     private fun awaitBaked(http: Probe): String {
