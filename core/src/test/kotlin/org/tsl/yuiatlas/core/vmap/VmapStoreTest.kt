@@ -107,6 +107,19 @@ class VmapStoreTest {
         assertChunk(a, store.readSuperChunk(0, -1))
     }
 
+    @Test fun `raw snapshot pins both header slots and bytes during append and replacement`() = withMap { path ->
+        val store = VmapStore(path)
+        store.put(chunk(0, "minecraft:stone"))
+        store.snapshot { pinned ->
+            val bytes = Files.readAllBytes(path)
+            store.put(chunk(0, "minecraft:ice")); store.put(chunk(1, "minecraft:sand"))
+            assertContentEquals(bytes.sliceArray(60 until 140), pinned.read(60, 80))
+            store.compact()
+            assertContentEquals(bytes, pinned.read(0, pinned.length.toInt()))
+            assertNotEquals(pinned.etag, store.snapshot { it.etag })
+        }
+    }
+
     @Test fun `failed publication leaves prior generation and live snapshots untouched`() = withMap { path ->
         val a = chunk(5, "minecraft:dirt"); val b = chunk(5, "minecraft:ice"); val store = VmapStore(path)
         store.put(a)

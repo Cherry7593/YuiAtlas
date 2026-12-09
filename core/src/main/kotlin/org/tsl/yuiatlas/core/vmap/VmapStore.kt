@@ -6,6 +6,10 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.UUID
 import java.nio.file.StandardCopyOption.*
 import java.nio.file.StandardOpenOption.*
 import java.time.Instant
@@ -24,6 +28,33 @@ class VmapStore(path: Path, val dimension: Dimension = Dimension.OVERWORLD) : Vm
     private val path = path.toFile().canonicalFile.toPath()
     private val lock = locks[Math.floorMod(this.path.hashCode(), locks.size)]
 
+    private val instanceId = UUID.randomUUID()
+
+    /** Pin both mutable header slots in memory; all remaining published bytes are append-only on this handle. */
+    fun <T> snapshot(action: (VmapSnapshot) -> T): T {
+        val (ch, image) = lock.read {
+            val channel = FileChannel.open(path, READ)
+            try {
+                val headerBytes = channel.readAt(0, VMAP_HEADER_SIZE)
+                val h = VmapHeader.decode(headerBytes, channel.size())
+                require(h.dimension == dimension)
+                val attr = Files.readAttributes(path, BasicFileAttributes::class.java)
+                val identity = "$instanceId:${attr.fileKey()}:${attr.creationTime()}:${h.generation}"
+                val tag = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()))
+                val length = h.indexOffset + h.indexCount.toLong() * VMAP_ENTRY_SIZE
+                channel to VmapSnapshot(length, "\"$tag\"", attr.lastModifiedTime().toMillis(), h) { off, size ->
+                    val prefix = (VMAP_HEADER_SIZE - off).coerceIn(0, size.toLong()).toInt()
+                    if (prefix == 0) channel.readAt(off, size)
+                    else ByteArray(size).also { dst ->
+                        headerBytes.copyInto(dst, 0, off.toInt(), off.toInt() + prefix)
+                        if (prefix < size) channel.readAt(off + prefix, size - prefix).copyInto(dst, prefix)
+                    }
+                }
+            } catch (e: Throwable) { channel.close(); throw e }
+        }
+        return ch.use { action(image) }
+    }
+
     /** Capture the header under lock; the open file and immutable ranges pin this generation even across compact. */
     fun <T> read(action: (VmapReader) -> T): T {
         val (ch, reader) = lock.read {
@@ -34,10 +65,14 @@ class VmapStore(path: Path, val dimension: Dimension = Dimension.OVERWORLD) : Vm
     }
     fun readSuperChunk(x: Int, z: Int) = read { it.readSuperChunk(x, z) }
 
-    override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long) = lock.write {
+    override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long) = putAll(chunks, updatedAtSec, emptyList())
+
+    /** Keep source states from scanned sections, including buried states omitted from LOD0. */
+    fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>) = lock.write {
         check(lock.writeHoldCount == 1) { "Nested VMAP write" }
         fun commit(ch: FileChannel, old: VmapReader?) {
             val palette = old?.palette ?: Palette()
+            sourceStates.forEach { palette.states.id(it) }
             val entries = old?.readDirectory().orEmpty().associateByTo(sortedMapOf()) { it.key }
             ch.position(maxOf(ch.size(), VMAP_HEADER_SIZE.toLong()))
             for (chunk in chunks) {
