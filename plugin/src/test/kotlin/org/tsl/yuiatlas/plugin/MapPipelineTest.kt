@@ -53,11 +53,14 @@ class MapPipelineTest {
         ratio: Double = 0.0,
         flushSeconds: Long = 3600,
         scanBatchRegions: Int = 16,
+        liveBatch: Int = 4,
+        compactCooldownMillis: Long = 5 * 60_000L,
         capture: (String, Int, Int) -> CompletableFuture<ChunkData?> = { _, _, _ -> CompletableFuture.completedFuture(null) },
     ) = MapPipeline(
         mapOf(w.id to w), 2, flushSeconds, ratio, capture,
         { id, list -> updates += id to list }, { warnings += it },
-        captureTimeoutMillis = 300, scanBatchRegions = scanBatchRegions,
+        captureTimeoutMillis = 300, liveBatch = liveBatch,
+        scanBatchRegions = scanBatchRegions, compactCooldownMillis = compactCooldownMillis,
     ).also { pipelines += it }
 
     @Test fun `full scan writes every superchunk and reports path-free progress`() {
@@ -370,6 +373,56 @@ class MapPipelineTest {
         assertNotNull(w.store.readSuperChunk(0, 0))
         assertNull(w.store.readSuperChunk(1, 1))
         assertTrue(warnings.isEmpty(), warnings.joinToString())
+    }
+
+    @Test fun `live flush commits all dirty superchunks across batches in one putAll and one update`() {
+        val inner12 = (0..11).flatMap { x -> (0..7).map { z -> x to z } }
+        val w = world(inner12)
+        val p = pipeline(w, liveBatch = 2)
+        val coords = listOf(0 to 0, 1 to 0, 2 to 0, 0 to 1, 1 to 1, 2 to 1)
+        for ((x, z) in coords) p.dirty("world", x, z)
+        p.flushNow()
+
+        assertEquals(1, updates.size, "one putAll / update per world per flush tick")
+        assertEquals(coords.toSet(), updates.single().second.toSet())
+        val gen1 = w.store.read { it.readHeader().generation }
+        assertEquals(0L, gen1, "initial multi-batch flush writes once")
+        for ((x, z) in coords) assertNotNull(w.store.readSuperChunk(x, z))
+
+        updates.clear()
+        for ((x, z) in coords) p.dirty("world", x, z)
+        p.flushNow()
+        assertEquals(1, updates.size, "second multi-batch flush still emits one update")
+        assertEquals(gen1 + 1L, w.store.read { it.readHeader().generation }, "only one generation bump per flush")
+    }
+
+    @Test fun `auto compaction respects cooldown between live flushes while scan end bypasses cooldown`() {
+        val w = world(inner4)
+        val p = pipeline(w, ratio = 0.05, compactCooldownMillis = 60_000L)
+        repeat(4) {
+            p.dirty("world", 0, 0)
+            p.flushNow()
+        }
+        assertEquals(1L, p.progress().worlds.single().compactions, "live flushes inside cooldown must not re-compact")
+
+        // Full scan bypasses the live compaction cooldown once it finishes
+        val w2 = world(inner4, id = "w2")
+        val p2 = MapPipeline(
+            mapOf(w2.id to w2), 2, 3600, 0.05,
+            { _, _, _ -> CompletableFuture.completedFuture(null) },
+            { id, list -> updates += id to list }, { warnings += it },
+            captureTimeoutMillis = 300, liveProtectMillis = 0, compactCooldownMillis = 60_000L,
+        ).also { pipelines += it }
+        repeat(2) {
+            p2.dirty("w2", 0, 0)
+            p2.flushNow()
+        }
+        assertEquals(1L, p2.progress().worlds.single().compactions, "first live auto-compact")
+        assertTrue(p2.scan("w2"))
+        assertTrue(p2.awaitScans(60_000))
+        assertEquals(2L, p2.progress().worlds.single().compactions, "scan end bypasses live cooldown")
+        assertTrue(p2.compactBlocking("w2"), "manual compact bypasses cooldown")
+        assertEquals(3L, p2.progress().worlds.single().compactions)
     }
 
     @Test fun `rejects invalid settings`() {

@@ -73,12 +73,15 @@ class MapPipeline(
     private val scanBatchRegions: Int = 16,
     /** ... or once this much time has passed since its last commit. */
     private val scanBatchMillis: Long = 12_000,
+    /** Minimum interval between automatic live compactions per world (manual / end-of-scan bypasses). */
+    private val compactCooldownMillis: Long = 5 * 60_000L,
 ) : AutoCloseable {
     init {
         require(threads >= 1) { "threads must be >= 1" }
         require(flushSeconds >= 1) { "flushSeconds must be >= 1" }
         require(maxPerFlush >= 1 && liveBatch >= 1)
         require(scanBatchRegions >= 1 && scanBatchMillis >= 0)
+        require(compactCooldownMillis >= 0)
     }
 
     private val wasteThreshold: Double? = when {
@@ -192,35 +195,57 @@ class MapPipeline(
      */
     private fun flush(captureTimeout: Long) {
         val deferred = ArrayList<DirtySuperChunkQueue.Key>()
+        val byWorld = LinkedHashMap<String, MutableList<SuperChunkData>>()
+        val flushedWorlds = LinkedHashSet<String>()
+        val now = System.currentTimeMillis()
+        for (s in states.values) s.recentLive.values.removeIf { now - it > liveProtectMillis }
         try {
             var processed = 0
             while (processed < maxPerFlush && !closing.get()) {
                 val keys = queue.drain(minOf(liveBatch, maxPerFlush - processed))
-                if (keys.isEmpty()) return
+                if (keys.isEmpty()) break
                 processed += keys.size
                 try {
-                    flushBatch(keys, captureTimeout, deferred)
+                    renderLiveBatch(keys, captureTimeout, deferred, byWorld, flushedWorlds)
                 } catch (t: Throwable) {
                     deferred += keys
                     throw t
                 }
+            }
+            for (world in flushedWorlds) {
+                val s = states.getValue(world)
+                s.lastFlushAt = System.currentTimeMillis()
+                val data = byWorld[world] ?: continue
+                // Commit the whole flush cycle in one putAll per world to avoid appending the directory repeatedly.
+                val ok = s.writeLock.withLock {
+                    if (write(s, data, "live")) {
+                        val at = System.currentTimeMillis()
+                        for (d in data) s.recentLive[pack(d.scX, d.scZ)] = at
+                        true
+                    } else false
+                }
+                if (!ok) {
+                    if (!closing.get()) s.liveFailures.incrementAndGet() // during shutdown the write was never started
+                    for (d in data) deferred += DirtySuperChunkQueue.Key(world, d.scX, d.scZ) // next flush, or reported at close
+                    continue
+                }
+                s.liveUpdated.addAndGet(data.size.toLong())
+                notifyUpdated(world, data)
+                if (!s.scanning.get()) autoCompact(s) // a running scan compacts once when it ends
             }
         } finally {
             if (deferred.isNotEmpty()) queue.addAll(deferred)
         }
     }
 
-    private fun flushBatch(
+    private fun renderLiveBatch(
         keys: List<DirtySuperChunkQueue.Key>,
         captureTimeout: Long,
         deferred: MutableList<DirtySuperChunkQueue.Key>,
+        byWorld: MutableMap<String, MutableList<SuperChunkData>>,
+        flushedWorlds: MutableSet<String>,
     ) {
-        val now = System.currentTimeMillis()
-        for (s in states.values) s.recentLive.values.removeIf { now - it > liveProtectMillis }
-
         val jobs = keys.map { it to renderLive(it, captureTimeout) }
-        val byWorld = LinkedHashMap<String, MutableList<SuperChunkData>>()
-        val flushedWorlds = LinkedHashSet<String>()
         for ((key, job) in jobs) {
             val s = states.getValue(key.world)
             val data = try {
@@ -236,27 +261,6 @@ class MapPipeline(
             }
             flushedWorlds += key.world
             if (data != null) byWorld.getOrPut(key.world) { ArrayList() } += data
-        }
-        for (world in flushedWorlds) {
-            val s = states.getValue(world)
-            s.lastFlushAt = System.currentTimeMillis()
-            val data = byWorld[world] ?: continue
-            // Write and recentLive marking are atomic w.r.t. scan writes, so a scan can never overwrite newer live data.
-            val ok = s.writeLock.withLock {
-                if (write(s, data, "live")) {
-                    val at = System.currentTimeMillis()
-                    for (d in data) s.recentLive[pack(d.scX, d.scZ)] = at
-                    true
-                } else false
-            }
-            if (!ok) {
-                if (!closing.get()) s.liveFailures.incrementAndGet() // during shutdown the write was never started
-                for (d in data) deferred += DirtySuperChunkQueue.Key(world, d.scX, d.scZ) // next flush, or reported at close
-                continue
-            }
-            s.liveUpdated.addAndGet(data.size.toLong())
-            notifyUpdated(world, data)
-            if (!s.scanning.get()) autoCompact(s) // a running scan compacts once when it ends
         }
     }
 
@@ -411,7 +415,7 @@ class MapPipeline(
         } finally {
             s.scanState = state
             s.scanFinishedAt = System.currentTimeMillis()
-            autoCompact(s) // at most one compaction per scan; never throws, skipped while closing
+            autoCompact(s, bypassCooldown = true) // at most one compaction per scan; never throws, skipped while closing
             s.scanning.set(false)
         }
     }
@@ -439,9 +443,11 @@ class MapPipeline(
      * can be replaced, so a stale estimate could suppress compaction indefinitely. The extra directory read
      * is the same size as the one every `putAll` already performs. Never throws.
      */
-    private fun autoCompact(s: WorldState) {
+    private fun autoCompact(s: WorldState, bypassCooldown: Boolean = false) {
         val threshold = wasteThreshold ?: return
         if (closing.get()) return
+        val last = s.lastCompactAt
+        if (!bypassCooldown && compactCooldownMillis > 0 && last != null && System.currentTimeMillis() - last < compactCooldownMillis) return
         try {
             val (file, live) = measure(s) ?: return
             if (file > 0 && (file - live).toDouble() / file > threshold) compactNow(s)

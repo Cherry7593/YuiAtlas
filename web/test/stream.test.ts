@@ -440,7 +440,7 @@ describe('WorldStream invalidation', () => {
     expect(visible()).toEqual(['0:0']);
   });
 
-  it('a full invalidation evicts at once and a failed rebuild never shows the old meshes again', async () => {
+  it('a full invalidation keeps existing meshes displayed until replaced, cancels in-flight work, and clears on 404', async () => {
     const { client, pool, renderer, stream, visible, errors } = setup([[0, 0], [1, 0]], {}, true);
     const cam = topCamera(32, 32);
     stream.update(cam, 0);
@@ -450,23 +450,32 @@ describe('WorldStream invalidation', () => {
     expect(visible()).toEqual(['0:0']);
     expect(pool.jobs).toHaveLength(1); // 1:0 is meshing
     client.invalidate(); // compact / 412 / reset: announced before the new header arrives
-    expect(renderer.removes()).toEqual(['0:0']);
-    expect(visible()).toEqual([]);
-    expect(stream.loaded).toBe(0);
-    expect(stream.gpuBytes).toBe(0);
-    pool.finish(1, 0); // late result of the retired snapshot
+    expect(renderer.removes()).toEqual([]); // no blackout while rebuilding
+    expect(visible()).toEqual(['0:0']);
+    expect(stream.loaded).toBe(1);
+    pool.finish(1, 0); // late result of the retired snapshot must be discarded
     await flush();
     expect(renderer.puts()).toEqual(['0:0@0']);
     client.failRefresh(new Error('rebuild failed'));
     stream.update(cam, 500);
     stream.update(cam, 1000);
     expect(errors.map((e) => e.message)).toEqual(['rebuild failed']); // reported once; the owner retries
-    expect(visible()).toEqual([]);
+    expect(visible()).toEqual(['0:0']); // keeps last good view on transient error
     expect(client.requested()).toEqual([]);
     expect(renderer.puts()).toEqual(['0:0@0']);
     client.publish('reset'); // the owner's retry succeeds
     stream.update(cam, 1010);
     expect(client.requested().sort()).toEqual(['0:0:0', '0:1:0']);
+    expect(visible()).toEqual(['0:0']); // still visible until atomically replaced
+    // A 404 (missing world) during rebuild MUST evict every resident mesh at once
+    client.invalidate();
+    client.state = 'missing';
+    client.lastError = new Error('not found');
+    stream.update(cam, 1200);
+    expect(renderer.removes()).toEqual(['0:0']);
+    expect(visible()).toEqual([]);
+    expect(stream.loaded).toBe(0);
+    expect(stream.gpuBytes).toBe(0);
   });
 
   it('a full invalidation cancels pending fetches', () => {
@@ -480,18 +489,24 @@ describe('WorldStream invalidation', () => {
     expect(client.requested()).toEqual([]);
   });
 
-  it('reset (compact / 412 recovery) discards displayed meshes and late results', async () => {
+  it('same-dimension reset keeps surviving meshes displayed, drops removed ones, and discards late results', async () => {
     const { client, pool, renderer, stream, visible } = await meshing();
     pool.finish(1, 0);
     await flush();
     expect(visible()).toEqual(['1:0']);
     client.publish('reset');
+    expect(renderer.removes()).toEqual([]);
+    expect(visible()).toEqual(['1:0']);
+    expect(stream.loaded).toBe(1);
+    pool.finish(0, 0); // late result from old snapshot is discarded
+    await flush();
+    expect(renderer.puts()).toEqual(['1:0@0']);
+    // Coordinates removed in the new snapshot are dropped immediately
+    client.coords = [[0, 0]];
+    client.publish('reset');
     expect(renderer.removes()).toEqual(['1:0']);
     expect(visible()).toEqual([]);
     expect(stream.loaded).toBe(0);
-    pool.finish(0, 0);
-    await flush();
-    expect(renderer.puts()).toEqual(['1:0@0']);
   });
 
   it('discards results that finish while the client reopens a newer snapshot', async () => {

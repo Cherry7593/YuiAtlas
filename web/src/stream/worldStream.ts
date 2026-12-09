@@ -23,9 +23,10 @@
  * - At most `uploadsPerFrame` (default 3) meshes are uploaded between two `update` calls (one per frame);
  *   a burst of finished worker jobs waits in a small queue instead of stalling a single frame. The queue is
  *   hard-bounded (2 × maxTasks, running tasks reserve their slot): while it is full no new fetch starts, so a paused tab cannot pile meshes up.
- * - Full invalidations (world reset, compact, 412/416 recovery) evict every mesh as soon as the client
- *   retires its offsets, before the replacement opens: a failed rebuild must not keep showing old meshes.
- *   The failure is reported once through `onError`; retrying is the owner's job.
+ * - Full invalidations (compact, 412/416 recovery, same-dimension reset) stop every in-flight old-offset
+ *   fetch and discard late results at once, while keeping already-rendered meshes visible on screen until
+ *   fresh tiles atomically swap over them (no blackout). Only a vanished world (404), dimension switch, or
+ *   resource reload clears the screen. A failed rebuild reports once through `onError`; retrying is the owner's job.
  * - Partial invalidations keep the displayed mesh of a listed coordinate until its replacement is ready
  *   (atomic swap); unlisted coordinates are untouched, including while the refresh is in flight.
  * - Results are only uploaded if they belong to the current stream generation (full invalidation,
@@ -321,9 +322,8 @@ export class WorldStream {
 
   private countShownSingles(test: (lod: number) => boolean): number {
     let n = 0;
-    for (const coord of this.wants.keys()) {
-      const r = this.residents.get(coord);
-      if (r && test(r.lod) && this.visible.has(this.prefix + coord)) n++;
+    for (const [coord, r] of this.residents) {
+      if (test(r.lod) && this.visible.has(this.prefix + coord)) n++;
     }
     return n;
   }
@@ -351,15 +351,17 @@ export class WorldStream {
   update(camera: Camera, now: number): void {
     if (this.disposed) return;
     this.now = now;
-    if (this.client.state === 'missing' && this.snapshot !== -1 && this.snapshot !== this.client.snapshot) {
-      // The world vanished (frame 404): nothing displayed may outlive it.
+    if (this.client.state === 'missing' &&
+        (this.residents.size > 0 || this.macroResidents.size > 0 || (this.snapshot !== -1 && this.snapshot !== this.client.snapshot))) {
+      // The world vanished (404): nothing displayed may outlive it.
       this.invalidateAll();
       this.index = null;
+      this.macroIndex = null;
       this.snapshot = -1;
     }
     if (this.rebuilding !== -1 && this.rebuilding === this.client.snapshot &&
         (this.client.state === 'error' || this.client.state === 'missing')) {
-      // The announced rebuild failed: stay empty and report once; the owner decides when to retry.
+      // The announced rebuild failed: report once; the owner decides when to retry.
       this.rebuilding = -1;
       if (this.client.lastError) this.onError(this.client.lastError);
     }
@@ -403,11 +405,16 @@ export class WorldStream {
     this.paletteKey = null;
   }
 
-  /** The client retired every offset (reset, compact, 412/416): evict now, not when the rebuild succeeds. */
+  /**
+   * The client retired its HTTP offsets (reset, compact, 412/416): stop every in-flight old-offset fetch
+   * and mesh upload at once, but keep already-rendered meshes on screen so compact / 412 rebuilds never
+   * black out the map. Only a missing world (404), dimension switch, or resource reload clears the screen.
+   */
   private readonly handleInvalidate = (snapshot: number): void => {
     if (this.disposed) return;
-    this.invalidateAll();
+    this.softInvalidate();
     this.index = null;
+    this.macroIndex = null;
     this.snapshot = -1;
     this.rebuilding = snapshot;
   };
@@ -440,8 +447,16 @@ export class WorldStream {
         }
       }
       this.showMacro();
+    } else if (this.dimension >= 0 && dimension === this.dimension && (this.residents.size > 0 || this.macroResidents.size > 0)) {
+      // Same-dimension reset (compact, 412 recovery, generation gap): keep existing meshes displayed
+      // while fresher tiles stream in and atomically swap over them, dropping only removed coordinates.
+      this.softInvalidate();
+      this.base = c.snapshot;
+      this.adopt(c.snapshot);
+      for (const coord of [...this.residents.keys()]) if (!this.index!.has(coord)) this.drop(coord);
+      for (const k of [...this.macroResidents.keys()]) if (!this.macroIndex!.has(k)) this.dropMacro(k);
     } else {
-      // open / reset (compact, 412 recovery, generation gap, dimension change): nothing survives.
+      // Initial open or dimension change: nothing from the old world survives.
       this.invalidateAll();
       this.base = c.snapshot;
       this.adopt(c.snapshot);
@@ -484,19 +499,31 @@ export class WorldStream {
       this.snapshot === this.client.snapshot && this.client.state === 'ready';
   }
 
-  private invalidateAll(): void {
+  /** Stops all in-flight fetches/uploads and resets queues while keeping resident meshes visible on screen. */
+  private softInvalidate(): void {
     this.gen++;
     for (const t of [...this.tasks.values()]) this.cancel(t);
-    for (const c of [...this.residents.keys()]) this.drop(c);
+    for (const t of [...this.macroTasks.values()]) this.cancelMacro(t);
     this.finished.clear();
+    this.macroFinished.clear();
     this.since.clear();
+    this.macroSince.clear();
     this.failures.clear();
+    this.macroFailures.clear();
     this.wants = new Map();
     this.queue = [];
     this.head = 0;
+    this.macroWants = new Map();
+    this.macroQueue = [];
+    this.macroHead = 0;
+    this.dirty = true;
+  }
+
+  private invalidateAll(): void {
+    this.softInvalidate();
+    for (const c of [...this.residents.keys()]) this.drop(c);
     this.clearMacro();
     this.visible.clear();
-    this.dirty = true;
   }
 
   /** Cancels and evicts the whole macro layer (full invalidation, or `/macro` unavailable). */

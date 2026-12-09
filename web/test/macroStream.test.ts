@@ -423,14 +423,32 @@ describe('dual-layer WorldStream', () => {
     }
   });
 
-  it('a full invalidation drops both layers', async () => {
+  it('a full invalidation keeps both layers displayed until replaced (zero blackout), while resourcesChanged clears them', async () => {
     const s = setup(world(-4, 3));
     const camera = new Camera();
     camera.jumpTo([0, 64, 0], 120);
-    await settle(s, camera, 1);
-    expect(s.stream.macroCount).toBeGreaterThan(0);
-    expect(s.stream.detailCount).toBeGreaterThan(0);
+    let t = await settle(s, camera, 1);
+    const macroBefore = s.stream.macroCount;
+    const detailBefore = s.stream.detailCount;
+    expect(macroBefore).toBeGreaterThan(0);
+    expect(detailBefore).toBeGreaterThan(0);
+    // Compact / 412 invalidation: must NOT blank out to 0 大块
     for (const cb of [...s.client.invalidListeners]) cb(s.client.snapshot + 1);
+    expect(s.stream.macroCount).toBe(macroBefore);
+    expect(s.stream.detailCount).toBe(detailBefore);
+    expect(s.stream.visible.size).toBeGreaterThan(0);
+    expect(s.stream.macroLoaded).toBeGreaterThan(0);
+    expect(s.renderer.meshes.size).toBeGreaterThan(0);
+    // New snapshot arrives: still no blackout while fresh tiles swap in atomically
+    s.client.publish('reset');
+    s.stream.update(camera, (t += 10));
+    expect(s.stream.macroCount).toBe(macroBefore);
+    expect(s.stream.detailCount).toBe(detailBefore);
+    await settle(s, camera, t + 1);
+    expect(s.stream.macroCount).toBe(macroBefore);
+    expect(s.stream.detailCount).toBe(detailBefore);
+    // Resource pack reload drops everything cleanly
+    s.stream.resourcesChanged();
     expect(s.stream.visible.size).toBe(0);
     expect(s.stream.macroLoaded).toBe(0);
     expect(s.renderer.meshes.size).toBe(0);
