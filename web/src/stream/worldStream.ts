@@ -425,6 +425,9 @@ export class WorldStream {
     const dimension = this.client.header?.dimension ?? -1;
     if (c.kind === 'partial' && this.index && this.snapshot >= 0 && dimension === this.dimension) {
       this.adopt(c.snapshot);
+      // Any in-flight /macro fetch carries the previous snapshot's If-Match ETag and would 412 or be
+      // discarded on snapshot mismatch; abort them now so they re-issue immediately against the new ETag.
+      for (const mt of [...this.macroTasks.values()]) if (mt.stage === 'fetch') this.cancelMacro(mt);
       for (const [x, z] of c.superChunks) {
         const coord = coordKey(x, z);
         this.since.set(coord, c.snapshot);
@@ -818,8 +821,12 @@ export class WorldStream {
       } else this.macroFinished.set(task.key, { task, mesh, snapshot: data.snapshot });
     } catch (e) {
       if (this.disposed || e instanceof CancelledError || task.gen !== this.gen || this.macroTasks.get(task.key) !== task) return;
-      // A 412 already started the full rebuild; only real failures are reported.
-      this.failMacro(task, e instanceof StaleSnapshotError ? null : e instanceof Error ? e : new Error(String(e)));
+      if (e instanceof StaleSnapshotError) {
+        // Snapshot moved on while this fetch was in flight: retry immediately on the next plan, no backoff.
+        this.dirty = true;
+        return;
+      }
+      this.failMacro(task, e instanceof Error ? e : new Error(String(e)));
     } finally {
       if (task.orphan) {
         task.orphan = false;

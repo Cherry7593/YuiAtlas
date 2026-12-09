@@ -101,6 +101,53 @@ describe('VmapClient.fetchMacro', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('concurrent 412 responses from the same snapshot (or during map_updated) never disable /macro', async () => {
+    const f1 = snapshot(2n);
+    const f2 = snapshot(3n);
+    let current = f1;
+    const pending: ReturnType<typeof deferred<Response>>[] = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      const headers = new Headers(init?.headers);
+      const match = headers.get('If-Match');
+      if (url.includes('/macro')) {
+        if (match === f1.etag) {
+          const d = deferred<Response>();
+          pending.push(d);
+          return d.promise;
+        }
+        return new Response(Uint8Array.of(1, 2, 3, 4), { status: 200, headers: { ETag: current.etag } });
+      }
+      const range = /^bytes=(\d+)-(\d+)$/.exec(headers.get('Range') ?? '');
+      if (!range) return new Response(null, { status: 404 });
+      const [start, end] = [Number(range[1]), Number(range[2])];
+      if (match !== null && match !== current.etag) return new Response(null, { status: 412 });
+      return new Response(current.file.slice(start, end + 1), {
+        status: 206, headers: { ETag: current.etag, 'Content-Range': `bytes ${start}-${end}/${current.file.length}` },
+      });
+    };
+    const client = new VmapClient(URL, fetchFn, { indexUrl: null, sleep: async () => {} });
+    await client.open();
+    // Three concurrent /macro requests start under f1
+    const p1 = client.fetchMacro(2, 0, 0, 8);
+    const p2 = client.fetchMacro(2, 1, 0, 8);
+    const p3 = client.fetchMacro(2, 0, 1, 8);
+    await until(() => pending.length === 3);
+    // Server advances to f2 and WS map_updated begins a partial reload before the 412s return
+    current = f2;
+    const reload = client.mapUpdated(f2.etag, [[0, 0]]);
+    for (const d of pending) d.resolve(new Response(null, { status: 412 }));
+    await expect(p1).rejects.toBeInstanceOf(StaleSnapshotError);
+    await expect(p2).rejects.toBeInstanceOf(StaleSnapshotError);
+    await expect(p3).rejects.toBeInstanceOf(StaleSnapshotError);
+    await reload;
+    // /macro MUST still be enabled and serve tiles under f2
+    expect(client.macroSupported).not.toBe(false);
+    const data = await client.fetchMacro(2, 0, 0, 8);
+    expect(data).not.toBeNull();
+    expect(data!.etag).toBe(f2.etag);
+    expect(client.macroSupported).toBe(true);
+  });
+
   it('retries transient failures, then honours cancellation', async () => {
     let n = 0;
     const { client, calls } = setup((_u, match) => ++n < 3 ? new Response(null, { status: 503 }) : new Response(new Uint8Array(18), { status: 200, headers: { ETag: match ?? '' } }));
@@ -452,5 +499,23 @@ describe('dual-layer WorldStream', () => {
     expect(s.stream.visible.size).toBe(0);
     expect(s.stream.macroLoaded).toBe(0);
     expect(s.renderer.meshes.size).toBe(0);
+  });
+
+  it('partial map_updated aborts stale in-flight macro fetches and retries immediately without backoff', async () => {
+    const s = setup(world(-16, 15));
+    const camera = new Camera();
+    camera.jumpTo([0, 64, 0], 860);
+    s.stream.update(camera, 0);
+    const first = [...s.client.macros.keys()];
+    expect(first.length).toBeGreaterThan(0);
+    // Partial update on an unrelated coord: in-flight macro fetches carry the old ETag and must re-issue immediately
+    s.client.publish('partial', [[15, 15]]);
+    expect(s.client.macros.size).toBe(0);
+    s.stream.update(camera, 10); // immediate replan without 2s backoff
+    expect(s.client.macros.size).toBeGreaterThan(0);
+    await settle(s, camera, 20);
+    expect(s.stream.macroActive).toBe(true);
+    expect(s.stream.macroCount).toBeGreaterThan(0);
+    expect(s.errors).toEqual([]);
   });
 });

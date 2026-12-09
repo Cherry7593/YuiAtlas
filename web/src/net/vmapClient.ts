@@ -241,8 +241,8 @@ export class VmapClient {
   readonly macroUrl: string | null;
   /** `/macro` availability: null = not tried yet, false after a 404 or an unusable answer (static hosting). */
   macroSupported: boolean | null = null;
-  /** ETag whose `/macro` answered 412: a second 412 under the same reread ETag disables the route. */
-  private macroRejected: string | null = null;
+  /** Snapshot+ETag whose `/macro` answered 412: only a second 412 on a *rebuilt* snapshot carrying the same ETag disables `/macro`. */
+  private macroRejected: { etag: string; snapshot: number } | null = null;
   /** Unknown until the first attempt; false after a 404 or an unusable answer (static hosting). */
   private indexRoute: boolean | null = null;
   /** Header ETag whose /index answered 412: if the header still carries it, read the directory by Range. */
@@ -590,15 +590,20 @@ export class VmapClient {
         }
         if (r.status === 412) {
           this.stats.stale++;
-          if (this.macroRejected === etag) {
+          // If the client already moved on (WS map_updated or another concurrent 412 started a reload),
+          // a 412 for this older ETag is expected and must never disable `/macro`.
+          if (this.disposed || this.snapshot !== snapshot || this.etag !== etag) {
+            throw new StaleSnapshotError();
+          }
+          if (this.macroRejected && this.macroRejected.etag === etag && this.macroRejected.snapshot !== snapshot) {
             // The rebuilt snapshot still carries this ETag (map.vmap's own If-Match accepts it): a host whose
             // /macro never matches must not wipe the map forever. Use per-superchunk Range reads instead.
             this.macroSupported = false;
             return null;
           }
-          this.macroRejected = etag;
-          // Same as a frame 412 (§5.3 step 5): rebuild once, unless a newer snapshot is already pinned/opening.
-          if (!this.disposed && this.snapshot === snapshot && this.etag === etag) void this.open('reset').catch(() => {});
+          this.macroRejected = { etag, snapshot };
+          // Same as a frame 412 (§5.3 step 5): rebuild once.
+          void this.open('reset').catch(() => {});
           throw new StaleSnapshotError();
         }
         if (r.status !== 200) {
