@@ -187,6 +187,13 @@ class VanillaResourceBakerTest {
     }
 
     @Test
+    fun `multipart enumeration checks remaining budget before multiplication`() {
+        assertTrue(VanillaResourceBaker.canEnumerate(listOf(64, 64)))
+        assertTrue(!VanillaResourceBaker.canEnumerate(listOf(64, 65)))
+        assertTrue(!VanillaResourceBaker.canEnumerate(List(64) { 2 }))
+    }
+
+    @Test
     fun `multipart keeps every part with its weighted variants`() {
         baker(multipartPack()).use { baker ->
             val b = baker.bake("test_mp[east=false,north=true,south=false,west=none]")

@@ -30,6 +30,16 @@ class VanillaResourceBaker(private val resources: ResourceSource) : Closeable {
         /** Max multipart property combinations enumerated per block by [statesOf]. */
         const val MAX_MULTIPART_COMBINATIONS = 4096
 
+        /** Check each factor against the remaining budget before multiplying. */
+        internal fun canEnumerate(sizes: List<Int>): Boolean {
+            var product = 1
+            for (size in sizes) {
+                if (size < 1 || size > MAX_MULTIPART_COMBINATIONS / product) return false
+                product *= size
+            }
+            return true
+        }
+
         /** Sprites the fluid renderer needs; always included in [BakedResources.textures]. */
         @JvmField
         val FLUID_SPRITES = listOf(
@@ -130,8 +140,7 @@ class VanillaResourceBaker(private val resources: ResourceSource) : Closeable {
             val d = def.multipartDomain
             val keys = d.keys.toList()
             val values = keys.map { d.getValue(it).toList() }
-            val total = values.fold(1L) { acc, v -> acc * v.size.coerceAtLeast(1) }
-            if (total <= MAX_MULTIPART_COMBINATIONS) {
+            if (canEnumerate(values.map { it.size })) {
                 val idx = IntArray(keys.size)
                 while (true) {
                     out += BlockStateId(id, keys.indices.associate { keys[it] to values[it][idx[it]] }).canonical
