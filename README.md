@@ -13,5 +13,23 @@ Lightweight, high-definition 3D voxel web map for Minecraft (Paper / Folia).
 - `web/` — Framework-free WebGPU/WebGL2 streaming renderer (WIP, M2–M3)
 - `addons/rust/` — Optional offline scanner CLI & external worker (WIP, M4)
 
+## Core example
+
+```kotlin
+val chunks = RegionReader(regionPath).readAll()  // r.0.0.mca; keys are absolute chunk coordinates
+val extractor = SurfaceExtractor()               // Overworld surface + 28 blocks of depth
+val map = VmapStore(mapPath)
+map.putAll((0 until 64).asSequence().map { extractor.extract(it % 8, it / 8, chunks) }.asIterable())
+map.read { snapshot ->
+    val entry = snapshot.find(VmapKey(lodLevel = 2, scX = 1, scZ = 3))!!
+    val soa = snapshot.readEntry(entry.dataOffset, entry.compressedSize) // validated, decompressed LOD2
+    val palette = snapshot.readPalette()                                // resolve its global IDs
+}
+```
+
+For region edges, include the neighbouring region's boundary chunks in `chunks` before extraction (missing neighbours default to air). See [VMAP v1](docs/vmap-spec-v1.md) for the wire layout and HTTP snapshot rules. For geometry, `VanillaResourceBaker.open(clientJar, packs).use { it.bakeStates(states) }` resolves later packs over earlier ones; `BakedResourcesJson.toJson` exports the quad and PNG tables. No client assets are shipped.
+
+Run `./gradlew test build` with JDK 25. The real-region and client tests use optional, git-ignored files `.local-fixtures/r.0.0.mca` and `.local-fixtures/mc_client.jar`; synthetic format, Anvil, geometry and concurrency tests do not need either file.
+
 ## License
 MIT © Chryui
