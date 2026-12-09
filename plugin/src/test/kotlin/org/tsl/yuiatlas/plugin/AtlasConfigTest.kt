@@ -1,0 +1,295 @@
+package org.tsl.yuiatlas.plugin
+
+import org.bukkit.configuration.file.YamlConfiguration
+import org.tsl.yuiatlas.core.extract.Dimension
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import kotlin.io.path.createDirectories
+import kotlin.io.path.writeText
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class AtlasConfigTest {
+    private val data: Path = Path.of("/srv/plugins/YuiAtlas")
+
+    private fun yaml(text: String) = YamlConfiguration().apply { loadFromString(text.trimIndent()) }
+
+    private fun parse(text: String, checkFiles: Boolean = false, folder: Path = data): Pair<AtlasConfig, List<String>> {
+        val warnings = mutableListOf<String>()
+        return AtlasConfig.parse(yaml(text), folder, { warnings += it }, checkFiles) to warnings
+    }
+
+    @Test
+    fun `bundled config parses without warnings`() {
+        val text = Files.readString(Paths.get("src/main/resources/config.yml"))
+        val (cfg, warnings) = parse(text)
+        assertEquals(emptyList(), warnings)
+        assertEquals(WebSettings(true, "0.0.0.0", 8125, "", listOf("*"), "", null), cfg.web)
+        assertEquals(RenderSettings(2, 5L, 0.35, false), cfg.render)
+        assertEquals(ResourceSettings(null, emptyList()), cfg.resources)
+        assertEquals(LiveSettings(1000L, true, true), cfg.live)
+        assertEquals(20L, cfg.live.intervalTicks)
+        assertEquals(WorldSettings(), cfg.worldDefaults)
+        assertEquals("主世界", cfg.world("world").displayName)
+        assertEquals("下界", cfg.world("world_nether").displayName)
+        assertEquals("末地", cfg.world("world_the_end").displayName)
+        assertNull(cfg.world("other").displayName)
+    }
+
+    @Test
+    fun `bundled config contains exactly the documented keys`() {
+        val root = yaml(Files.readString(Paths.get("src/main/resources/config.yml")))
+        assertEquals(setOf("web", "render", "resources", "live", "worlds"), root.getKeys(false))
+        assertEquals(
+            setOf("enabled", "bind", "port", "public-url", "cors-origins", "api-token", "static-override-dir"),
+            root.getConfigurationSection("web")!!.getKeys(false),
+        )
+        assertEquals(
+            setOf("worker-threads", "flush-interval-seconds", "compact-dead-ratio", "initial-scan-on-start"),
+            root.getConfigurationSection("render")!!.getKeys(false),
+        )
+        assertEquals(setOf("vanilla-jar", "resource-packs"), root.getConfigurationSection("resources")!!.getKeys(false))
+        assertEquals(
+            setOf("player-update-interval-ms", "hide-spectators", "hide-vanished"),
+            root.getConfigurationSection("live")!!.getKeys(false),
+        )
+    }
+
+    @Test
+    fun `empty config falls back to defaults`() {
+        val (cfg, warnings) = parse("")
+        assertEquals(emptyList(), warnings)
+        assertEquals(WebSettings(true, "0.0.0.0", 8125, "", listOf("*"), "", null), cfg.web)
+        assertEquals(RenderSettings(2, 5L, 0.35, false), cfg.render)
+        assertEquals(ResourceSettings(null, emptyList()), cfg.resources)
+        assertEquals(LiveSettings(1000L, true, true), cfg.live)
+        assertEquals(WorldSettings(), cfg.world("world"))
+    }
+
+    @Test
+    fun `explicit values are parsed`() {
+        val (cfg, warnings) = parse(
+            """
+            web:
+              enabled: false
+              bind: 127.0.0.1
+              port: 0
+              public-url: "https://map.example.com/"
+              cors-origins: [ "https://map.example.com", "", "https://map.example.com", "http://localhost:5173" ]
+              api-token: secret
+              static-override-dir: web
+            render:
+              worker-threads: 6
+              flush-interval-seconds: 30
+              compact-dead-ratio: 0.25
+              initial-scan-on-start: true
+            resources:
+              vanilla-jar: /opt/mc/client.jar
+              resource-packs: [ resourcepacks/a.zip, sub/b ]
+            live:
+              player-update-interval-ms: 120
+              hide-spectators: false
+              hide-vanished: off
+            """,
+        )
+        assertEquals(emptyList(), warnings)
+        assertEquals(
+            WebSettings(
+                false, "127.0.0.1", 0, "https://map.example.com",
+                listOf("https://map.example.com", "http://localhost:5173"), "secret", data.resolve("web"),
+            ),
+            cfg.web,
+        )
+        assertEquals(RenderSettings(6, 30L, 0.25, true), cfg.render)
+        assertEquals(
+            ResourceSettings(
+                Path.of("/opt/mc/client.jar"),
+                listOf(data.resolve("resourcepacks/a.zip"), data.resolve("sub/b")),
+            ),
+            cfg.resources,
+        )
+        assertEquals(LiveSettings(120L, false, false), cfg.live)
+        assertEquals(3L, cfg.live.intervalTicks, "intervals round up to whole ticks")
+    }
+
+    @Test
+    fun `empty cors-origins list means same-origin only`() {
+        assertEquals(emptyList(), parse("web:\n  cors-origins: []").first.web.corsOrigins)
+    }
+
+    @Test
+    fun `invalid values warn and use defaults`() {
+        val (cfg, warnings) = parse(
+            """
+            web:
+              enabled: maybe
+              port: 70000
+              public-url: map.example.com
+              cors-origins: 12
+            render:
+              worker-threads: 999
+              flush-interval-seconds: 0
+              compact-dead-ratio: 1.5
+              initial-scan-on-start: sometimes
+            live:
+              player-update-interval-ms: 2.5
+            worlds:
+              default:
+                nether-ceiling-y: 99999
+                dimension: moon
+              broken: 3
+            """,
+        )
+        assertEquals(true, cfg.web.enabled)
+        assertEquals(AtlasConfig.DEFAULT_PORT, cfg.web.port)
+        assertEquals("", cfg.web.publicUrl)
+        assertEquals(emptyList(), cfg.web.corsOrigins)
+        assertEquals(AtlasConfig.DEFAULT_WORKER_THREADS, cfg.render.workerThreads)
+        assertEquals(AtlasConfig.DEFAULT_FLUSH_INTERVAL_SECONDS, cfg.render.flushIntervalSeconds)
+        assertEquals(AtlasConfig.DEFAULT_COMPACT_DEAD_RATIO, cfg.render.compactDeadRatio)
+        assertFalse(cfg.render.initialScanOnStart)
+        assertEquals(AtlasConfig.DEFAULT_PLAYER_UPDATE_INTERVAL_MS, cfg.live.playerUpdateIntervalMs)
+        assertEquals(WorldSettings.DEFAULT_NETHER_CEILING_Y, cfg.worldDefaults.netherCeilingY)
+        assertNull(cfg.worldDefaults.dimension)
+        assertFalse("broken" in cfg.worldOverrides)
+        val joined = warnings.joinToString("\n")
+        for (key in listOf(
+            "web.enabled", "web.port", "web.public-url", "web.cors-origins", "render.worker-threads",
+            "render.flush-interval-seconds", "render.compact-dead-ratio", "render.initial-scan-on-start",
+            "live.player-update-interval-ms", "worlds.default.nether-ceiling-y", "worlds.default.dimension", "worlds.broken",
+        )) {
+            assertTrue(key in joined, "missing warning for $key in:\n$joined")
+        }
+        assertTrue(warnings.none { it.endsWith("。") }, "warnings must not end with a full stop")
+    }
+
+    @Test
+    fun `world overrides inherit defaults`() {
+        val (cfg, warnings) = parse(
+            """
+            worlds:
+              default:
+                deep-caves: true
+                nether-ceiling-y: 110
+              world_nether:
+                display-name: "  下界  "
+                nether-ceiling-y: 100
+              Creative:
+                enabled: false
+              custom_end:
+                dimension: end
+                deep-caves: false
+              custom_auto:
+                dimension: auto
+            """,
+        )
+        assertEquals(emptyList(), warnings)
+        assertEquals(WorldSettings(true, null, null, true, 110), cfg.world("world"))
+        assertEquals(WorldSettings(true, "下界", null, true, 100), cfg.world("world_nether"))
+        assertFalse(cfg.world("Creative").enabled)
+        assertFalse(cfg.world("creative").enabled, "world lookup falls back to case-insensitive")
+        assertEquals(WorldSettings(true, null, Dimension.END, false, 110), cfg.world("custom_end"))
+        assertNull(cfg.world("custom_auto").dimension)
+    }
+
+    @Test
+    fun `default section ignores display-name`() {
+        val (cfg, _) = parse(
+            """
+            worlds:
+              default:
+                display-name: shared
+            """,
+        )
+        assertNull(cfg.world("world").displayName)
+    }
+
+    @Test
+    fun `missing files are dropped with warnings when checked`() {
+        val dir = Files.createTempDirectory("yuiatlas-config")
+        try {
+            dir.resolve("client.jar").writeText("jar")
+            dir.resolve("packs/present").createDirectories()
+            dir.resolve("web").createDirectories()
+            val (ok, okWarnings) = parse(
+                """
+                web:
+                  static-override-dir: web
+                resources:
+                  vanilla-jar: client.jar
+                  resource-packs: [ packs/present ]
+                """,
+                checkFiles = true,
+                folder = dir,
+            )
+            assertEquals(emptyList(), okWarnings)
+            assertEquals(dir.resolve("client.jar"), ok.resources.vanillaJar)
+            assertEquals(listOf(dir.resolve("packs/present")), ok.resources.resourcePacks)
+            assertEquals(dir.resolve("web"), ok.web.staticOverrideDir)
+
+            val (missing, warnings) = parse(
+                """
+                web:
+                  static-override-dir: nope
+                resources:
+                  vanilla-jar: absent.jar
+                  resource-packs: [ packs/present, gone.zip ]
+                """,
+                checkFiles = true,
+                folder = dir,
+            )
+            assertNull(missing.web.staticOverrideDir)
+            assertNull(missing.resources.vanillaJar)
+            assertEquals(listOf(dir.resolve("packs/present")), missing.resources.resourcePacks)
+            assertEquals(3, warnings.size, warnings.joinToString("\n"))
+
+            val (blank, blankWarnings) = parse("resources:\n  vanilla-jar: \"\"", checkFiles = true, folder = dir)
+            assertNull(blank.resources.vanillaJar)
+            assertEquals(emptyList(), blankWarnings)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `world ids are safe slugs`() {
+        assertEquals("world", AtlasPaths.worldId("world"))
+        assertEquals("world_nether", AtlasPaths.worldId("World_Nether"))
+        assertEquals("evil", AtlasPaths.worldId("../evil"))
+        assertEquals("a_b_c", AtlasPaths.worldId("a b/c"))
+        assertEquals("world", AtlasPaths.worldId(".."))
+        assertEquals("world", AtlasPaths.worldId("世界"))
+        assertEquals("con_", AtlasPaths.worldId("CON"))
+        assertEquals(AtlasPaths.MAX_ID_LENGTH, AtlasPaths.worldId("x".repeat(200)).length)
+        for (name in listOf("world", "../evil", "a b/c", "..", "世界", "CON", "x".repeat(200), "-_-")) {
+            assertTrue(AtlasPaths.isValidId(AtlasPaths.worldId(name)), name)
+        }
+    }
+
+    @Test
+    fun `colliding world names get unique ids`() {
+        val ids = AtlasPaths.uniqueIds(listOf("World", "world", "WORLD", "other", "x".repeat(60), "X".repeat(60)))
+        assertEquals("world", ids["World"])
+        assertEquals("world-2", ids["world"])
+        assertEquals("world-3", ids["WORLD"])
+        assertEquals("other", ids["other"])
+        val longIds = listOf(ids.getValue("x".repeat(60)), ids.getValue("X".repeat(60)))
+        assertEquals(2, longIds.toSet().size)
+        assertTrue(longIds.all { AtlasPaths.isValidId(it) })
+        assertEquals(ids.size, ids.values.toSet().size)
+    }
+
+    @Test
+    fun `store paths stay inside the maps folder`() {
+        val base = Path.of("/srv/data")
+        assertEquals(Path.of("/srv/data/maps/world.vmap"), AtlasPaths.storePath(base, "world"))
+        for (bad in listOf("../world", "a/b", "", "World", ".hidden", "con", "a".repeat(AtlasPaths.MAX_ID_LENGTH + 1))) {
+            assertFailsWith<IllegalArgumentException>(bad) { AtlasPaths.storePath(base, bad) }
+        }
+    }
+}

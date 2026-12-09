@@ -1,0 +1,76 @@
+package org.tsl.yuiatlas.plugin
+
+import org.bukkit.World
+import org.tsl.yuiatlas.core.extract.Dimension
+import org.tsl.yuiatlas.core.vmap.VmapStore
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.UUID
+
+/** Immutable copy of the Bukkit world facts the map needs; taken on a server thread, used anywhere. */
+data class PaperWorldInfo(
+    val uuid: UUID,
+    val name: String,
+    val environment: World.Environment,
+    val spawn: List<Double>,
+    val folder: Path,
+) {
+    companion object {
+        fun of(world: World): PaperWorldInfo {
+            val spawn = world.spawnLocation
+            return PaperWorldInfo(world.uid, world.name, world.environment, listOf(spawn.x, spawn.y, spawn.z), world.worldPath)
+        }
+    }
+}
+
+/** Worlds of one runtime generation plus the Bukkit-side lookups used by listeners and capture. */
+class PaperWorldSet(
+    val worlds: Map<String, AtlasWorld>,
+    /** Bukkit world uid -> map id, only for enabled worlds. */
+    val idByUuid: Map<UUID, String>,
+    val uuidById: Map<String, UUID>,
+) {
+    fun id(world: World): String? = idByUuid[world.uid]
+
+    companion object {
+        fun dimensionOf(env: World.Environment): Dimension = when (env) {
+            World.Environment.NETHER -> Dimension.NETHER
+            World.Environment.THE_END -> Dimension.END
+            else -> Dimension.OVERWORLD
+        }
+
+        /**
+         * Builds the enabled worlds. Ids are assigned over *all* worlds (stable even when one is
+         * disabled); each store lives at `<data>/maps/<id>.vmap`. Performs file-system IO, so call it
+         * off the server threads.
+         */
+        fun build(infos: List<PaperWorldInfo>, config: AtlasConfig, data: Path, warn: (String) -> Unit): PaperWorldSet {
+            val ids = AtlasPaths.uniqueIds(infos.map { it.name })
+            Files.createDirectories(AtlasPaths.mapsDir(data))
+            val worlds = LinkedHashMap<String, AtlasWorld>()
+            val byUuid = HashMap<UUID, String>()
+            val byId = HashMap<String, UUID>()
+            for (info in infos) {
+                val settings = config.world(info.name)
+                if (!settings.enabled) continue
+                val id = ids.getValue(info.name)
+                if (id != AtlasPaths.worldId(info.name)) warn("世界 ${info.name} 的地图编号与其他世界冲突，已改用 $id")
+                val dimension = settings.dimension ?: dimensionOf(info.environment)
+                val store = VmapStore(AtlasPaths.storePath(data, id), dimension)
+                worlds[id] = AtlasWorld(
+                    id = id,
+                    displayName = settings.displayName ?: info.name,
+                    dimension = dimension,
+                    spawn = info.spawn,
+                    folder = info.folder,
+                    store = store,
+                    deepCaves = settings.deepCaves,
+                    netherCeilingY = settings.netherCeilingY,
+                )
+                byUuid[info.uuid] = id
+                byId[id] = info.uuid
+            }
+            return PaperWorldSet(worlds, byUuid, byId)
+        }
+    }
+}

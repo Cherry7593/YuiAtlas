@@ -1,0 +1,58 @@
+# YuiAtlas 配置
+# 修改后执行 /yuiatlas reload 生效，无需重启服务器
+
+web:
+  # 关闭后只在后台更新地图数据，不开放网页
+  enabled: true
+  # 监听地址：0.0.0.0 对外开放；只走反向代理时可改为 127.0.0.1
+  bind: 0.0.0.0
+  port: 8125
+  # 玩家在浏览器中访问地图的地址，例如 https://map.example.com；/yuiatlas link 依赖此项
+  public-url: ''
+  # 允许跨域访问的来源；'*' 表示任意来源，[] 表示只允许同源
+  cors-origins: ['*']
+  # 接口访问令牌；留空表示地图公开访问
+  api-token: ''
+  # 自定义前端目录，相对插件数据目录；留空使用内置前端
+  static-override-dir: ''
+
+render:
+  # 后台渲染线程数
+  worker-threads: 2
+  # 脏区块合并写盘间隔，单位秒
+  flush-interval-seconds: 5
+  # 地图归档中废弃数据占比超过该值时自动整理，范围 0~1，填 1 表示关闭自动整理
+  compact-dead-ratio: 0.35
+  # 服务器启动时自动后台扫描全部已启用的世界
+  initial-scan-on-start: false
+
+resources:
+  # 原版客户端 jar，相对插件数据目录；方块模型和贴图从这里读取，插件不附带任何原版素材
+  vanilla-jar: ''
+  # 额外资源包，相对插件数据目录，靠后的覆盖靠前的
+  resource-packs: []
+
+live:
+  # 网页上玩家位置的刷新间隔，单位毫秒
+  player-update-interval-ms: 1000
+  # 不显示旁观模式的玩家
+  hide-spectators: true
+  # 不显示被隐身插件隐藏的玩家
+  hide-vanished: true
+
+# 世界设置；default 对所有世界生效，按世界名单独覆盖
+worlds:
+  default:
+    enabled: true
+    # 维度：auto 跟随世界类型，也可填 overworld、nether、end
+    dimension: auto
+    # 保留深层洞穴，开启后地图文件会明显变大
+    deep-caves: false
+    # 下界顶部裁切高度，高于此值的方块不渲染，用来露出基岩顶下方的地形
+    nether-ceiling-y: 120
+  world:
+    display-name: "主世界"
+  world_nether:
+    display-name: "下界"
+  world_the_end:
+    display-name: "末地"

@@ -1,0 +1,150 @@
+package org.tsl.yuiatlas.plugin
+
+import java.util.UUID
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+
+class LiveRoundsTest {
+    private class Gen(val name: String)
+
+    private data class Published(val gen: Gen, val worlds: List<LiveWorldState>, val players: List<LivePlayer>)
+
+    private val out = ArrayList<Published>()
+    private val sink: (Gen, List<LiveWorldState>, List<LivePlayer>) -> Unit = { g, w, p -> out += Published(g, w, p) }
+
+    private val alice = UUID(1, 1)
+    private val bob = UUID(2, 2)
+    private val world = listOf(LiveWorldState("overworld", 1000, raining = false, thundering = false))
+    private val stale = 1_000_000_000L
+
+    private fun player(uuid: UUID, x: Double = 0.0, world: String = "overworld") =
+        LivePlayer(uuid.toString(), "p$x", world, x, 64.0, 0.0, 0f, 0f)
+
+    @Test
+    fun `round completes only after every participant and the seal`() {
+        val rounds = LiveRounds<Gen>()
+        val gen = Gen("g1")
+        val round = rounds.begin(gen, world, listOf(alice, bob), 0, stale).round!!
+        assertFalse(round.report(alice, player(alice, 1.0)))
+        assertFalse(round.seal())
+        assertTrue(round.report(bob, null), "the last report completes the round") // hidden / retired
+        assertFalse(round.report(bob, player(bob)), "duplicate reports are ignored")
+
+        assertTrue(rounds.publish(round, sink))
+        val p = out.single()
+        assertSame(gen, p.gen)
+        assertEquals(world, p.worlds)
+        assertEquals(listOf(player(alice, 1.0)), p.players)
+    }
+
+    @Test
+    fun `empty round completes on seal`() {
+        val rounds = LiveRounds<Gen>()
+        val round = rounds.begin(Gen("g"), world, emptyList(), 0, stale).round!!
+        assertTrue(round.seal())
+        assertTrue(rounds.publish(round, sink))
+        assertEquals(emptyList(), out.single().players)
+    }
+
+    @Test
+    fun `only one round per generation is in flight until it goes stale`() {
+        val rounds = LiveRounds<Gen>()
+        val gen = Gen("g")
+        val first = rounds.begin(gen, world, listOf(alice, bob), 0, stale).round!!
+        first.seal()
+        first.report(alice, player(alice, 5.0))
+
+        val blocked = rounds.begin(gen, world, listOf(alice), stale - 1, stale)
+        assertNull(blocked.round)
+        assertNull(blocked.expired)
+
+        val next = rounds.begin(gen, world, listOf(alice), stale, stale)
+        assertNotNull(next.round)
+        val expired = assertNotNull(next.expired)
+        assertSame(first, expired)
+        assertFalse(first.report(bob, player(bob)), "an expired round accepts no more results")
+        assertTrue(rounds.publish(expired, sink))
+        assertEquals(listOf(player(alice, 5.0)), out.single().players, "stale round is published with what it has")
+    }
+
+    @Test
+    fun `a new generation supersedes the in-flight round of the old one`() {
+        val rounds = LiveRounds<Gen>()
+        val old = Gen("old")
+        val new = Gen("new")
+        val oldRound = rounds.begin(old, world, listOf(alice), 0, stale).round!!
+        oldRound.seal()
+
+        val begun = rounds.begin(new, world, listOf(alice), 1, stale)
+        assertSame(oldRound, begun.expired)
+        val newRound = begun.round!!
+        assertSame(new, newRound.gen)
+        newRound.report(alice, player(alice, 9.0))
+        assertTrue(newRound.seal())
+        assertTrue(rounds.publish(newRound, sink))
+        // The old round arrives late: rejected because a newer round was already published.
+        assertFalse(rounds.publish(oldRound, sink))
+        assertEquals(listOf(new), out.map { it.gen })
+    }
+
+    @Test
+    fun `older round never overwrites a newer published one`() {
+        val rounds = LiveRounds<Gen>()
+        val gen = Gen("g")
+        val r1 = rounds.begin(gen, world, emptyList(), 0, stale).round!!
+        r1.seal()
+        val r2 = rounds.begin(gen, world, emptyList(), 1, stale).round!!
+        r2.seal()
+        assertTrue(rounds.publish(r2, sink))
+        assertFalse(rounds.publish(r1, sink))
+        assertEquals(1, out.size)
+    }
+
+    @Test
+    fun `player who quit mid-round is not resurrected by that round`() {
+        val rounds = LiveRounds<Gen>()
+        val gen = Gen("g")
+        val r1 = rounds.begin(gen, world, listOf(alice, bob), 0, stale).round!!
+        r1.report(alice, player(alice, 1.0))
+        r1.report(bob, player(bob, 2.0))
+        r1.seal()
+        rounds.publish(r1, sink)
+        assertEquals(2, out.last().players.size)
+
+        val r2 = rounds.begin(gen, world, listOf(alice, bob), 1, stale).round!!
+        r2.report(alice, player(alice, 3.0)) // captured before alice quit
+        assertTrue(rounds.quit(alice, sink), "quit removes alice from the published list at once")
+        assertEquals(listOf(player(bob, 2.0)), out.last().players)
+        r2.report(bob, player(bob, 4.0))
+        r2.seal()
+        rounds.publish(r2, sink)
+        assertEquals(listOf(player(bob, 4.0)), out.last().players)
+
+        // Alice rejoins: later rounds show her again.
+        val r3 = rounds.begin(gen, world, listOf(alice), 2, stale).round!!
+        r3.report(alice, player(alice, 7.0))
+        r3.seal()
+        rounds.publish(r3, sink)
+        assertEquals(listOf(player(alice, 7.0)), out.last().players)
+    }
+
+    @Test
+    fun `hide-vanished conceals every vanish signal`() {
+        assertFalse(LiveVisibility.concealed(vanishedMetadata = false, visibleByDefault = true, invisible = false))
+        assertTrue(LiveVisibility.concealed(vanishedMetadata = true, visibleByDefault = true, invisible = false))
+        assertTrue(LiveVisibility.concealed(vanishedMetadata = false, visibleByDefault = false, invisible = false))
+        assertTrue(LiveVisibility.concealed(vanishedMetadata = false, visibleByDefault = true, invisible = true))
+    }
+
+    @Test
+    fun `quit of a player that is not shown publishes nothing`() {
+        val rounds = LiveRounds<Gen>()
+        assertFalse(rounds.quit(alice, sink))
+        assertTrue(out.isEmpty())
+    }
+}

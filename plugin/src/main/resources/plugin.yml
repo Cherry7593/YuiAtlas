@@ -2,6 +2,25 @@ name: YuiAtlas
 version: ${version}
 main: org.tsl.yuiatlas.plugin.YuiAtlasPlugin
 api-version: "26.2"
+load: POSTWORLD
 folia-supported: true
 author: Chryui
 description: Lightweight, high-definition 3D voxel web map for Minecraft servers.
+
+commands:
+  yuiatlas:
+    description: YuiAtlas 3D 网页地图
+    usage: /yuiatlas <link|status|render|marker|compact|reload>
+    aliases: [atlas]
+    permission: yuiatlas.use
+    permission-message: 你没有权限执行该操作
+
+permissions:
+  yuiatlas.use:
+    description: 使用 /yuiatlas 查看帮助与获取地图链接
+    default: true
+  yuiatlas.admin:
+    description: YuiAtlas 全部管理权限
+    default: op
+    children:
+      yuiatlas.use: true

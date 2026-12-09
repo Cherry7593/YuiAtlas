@@ -9,9 +9,16 @@ Lightweight, high-definition 3D voxel web map for Minecraft (Paper / Folia).
 ## Modules
 - `docs/vmap-spec-v1.md` — Open binary container specification (64×64 superchunks, Zstd, LOD0–LOD4)
 - `core/` — Pure JVM `.vmap` codec, Anvil MCA reader, surface voxel extractor, LOD builder & vanilla resource baker
-- `plugin/` — Paper/Folia single-Jar plugin (WIP, M2)
+- `plugin/` — Paper/Folia 26.2+ server, background map pipeline and embedded status page (M2a)
+- [`docs/http-api-v1.md`](docs/http-api-v1.md) — HTTP Range, baked resources, diagnostics and live WebSocket contract
 - `web/` — Framework-free WebGPU/WebGL2 streaming renderer (WIP, M2–M3)
 - `addons/rust/` — Optional offline scanner CLI & external worker (WIP, M4)
+
+## Plugin quick start
+
+Build with JDK 25 and use `plugin/build/libs/YuiAtlas-0.1.0-SNAPSHOT.jar` (not the `-plain.jar`). The embedded server listens on `0.0.0.0:8125` by default. Start a full map with `/yuiatlas render all`; startup scans are opt-in. Supply your own client jar in `resources.vanilla-jar` and use `/yuiatlas reload` to bake models. Without it the map API continues to work with an empty baked resource set.
+
+Set `web.public-url` for clickable in-game links. **Map bytes, markers and visible player positions are public**; `web.api-token` protects only `/api/v1/status`. For private maps or TLS, restrict the bind address and put authentication on the reverse proxy. The M2a home page shows world and player status; 3D rendering belongs to M2b.
 
 ## Core example
 
