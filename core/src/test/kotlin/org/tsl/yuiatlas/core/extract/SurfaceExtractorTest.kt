@@ -1,0 +1,325 @@
+package org.tsl.yuiatlas.core.extract
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class SurfaceExtractorTest {
+
+    private val stone = "minecraft:stone"
+    private val air = "minecraft:air"
+    private val water = "minecraft:water[level=0]"
+    private val netherrack = "minecraft:netherrack"
+    private val bedrock = "minecraft:bedrock"
+    private val endStone = "minecraft:end_stone"
+
+    /** Chunks `cx in xs, cz in zs` whose block at world (x, y, z) is [block]. */
+    private fun world(
+        xs: IntRange,
+        zs: IntRange,
+        sections: IntRange,
+        biome: String? = null,
+        blockLight: NibbleArray? = null,
+        skyLight: NibbleArray? = null,
+        block: (x: Int, y: Int, z: Int) -> String,
+    ): Map<Pair<Int, Int>, ChunkData> {
+        val out = LinkedHashMap<Pair<Int, Int>, ChunkData>()
+        for (cz in zs) for (cx in xs) {
+            val secs = sections.map { sy ->
+                ChunkSection.of(sy, biome, blockLight, skyLight) { lx, ly, lz -> block(cx * 16 + lx, sy * 16 + ly, cz * 16 + lz) }
+            }
+            out[cx to cz] = ChunkData(cx, cz, secs, status = "minecraft:full")
+        }
+        return out
+    }
+
+    /** The superchunk's 4×4 chunks plus the 1-chunk ring. */
+    private fun ringRange(sc: Int) = (sc * 4 - 1)..(sc * 4 + 4)
+
+    private data class Block(val x: Int, val y: Int, val z: Int, val state: String, val light: Int, val biome: String)
+
+    /** Flattens sections to world-space blocks and checks structural invariants of the output. */
+    private fun blocks(data: SuperChunkData): List<Block> {
+        val out = ArrayList<Block>()
+        val keys = HashSet<Triple<Int, Int, Int>>()
+        for (s in data.sections) {
+            assertTrue(s.localCx in 0..3 && s.localCz in 0..3)
+            assertTrue(keys.add(Triple(s.localCx, s.localCz, s.sectionY)), "duplicate section")
+            assertTrue(s.positions.isNotEmpty(), "empty sections must be omitted")
+            assertEquals(s.positions.size, s.states.size)
+            assertEquals(s.positions.size, s.lights.size)
+            assertEquals(64, s.biomes.size, "biomes are a 4x4x4 grid per section, not per voxel")
+            for (i in 1 until s.positions.size) assertTrue(s.positions[i] > s.positions[i - 1], "positions strictly increasing")
+            for (i in s.positions.indices) {
+                val p = s.positions[i]
+                assertTrue(p in 0 until 4096)
+                out += Block(
+                    data.scX * 64 + s.localCx * 16 + (p and 15),
+                    s.sectionY * 16 + (p shr 8),
+                    data.scZ * 64 + s.localCz * 16 + ((p shr 4) and 15),
+                    s.states[i], s.lights[i].toInt() and 0xFF,
+                    s.biomes[(((p shr 8) shr 2) * 4 + (((p shr 4) and 15) shr 2)) * 4 + ((p and 15) shr 2)],
+                )
+            }
+        }
+        return out
+    }
+
+    /** `lods` always holds the fixed levels 1..4; level 0 is [SuperChunkData.sections]. */
+    private fun lod(data: SuperChunkData, level: Int): LodGrid {
+        assertEquals(listOf(1, 2, 3, 4), ExtractConfig.LOD_LEVELS.toList())
+        return data.lods[level - 1]
+    }
+
+    // ---- overworld ----------------------------------------------------------------------------
+
+    @Test
+    fun `flat world keeps only the top layer when the ring is supplied`() {
+        val chunks = world(ringRange(0), ringRange(0), 0..4, biome = "minecraft:forest", blockLight = NibbleArray.constant(9)) { _, y, _ ->
+            if (y <= 63) stone else air
+        }
+        val data = SurfaceExtractor().extract(0, 0, chunks)
+        val b = blocks(data)
+        assertEquals(4096, b.size)
+        assertTrue(b.all { it.y == 63 && it.state == stone && it.biome == "minecraft:forest" })
+        assertTrue(b.all { it.light == 0xF9 }, "sky 15 (default) | block 9")
+        assertEquals(16, data.sections.size)
+        assertTrue(data.sections.all { it.sectionY == 3 && it.positions.size == 256 })
+        assertEquals(
+            listOf(0 to 0, 1 to 0, 2 to 0, 3 to 0, 0 to 1),
+            data.sections.take(5).map { it.localCx to it.localCz },
+            "z-major chunk order",
+        )
+
+        assertEquals(listOf(1024, 256, 64, 16), data.lods.map { it.heights.size })
+        for (g in data.lods) {
+            assertTrue(g.heights.all { it == 63 })
+            assertTrue(g.states.all { it == stone })
+            assertTrue(g.biomes.all { it == "minecraft:forest" })
+            assertTrue(g.lights.all { (it.toInt() and 0xFF) == 0xF9 })
+        }
+    }
+
+    @Test
+    fun `missing neighbour chunks follow the configured policy`() {
+        val inner = world(0..3, 0..3, 0..4) { _, y, _ -> if (y <= 63) stone else air }
+        val open = blocks(SurfaceExtractor().extract(0, 0, inner))
+        // 252 perimeter columns expose 28 extra side blocks (35..62, depthBelowSurface=28) toward unloaded chunks.
+        assertEquals(4096 + 252 * 28, open.size)
+        assertTrue(open.filter { it.y < 63 }.all { it.y >= 35 && ( it.x == 0 || it.x == 63 || it.z == 0 || it.z == 63) })
+
+        val closed = blocks(SurfaceExtractor(ExtractConfig(missingChunkIsAir = false)).extract(0, 0, inner))
+        assertEquals(4096, closed.size)
+    }
+
+    @Test
+    fun `adjacent superchunks join without seams or duplicates`() {
+        // Step at the superchunk border x = 64: west plateau at y=10, east plateau at y=20.
+        val chunks = world(-1..8, -1..4, 0..1) { x, y, _ -> if (y <= (if (x < 64) 10 else 20)) stone else air }
+        val extractor = SurfaceExtractor()
+        val west = blocks(extractor.extract(0, 0, chunks))
+        val east = blocks(extractor.extract(1, 0, chunks))
+
+        assertEquals(4096, west.size, "west side of the cliff is hidden by the east plateau")
+        assertTrue(west.all { it.y == 10 && it.x in 0..63 })
+
+        val wall = east.filter { it.y < 20 }
+        assertEquals(9 * 64, wall.size, "cliff face y=11..19 emitted once, by the owning superchunk")
+        assertTrue(wall.all { it.x == 64 && it.y in 11..19 })
+        assertEquals(4096 + 9 * 64, east.size)
+
+        val all = (west + east).map { Triple(it.x, it.y, it.z) }
+        assertEquals(all.size, all.toSet().size)
+    }
+
+    @Test
+    fun `water hides its interior but keeps the seabed`() {
+        val chunks = world(ringRange(0), ringRange(0), 0..4) { _, y, _ ->
+            when {
+                y <= 40 -> stone
+                y <= 62 -> water
+                else -> air
+            }
+        }
+        val data = SurfaceExtractor().extract(0, 0, chunks)
+        val b = blocks(data)
+        assertEquals(2 * 4096, b.size)
+        assertEquals(setOf(40 to stone, 62 to water), b.map { it.y to it.state }.toSet())
+        assertTrue(lod(data, 1).heights.all { it == 62 })
+        assertTrue(lod(data, 1).states.all { it == water })
+    }
+
+    @Test
+    fun `lod cells pick the highest column at each level`() {
+        val chunks = world(ringRange(0), ringRange(0), 0..5) { x, y, z ->
+            val h = if (x == 5 && z == 9) 80 else 63
+            if (y <= h) stone else air
+        }
+        val data = SurfaceExtractor().extract(0, 0, chunks)
+        val l1 = lod(data, 1) // 2-block cells, 32×32
+        assertEquals(80, l1.heights[(9 / 2) * 32 + 5 / 2])
+        assertEquals(63, l1.heights[(9 / 2) * 32 + 6 / 2])
+        val l2 = lod(data, 2) // 4-block cells, 16×16
+        assertEquals(80, l2.heights[(9 / 4) * 16 + 5 / 4])
+        assertEquals(255, l2.heights.count { it == 63 })
+        // flat layer minus the tower's covered y=63 block, plus the tower's exposed blocks y=64..80
+        assertEquals(4096 - 1 + 17, blocks(data).size)
+
+        assertEquals(listOf(1024, 256, 64, 16), data.lods.map { it.heights.size })
+    }
+
+    @Test
+    fun `empty superchunk yields no sections and empty lod cells`() {
+        val data = SurfaceExtractor().extract(5, -3, emptyMap())
+        assertEquals(5, data.scX)
+        assertEquals(-3, data.scZ)
+        assertTrue(data.sections.isEmpty())
+        for (g in data.lods) {
+            assertTrue(g.heights.all { it == 0 })
+            assertTrue(g.states.all { it == air })
+            assertTrue(g.biomes.all { it == "minecraft:plains" })
+            assertTrue(g.lights.all { it.toInt() == 0 })
+        }
+    }
+
+    // ---- nether -------------------------------------------------------------------------------
+
+    /** Floor 0..31, open cave 32..111, ceiling 112..122, bedrock roof 123..127; one solid pillar at (20, 20). */
+    private fun netherWorld() = world(ringRange(0), ringRange(0), 0..7) { x, y, z ->
+        when {
+            y >= 123 -> bedrock
+            x == 20 && z == 20 -> netherrack
+            y <= 31 || y >= 112 -> netherrack
+            else -> air
+        }
+    }
+
+    @Test
+    fun `nether only considers blocks below the ceiling cut`() {
+        val config = ExtractConfig(dimension = Dimension.NETHER)
+        assertEquals(120, config.ceilingCutY)
+        val data = SurfaceExtractor(config).extract(0, 0, netherWorld())
+        val b = blocks(data)
+
+        assertTrue(b.none { it.state == bedrock }, "bedrock roof is cut away")
+        assertTrue(b.all { it.y < 120 })
+        assertTrue(b.all { (it.light shr 4) == 0 }, "no sky light in the Nether")
+        val flat = b.filterNot { it.x == 20 && it.z == 20 }
+        assertEquals(setOf(31, 112, 119), flat.map { it.y }.toSet(), "Nether cave floor is not clipped by the Overworld depth limit")
+        assertEquals(4095 * 3, flat.size)
+        val pillar = b.filter { it.x == 20 && it.z == 20 }
+        assertEquals((32..111).toList() + 119, pillar.map { it.y }.sorted())
+        assertTrue(lod(data, 1).heights.all { it == 119 })
+        assertTrue(lod(data, 1).states.all { it == netherrack })
+    }
+
+    /** Bedrock at y=127 only, ground up to y=59, a 5×5 brick building from y=60 to 63. */
+    private fun roofedWorld() = world(ringRange(0), ringRange(0), 0..7) { x, y, z ->
+        when {
+            y == 127 -> bedrock
+            y <= 59 -> netherrack
+            y in 60..63 && x in 10..14 && z in 10..14 -> "minecraft:bricks"
+            else -> air
+        }
+    }
+
+    @Test
+    fun `nether maps the y60 building and never the y127 bedrock`() {
+        val data = SurfaceExtractor(ExtractConfig(dimension = Dimension.NETHER)).extract(0, 0, roofedWorld())
+        val b = blocks(data)
+        assertTrue(b.none { it.state == bedrock || it.y >= 120 })
+        assertEquals(4071, b.count { it.y == 59 && it.state == netherrack })
+        assertEquals(25, b.count { it.y == 63 && it.state == "minecraft:bricks" })
+        assertEquals(16 * 3, b.count { it.y in 60..62 && it.state == "minecraft:bricks" }, "only the building shell")
+        assertEquals(4071 + 25 + 48, b.size)
+        assertEquals(63, lod(data, 1).heights[(12 / 2) * 32 + 12 / 2])
+        assertEquals(59, lod(data, 1).heights[0])
+    }
+
+    @Test
+    fun `overworld on the same data keeps the y127 bedrock as the surface`() {
+        val data = SurfaceExtractor().extract(0, 0, roofedWorld())
+        val b = blocks(data)
+        assertTrue(b.all { it.y == 127 && it.state == bedrock })
+        assertEquals(4096, b.size)
+    }
+
+    // ---- config / culling / light ----------------------------------------------------------------
+
+    @Test
+    fun `defaults follow the agreed contract`() {
+        val c = ExtractConfig()
+        assertEquals(28, c.depthBelowSurface)
+        assertEquals(false, c.includeDeepCaves)
+        assertEquals(120, c.ceilingCutY)
+    }
+
+    /** Solid stone up to y=63 with a closed 11³ air cavity at x,z 10..20, y in [cavityY]. */
+    private fun cavityWorld(cavityY: IntRange) = world(ringRange(0), ringRange(0), 0..4) { x, y, z ->
+        when {
+            y > 63 -> air
+            x in 10..20 && z in 10..20 && y in cavityY -> air
+            else -> stone
+        }
+    }
+
+    @Test
+    fun `deep caves are dropped by default and kept on request`() {
+        val deep = cavityWorld(20..30)
+        assertEquals(4096, blocks(SurfaceExtractor().extract(0, 0, deep)).size)
+        assertEquals(4096 + 6 * 121, blocks(SurfaceExtractor(ExtractConfig(includeDeepCaves = true)).extract(0, 0, deep)).size)
+        // Cavity walls within 28 blocks of the surface (y >= 35) are kept by default.
+        assertEquals(4096 + 6 * 121, blocks(SurfaceExtractor().extract(0, 0, cavityWorld(40..50))).size)
+    }
+
+    @Test
+    fun `shaped blocks of the same id do not hide each other`() {
+        val slab = "minecraft:oak_slab[type=bottom,waterlogged=false]"
+        val chunks = world(ringRange(0), ringRange(0), 0..4) { _, y, _ ->
+            when {
+                y <= 59 -> stone
+                y <= 62 -> slab
+                else -> air
+            }
+        }
+        val b = blocks(SurfaceExtractor().extract(0, 0, chunks))
+        assertEquals(3 * 4096, b.count { it.state == slab })
+    }
+
+    @Test
+    fun `light is taken from the voxel itself`() {
+        // Local y=0 of every section is block-lit (15), everything else 0.
+        val raw = ByteArray(2048) { if (it < 128) 0xFF.toByte() else 0 }
+        val chunks = world(ringRange(0), ringRange(0), 0..1, blockLight = NibbleArray.of(raw)) { _, y, _ -> if (y <= 15) stone else air }
+        val b = blocks(SurfaceExtractor().extract(0, 0, chunks))
+        assertEquals(4096, b.size)
+        assertTrue(b.all { it.y == 15 && it.light == 0xF0 }, "sky 15 (default) | own block light 0; the lit air above is ignored")
+    }
+
+    @Test
+    fun `each section carries exactly 64 biome cells`() {
+        val chunks = world(ringRange(0), ringRange(0), 0..4, biome = "minecraft:desert") { _, y, _ -> if (y <= 63) stone else air }
+        val data = SurfaceExtractor().extract(0, 0, chunks)
+        assertTrue(data.sections.isNotEmpty())
+        assertTrue(data.sections.all { it.biomes.size == 64 && it.biomes.all { b -> b == "minecraft:desert" } })
+    }
+
+    // ---- end ----------------------------------------------------------------------------------
+
+    @Test
+    fun `end keeps floating island undersides and sides`() {
+        val chunks = world(ringRange(0), ringRange(0), 0..4) { x, y, z ->
+            if (x in 16..47 && z in 16..47 && y in 50..60) endStone else air
+        }
+        val config = ExtractConfig(dimension = Dimension.END)
+        val data = SurfaceExtractor(config).extract(0, 0, chunks)
+        val b = blocks(data)
+        assertEquals(1024, b.count { it.y == 60 })
+        assertEquals(1024, b.count { it.y == 50 })
+        assertEquals(124 * 9, b.count { it.y in 51..59 })
+        assertEquals(1024 * 2 + 124 * 9, b.size)
+        val l1 = lod(data, 1)
+        assertEquals(256, l1.heights.count { it == 60 })
+        assertEquals(1024 - 256, l1.states.count { it == air }, "void cells stay empty")
+    }
+}
