@@ -11,7 +11,7 @@ export interface LayerBuffer {
   quads: number;
   /** One run per texture page in use (never one per alternating quad). */
   runs: Run[];
-  sort?: (forward: Vec3) => void;
+  sort?: (forward: Vec3, budget?: { left: number }) => void;
 }
 export interface ChunkBuffer {
   /** Unique per upload: identifies this exact geometry (shadow cache signatures). */
@@ -133,6 +133,7 @@ export class Geometry {
     gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynamic ?? this.shared);
+    if (dynamic) gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, n * 24, gl.DYNAMIC_DRAW);
     bindVertexLayout(gl);
     gl.bindVertexArray(null);
     const layer: LayerBuffer = { vao, vertices, indices: dynamic, quads: n, runs };
@@ -184,34 +185,78 @@ export function quadCenters(data: Uint8Array, n: number): Float32Array {
 }
 
 /**
- * Back-to-front sorter for one translucent layer. Quads are sorted by view depth, then stably bucketed by
- * texture page, so the layer always draws with at most one run per page (normally exactly one): thousands of
- * alternating water / glass quads never turn into thousands of draw calls.
+ * Back-to-front sorter for one translucent layer. Uses an O(n) 512-bucket counting sort (zero JS
+ * comparator callbacks, zero per-sort heap allocations), quantizes rotation by ~7.2° (dot ≥ 0.992),
+ * updates the GPU index buffer in place via `bufferSubData`, and supports a per-frame re-sort budget
+ * so rotating the camera stays as smooth as panning.
  */
-export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[]): (forward: Vec3) => void {
+const SORT_BUCKETS = 512;
+const SORT_COS_THRESHOLD = 0.992; // ~7.2 degrees
+
+export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[]): (forward: Vec3, budget?: { left: number }) => void {
   const n = pages.length;
   const centers = quadCenters(data, n);
   const depths = new Float32Array(n);
+  const bucketOf = new Uint16Array(n);
+  const counts = new Uint32Array(SORT_BUCKETS);
   const order = new Uint32Array(n), elements = new Uint32Array(n * 6);
   runs.sort((a, b) => a.page - b.page);
   const cursor = new Uint32Array(runs[runs.length - 1]!.page + 1);
   let first = 0;
   for (const run of runs) { run.first = first; first += run.count; }
-  for (let i = 0; i < n; i++) order[i] = i;
-  let direction = -1;
-  return (f) => {
+  let hasSorted = false;
+  let lastFx = 0, lastFy = 0, lastFz = 0;
+  return (f, budget) => {
     // Translation does not change relative view depths. Re-sort only after a noticeable rotation.
-    const key = (Math.round(f[0] * 64) + 64) * 129 ** 2 + (Math.round(f[1] * 64) + 64) * 129 + Math.round(f[2] * 64) + 64;
-    if (key === direction) return;
-    direction = key;
-    for (let i = 0; i < n; i++) depths[i] = centers[i * 3]! * f[0] + centers[i * 3 + 1]! * f[1] + centers[i * 3 + 2]! * f[2];
-    order.sort((a, b) => depths[b]! - depths[a]! || a - b);
+    if (hasSorted) {
+      if (f[0] * lastFx + f[1] * lastFy + f[2] * lastFz >= SORT_COS_THRESHOLD) return;
+      if (budget) {
+        if (budget.left <= 0) return;
+        budget.left--;
+      }
+    }
+    hasSorted = true;
+    lastFx = f[0]; lastFy = f[1]; lastFz = f[2];
+    let minD = Infinity, maxD = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const d = centers[i * 3]! * f[0] + centers[i * 3 + 1]! * f[1] + centers[i * 3 + 2]! * f[2];
+      depths[i] = d;
+      if (d < minD) minD = d;
+      if (d > maxD) maxD = d;
+    }
+    const span = maxD - minD;
+    if (span <= 1e-5) {
+      for (let i = 0; i < n; i++) order[i] = i;
+    } else {
+      counts.fill(0);
+      const inv = (SORT_BUCKETS - 1) / span;
+      for (let i = 0; i < n; i++) {
+        // Map farthest (maxD) -> bucket 0, nearest (minD) -> bucket 511 for back-to-front draw order.
+        const b = ((maxD - depths[i]!) * inv) | 0;
+        const clamped = b < 0 ? 0 : b >= SORT_BUCKETS ? SORT_BUCKETS - 1 : b;
+        bucketOf[i] = clamped;
+        counts[clamped] = counts[clamped]! + 1;
+      }
+      let offset = 0;
+      for (let b = 0; b < SORT_BUCKETS; b++) {
+        const c = counts[b]!;
+        counts[b] = offset;
+        offset += c;
+      }
+      for (let i = 0; i < n; i++) {
+        const b = bucketOf[i]!;
+        const dst = counts[b]!;
+        counts[b] = dst + 1;
+        order[dst] = i;
+      }
+    }
     for (const run of runs) cursor[run.page] = run.first;
     for (let i = 0; i < n; i++) {
       const q = order[i]!, s = pages[q]!;
       indices(elements, cursor[s]!++ * 6, q);
     }
     gl.bindVertexArray(vao);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.DYNAMIC_DRAW);
+    if (typeof gl.bufferSubData === 'function') gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, elements);
+    else gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.DYNAMIC_DRAW);
   };
 }

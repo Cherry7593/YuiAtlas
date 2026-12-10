@@ -136,14 +136,14 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
 
     /** Draws one layer of a chunk list. `textured` false (solid shadow casters) = one call per chunk, no binding. */
     const pass = (p: typeof main, list: readonly ChunkBuffer[], layer: number, ox: number, oy: number, oz: number,
-      f: Vec3 | null, textured: boolean, shadowPass: boolean) => {
+      f: Vec3 | null, textured: boolean, shadowPass: boolean, sortBudget?: { left: number }) => {
       gl.uniform1i(p.u('uPass'), layer);
       const uOffset = p.u('uOffset'), uScale = p.u('uUnitScale');
       let bound = -1, scale = -1;
       for (const c of list) {
         const l: LayerBuffer | null | undefined = c.layers[layer];
         if (!l) continue;
-        if (f) l.sort?.(f);
+        if (f) l.sort?.(f, sortBudget);
         if (c.unitScale !== scale) { gl.uniform1f(uScale, c.unitScale); scale = c.unitScale; }
         gl.bindVertexArray(l.vao);
         gl.uniform3f(uOffset, c.x - ox, c.yBase - oy, c.z - oz);
@@ -321,19 +321,25 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
+      // Cap per-frame translucent re-sorts while rotating so spinning stays as smooth as panning.
+      const sortBudget = { left: 3 };
       if (macros.length) {
         sortBackToFront(macros);
         if (transparent.length) {
           gl.uniform1f(main.u('uMacro'), 1);
           gl.enable(gl.POLYGON_OFFSET_FILL);
           gl.polygonOffset(MACRO_POLYGON_OFFSET[0], MACRO_POLYGON_OFFSET[1]);
-          pass(main, transparent, 2, e[0], e[1], e[2], f, true, false);
+          pass(main, transparent, 2, e[0], e[1], e[2], f, true, false, sortBudget);
           gl.disable(gl.POLYGON_OFFSET_FILL);
           gl.uniform1f(main.u('uMacro'), 0);
         }
       }
       sortBackToFront(viewed);
-      if (transparent.length) pass(main, transparent, 2, e[0], e[1], e[2], f, true, false);
+      // Sort nearest-first within the budget so foreground water/glass refreshes first during fast spins.
+      for (let i = transparent.length - 1; i >= 0 && sortBudget.left > 0; i--) {
+        transparent[i]!.layers[2]?.sort?.(f, sortBudget);
+      }
+      if (transparent.length) pass(main, transparent, 2, e[0], e[1], e[2], f, true, false, { left: 0 });
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       gl.bindVertexArray(null);

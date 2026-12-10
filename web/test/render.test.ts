@@ -206,4 +206,28 @@ describe('renderer frame costs', () => {
     r.draw(camera, noon, visible);
     expect(r.stats.shadowDrawCalls).toBe(8);
   });
+
+  it('skips small-angle translucent re-sorts and respects the per-frame rotation sort budget', () => {
+    const fake = fakeGl();
+    const m = allocateMaterials(fake.gl, pack());
+    const layers = [WATER, ICE].map(id => m.resources.layerIds.indexOf(id));
+    const chunk = new Geometry(fake.gl).upload(translucentMesh(layers, 200), m);
+    const l = chunk.layers[2]!;
+    fake.reset();
+    // First sort always runs even when budget.left === 0
+    l.sort!([0, -0.7071, -0.7071], { left: 0 });
+    const afterFirst = fake.count('bufferData') + fake.count('bufferSubData');
+    expect(afterFirst).toBe(1);
+    // Tiny ~2° rotation stays under threshold: zero GPU upload
+    l.sort!([0.03, -0.7068, -0.7068], { left: 3 });
+    expect(fake.count('bufferData') + fake.count('bufferSubData')).toBe(1);
+    // Large rotation with exhausted budget defers cleanly
+    l.sort!([0.7071, -0.7071, 0], { left: 0 });
+    expect(fake.count('bufferData') + fake.count('bufferSubData')).toBe(1);
+    // Large rotation with budget consumes exactly 1 slot and uploads once
+    const budget = { left: 2 };
+    l.sort!([0.7071, -0.7071, 0], budget);
+    expect(budget.left).toBe(1);
+    expect(fake.count('bufferData') + fake.count('bufferSubData')).toBe(2);
+  });
 });
