@@ -1,9 +1,15 @@
 package org.tsl.yuiatlas.plugin
 
+import org.tsl.yuiatlas.core.vmap.ShardMeta
+import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
 import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
+import org.tsl.yuiatlas.core.vmap.VmapCompatTooLargeException
 import org.tsl.yuiatlas.core.vmap.VmapSnapshot
+import org.tsl.yuiatlas.core.vmap.VmapStaleSnapshotException
+import org.tsl.yuiatlas.core.vmap.WorldView
 import java.io.EOFException
 import java.io.IOException
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -12,6 +18,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder.LITTLE_ENDIAN
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.time.Duration
@@ -24,6 +31,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Level
 import java.util.logging.Logger
+import java.util.zip.GZIPOutputStream
 
 /**
  * YuiAtlas 轻量 HTTP/1.1 + WebSocket 服务器，零第三方依赖，自带线程，不触碰任何服务端调度器。
@@ -32,6 +40,10 @@ import java.util.logging.Logger
  * 一个守护巡检线程断开写停滞的连接。[broadcast] 可从任意线程调用且永不阻塞。
  *
  * 路由见 [dispatch]。仅 `/api/v1/status` 在 token 非空时校验 `Authorization: Bearer`（不接受 URL token），其余公开。
+ *
+ * 地图存储两种：旧单文件 `VmapStore` 走原路径；`ShardedVmapStore` 额外提供 `/shards` 清单、`/palette` 与
+ * `/coords?sx=&sz=` 单分片坐标，`/frame`、`/macro` 只读所在分片、世界级 `/coords` 按分片聚合，
+ * 从不锁整个世界、从不把不同代的分片拼进同一响应（见 [withShard]、[serveAggregateCoords]）。
  */
 class AtlasHttpServer(
     private val bind: String,
@@ -134,6 +146,7 @@ class AtlasHttpServer(
             } finally {
                 for (c in connections) c.abort()
                 reaper?.shutdownNow()
+                derived.clear()
                 try {
                     acceptor?.join(Duration.ofMillis(maxOf(limits.closeGraceMillis, 100L)))
                 } catch (_: InterruptedException) {
@@ -325,15 +338,25 @@ class AtlasHttpServer(
             path == listOf("players") -> sendJson(ex, api.players(), CACHE_NONE, etag = false)
             path == listOf("resources", "baked.json") -> serveBaked(ex)
             path.size == 3 && path[0] == "resources" && path[1] == "atlas" -> serveAtlas(ex, path[2])
-            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "markers" -> {
-                val body = api.markers(path[1])
+            path.size >= 3 && path[0] == "worlds" && path[1].isNotEmpty() -> routeWorld(ex, path[1], path.subList(2, path.size))
+            else -> sendError(ex, 404)
+        }
+    }
+
+    private fun routeWorld(ex: Exchange, world: String, rest: List<String>) {
+        if (rest.size != 1) return sendError(ex, 404)
+        when (rest[0]) {
+            "markers" -> {
+                val body = api.markers(world)
                 if (body == null) sendError(ex, 404) else sendJson(ex, body, CACHE_REVALIDATE, etag = true)
             }
-            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "map.vmap" -> serveMap(ex, path[1])
-            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && (path[2] == "index" || path[2] == "coords") ->
-                serveIndex(ex, path[1], coords = path[2] == "coords")
-            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "macro" -> serveMacro(ex, path[1])
-            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "frame" -> serveFrame(ex, path[1])
+            "map.vmap" -> serveMap(ex, world)
+            "index" -> serveIndex(ex, world)
+            "coords" -> serveCoords(ex, world)
+            "macro" -> serveMacro(ex, world)
+            "frame" -> serveFrame(ex, world)
+            "shards" -> serveManifest(ex, world)
+            "palette" -> servePalette(ex, world)
             else -> sendError(ex, 404)
         }
     }
@@ -416,215 +439,404 @@ class AtlasHttpServer(
         }
     }
 
-    private val indexGzipCache = ConcurrentHashMap<String, Pair<String, ByteArray>>()
-    private val coordsCache = ConcurrentHashMap<String, Pair<String, CoordsEntry>>()
-    private val frameIndexCache = ConcurrentHashMap<String, Pair<String, MacroTiles.Index>>()
+    // ---------------------------------------------------------------- 地图快照路由（旧单文件 VmapStore 与分片存储）
 
-    /** LOD0..4 列式目录（/macro 与 /frame 共用），每个世界单飞构建并按快照 ETag 缓存 */
-    private fun frameIndex(world: String, s: VmapSnapshot): MacroTiles.Index =
-        frameIndexCache.pinned(world, s.etag) {
-            val h = s.header
+    /** 列式目录、LOD0 坐标、gzip 副本与小聚合的缓存：估算堆占用 ≤ [CACHE_BUDGET] 且条目数 ≤ [CACHE_ENTRIES] */
+    private val derived = HttpCache(CACHE_BUDGET, CACHE_ENTRIES)
+
+    /** 每个服务器同时至多一个大聚合在构建/发送；拿不到立即 503（公开路由，防读放大） */
+    internal val largeAggregateGate = Semaphore(1)
+
+    /** 聚合 YCR1 ≤ 该字节数时在内存构建并缓存，否则按请求写临时文件（测试可调小） */
+    @Volatile internal var aggregateMemoryBytes: Long = AGGREGATE_MEMORY_BYTES
+
+    /** 单个分片列的 z 值 ≤ 该字节数时在堆上重排，否则落临时文件（测试可调小） */
+    @Volatile internal var columnMemoryBytes: Long = AGGREGATE_MEMORY_BYTES
+
+    /** 大聚合临时文件目录；null 为系统临时目录 */
+    @Volatile internal var spoolDir: Path? = null
+
+    /** 仅供测试：聚合读每个分片前回调，用来在构建中途制造换代或异常 */
+    @Volatile internal var beforeAggregateShard: ((ShardMeta) -> Unit)? = null
+
+    /** 派生表示缓存当前条目数、估算占用与上限（字节），供测试与诊断只读 */
+    internal val derivedCacheEntries: Int get() = derived.size
+    internal val derivedCacheBytes: Long get() = derived.weight
+    internal val derivedCacheBudget: Long get() = CACHE_BUDGET
+
+    /** 分片快照在钉住视图之后又换代：放弃本次聚合，换新视图重试 */
+    private class StaleShard : RuntimeException(null, null, false, false)
+
+    /** 本次回应选定的强 ETag 与缓存策略 */
+    private class Validator(val etag: String, val cache: String, private val identity: Boolean) {
+        fun head(status: Int): HttpResponseHead {
+            val h = HttpResponseHead(status).set("Cache-Control", cache).set("ETag", etag).set("Accept-Ranges", "none")
+            if (identity) h.set("Content-Encoding", "identity")
+            return h
+        }
+    }
+
+    /**
+     * 快照派生路由的条件请求与缓存策略。[tags] 是本次表示可接受的强 ETag，首个为默认
+     * （分片世界的 `/frame`、`/macro` 为「分片 ETag、世界 ETag」，分片不存在时只有世界 ETag；其余路由只有一个）：
+     * - `If-Match` 头或 `v=<去引号 ETag>&if-match=v` 钉住哪个就回应哪个；都不符 → 412（错误响应 no-store）。
+     * - URL 的 `v` 恰等于回应的 ETag 时该 URL 内容永不再变 → immutable；否则 [fallback]。
+     * - `If-None-Match`（弱比较）命中任一可接受 ETag → 304，带被命中的那个。
+     * 返回 null 表示已经回应。
+     */
+    private fun validate(ex: Exchange, tags: List<String>, fallback: String, identity: Boolean): Validator? {
+        val req = ex.req!!
+        val v = req.query["v"]
+        val vTag = tags.firstOrNull { it.removeSurrounding("\"") == v }
+        val im = req.header("if-match")
+        val ok = (listOfNotNull(vTag) + tags).filter { im == null || EntityTags.ifMatch(im, it) }
+        val etag = if (req.query["if-match"] == "v") vTag?.takeIf { it in ok } else ok.firstOrNull()
+        if (etag == null) {
+            sendError(ex, 412, Validator(tags[0], CACHE_NONE, identity).head(412))
+            return null
+        }
+        fun pick(tag: String) = Validator(tag, if (tag == vTag) CACHE_SNAPSHOT else fallback, identity)
+        req.header("if-none-match")?.let { inm ->
+            val hit = (listOf(etag) + tags).firstOrNull { EntityTags.ifNoneMatch(inm, it) }
+            if (hit != null) {
+                send(ex, pick(hit).head(304), null)
+                return null
+            }
+        }
+        return pick(etag)
+    }
+
+    /**
+     * 钉住分片 `(sx, sz)`：取当前世界视图；视图里没有该分片 → `action(view, null)`；否则在分片快照回调内核对
+     * 快照 ETag 等于视图记录的分片 ETag 才执行 [action]，保证世界 ETag 与帧字节同代。两步之间分片换代则重试，
+     * 超过 [SHARD_ATTEMPTS] 次回 503。全程不锁整个世界。
+     */
+    private fun withShard(ex: Exchange, store: ShardedVmapStore, sx: Int, sz: Int, action: (WorldView, VmapSnapshot?) -> Unit) {
+        repeat(SHARD_ATTEMPTS) {
+            val view = store.view()
+            val meta = view.shards[sx to sz] ?: return action(view, null)
+            val served = store.shardSnapshot(sx, sz) { s ->
+                if (s.etag != meta.etag) {
+                    false
+                } else {
+                    action(view, s)
+                    true
+                }
+            }
+            if (served == true) return
+        }
+        unavailable(ex, 1)
+    }
+
+    /** LOD0..4 列式目录（/macro 与 /frame 共用），按槽单飞构建、以快照 ETag 钉版本，计入缓存预算 */
+    private fun frameIndex(s: VmapSnapshot, slot: String): MacroTiles.Index {
+        val h = s.header
+        return derived.getOrBuild("idx\u0000$slot", s.etag, { _: MacroTiles.Index -> HttpShards.indexWeight(h.indexCount) }) {
             val bytes = s.read(h.indexOffset, VMAP_ENTRY_SIZE * h.indexCount)
             MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset)
         }
+    }
 
-    /** 从快照按块原样流式输出一帧压缩字节 */
-    private fun writeFrame(ex: Exchange, s: VmapSnapshot, r: MacroTiles.Record) {
-        val out = ex.conn.output
+    /** 从快照按块原样复制 `[offset, offset+size)` 到 [out] */
+    private fun copySnapshot(s: VmapSnapshot, offset: Long, size: Long, out: OutputStream) {
         var at = 0L
-        while (at < r.compressedSize) {
-            val n = minOf(r.compressedSize - at, limits.chunkSize.toLong()).toInt()
-            val bytes = s.read(r.offset + at, n)
-            if (bytes.size != n) throw EOFException("short frame read")
+        while (at < size) {
+            val n = minOf(size - at, limits.chunkSize.toLong()).toInt()
+            val bytes = s.read(offset + at, n)
+            if (bytes.size != n) throw EOFException("short snapshot read")
             out.write(bytes)
             at += n
         }
     }
 
-    /**
-     * 单帧 `GET /api/v1/worlds/{world}/frame?lod=<0..4>&x=<scX>&z=<scZ>`：免下载目录直接取一帧。
-     * 正文 = `u32 uncompressedSize, u32 crc32`（小端）+ 原 Zstd 帧字节（与 map.vmap 对应区间逐字节相同）。
-     * 快照中无此帧 → 204（带 ETag，无实体）。缓存、条件请求、编码、Range 语义与 /macro 相同。
-     */
-    private fun serveFrame(ex: Exchange, world: String) {
-        val store = api.map(world) ?: return sendError(ex, 404)
-        val req = ex.req!!
-        val q = MacroTiles.parseFrame(req.query) ?: return sendError(ex, 400)
-        store.snapshot { s ->
-            val etag = s.etag
-            val cache = snapshotCache(ex, etag, CACHE_VMAP) ?: return@snapshot
-            fun base(status: Int) = HttpResponseHead(status)
-                .set("Cache-Control", cache).set("ETag", etag)
-                .set("Accept-Ranges", "none").set("Content-Encoding", "identity")
-            req.header("if-match")?.let { im ->
-                if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
-            }
-            req.header("if-none-match")?.let { inm ->
-                if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
-            }
-            val r = frameIndex(world, s).find(q.lod, q.x, q.z) ?: return@snapshot send(ex, base(204), null)
-            commit(ex, base(200).set("Content-Type", "application/octet-stream"), MacroTiles.FRAME_HEADER_SIZE + r.compressedSize.toLong())
-            if (!ex.isHead) {
-                ex.conn.output.write(MacroTiles.frameHeader(r))
-                writeFrame(ex, s, r)
-            }
-            ex.conn.output.flush()
+    // ---- 与存储形态无关的表示输出（快照已钉住）
+
+    /** VMAP：按原字节 Range 读取，显式 Content-Encoding: identity；非法/多段 Range 一律 416；If-Match 不符回 412 */
+    private fun sendVmap(ex: Exchange, s: VmapSnapshot) {
+        serveRanged(ex, s.length, s.etag, OCTET, CACHE_VMAP, null, strictRange = true, contentEncoding = "identity") { offset, size ->
+            val bytes = s.read(offset, size)
+            if (bytes.size != size) throw EOFException("short vmap read")
+            bytes
         }
     }
 
-    /**
-     * 快照派生路由的缓存策略：URL 带 `v=<去引号 ETag>` 且恰等于**本次实际服务**的快照时，该 URL 的内容永不再变 → immutable；
-     * 否则（缺 v、快照已更新）回落 [fallback]，保证旧 v 的 URL 永远不会把新快照字节当作永久缓存。错误响应由 [sendError] 强制 no-store。
-     */
-    private fun snapshotCache(ex: Exchange, etag: String, fallback: String): String? {
-        val query = ex.req!!.query
-        if (query["v"] == etag.removeSurrounding("\"")) return CACHE_SNAPSHOT
-        if (query["if-match"] != "v") return fallback
-        val head = HttpResponseHead(412).set("ETag", etag).set("Accept-Ranges", "none")
-        if (fallback == CACHE_VMAP) head.set("Content-Encoding", "identity")
-        sendError(ex, 412, head)
-        return null
-    }
-
-    /** One representation per world per cache; matching readers never take the build lock. */
-    private fun <T> ConcurrentHashMap<String, Pair<String, T>>.pinned(world: String, etag: String, build: () -> T): T =
-        get(world)?.takeIf { it.first == etag }?.second ?: compute(world) { _, old ->
-            old?.takeIf { it.first == etag } ?: (etag to build())
-        }!!.second
-
-    /**
-     * 目录区间原字节（同一快照）：强 ETag 同 map.vmap，可 gzip，不支持 Range；If-Match 不符 412，If-None-Match 命中 304。
-     * identity 按块流式输出（HEAD 不读盘）；gzip 每个世界单飞生成并按 ETag 缓存，并发请求不会重复读盘、重复压缩。
-     */
-    private fun serveIndex(ex: Exchange, world: String, coords: Boolean) {
-        val store = api.map(world) ?: return sendError(ex, 404)
-        val req = ex.req!!
-        ex.vary += "Accept-Encoding"
-        store.snapshot { s ->
-            val etag = s.etag
-            val cache = snapshotCache(ex, etag, CACHE_REVALIDATE) ?: return@snapshot
-            val h = s.header
-            val size = VMAP_ENTRY_SIZE.toLong() * h.indexCount
-            val type = "application/octet-stream"
-            val gzip = HttpEncoding.acceptsGzip(req.header("accept-encoding"))
-            if (!coords && (size == 0L || !gzip)) {
-                serveRanged(ex, size, etag, type, cache, null, ranges = false) { offset, n ->
-                    val bytes = s.read(h.indexOffset + offset, n)
-                    if (bytes.size != n) throw EOFException("short index read")
-                    bytes
-                }
-                return@snapshot
-            }
-            fun base(status: Int) = HttpResponseHead(status)
-                .set("Cache-Control", cache).set("ETag", etag).set("Accept-Ranges", "none")
-            req.header("if-match")?.let { im ->
-                if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
-            }
-            req.header("if-none-match")?.let { inm ->
-                if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
-            }
-            val head = base(200).set("Content-Type", type)
-            if (gzip) head.set("Content-Encoding", "gzip")
-            val body = if (coords) {
-                val entry = coordsCache.pinned(world, etag) { CoordsEntry(buildCoords(s)) }
-                if (gzip) entry.gzip else entry.raw
-            } else indexGzipCache.pinned(world, etag) { gzipRange(s::read, h.indexOffset, size) }
-            send(ex, head, body)
-        }
-    }
-
-    private class CoordsEntry(val raw: ByteArray) {
-        val gzip by lazy { HttpEncoding.gzip(raw) }
-    }
-
-    /** VMAP v1 has five complete LOD sets; only the sorted LOD0 prefix is needed for YCR1. */
-    private fun buildCoords(s: VmapSnapshot): ByteArray {
-        val count = s.header.indexCount / 5
-        val out = ByteBuffer.allocate(8 + 8 * count).order(LITTLE_ENDIAN)
-        out.putInt(0x31524359).putInt(count) // ASCII YCR1
-        val perRead = maxOf(1, limits.chunkSize / VMAP_ENTRY_SIZE)
-        var x = 0
-        var z = 0
-        for (i in 0 until count step perRead) {
-            val size = minOf(perRead, count - i) * VMAP_ENTRY_SIZE
-            val b = ByteBuffer.wrap(s.read(s.header.indexOffset + i.toLong() * VMAP_ENTRY_SIZE, size)).order(LITTLE_ENDIAN)
-            for (at in 0 until size step VMAP_ENTRY_SIZE) {
-                val nx = b.getInt(at)
-                val nz = b.getInt(at + 4)
-                out.putInt(nx - x).putInt(nz - z)
-                x = nx; z = nz
-            }
-        }
-        return out.array()
-    }
-
-    /** 分块读取并压缩，不在堆上同时保留整段原始目录 */
-    private fun gzipRange(read: (Long, Int) -> ByteArray, offset: Long, size: Long): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        java.util.zip.GZIPOutputStream(out).use { gz ->
-            var at = 0L
-            while (at < size) {
-                val n = minOf(size - at, limits.chunkSize.toLong()).toInt()
-                val bytes = read(offset + at, n)
+    /** 目录区间原字节：强 ETag，不支持 Range；identity 按块流式输出（HEAD 不读盘），gzip 按槽单飞生成并缓存 */
+    private fun sendIndex(ex: Exchange, s: VmapSnapshot, slot: String) {
+        val v = validate(ex, listOf(s.etag), CACHE_REVALIDATE, identity = false) ?: return
+        val h = s.header
+        val size = VMAP_ENTRY_SIZE.toLong() * h.indexCount
+        if (size == 0L || !acceptsGzip(ex)) {
+            serveRanged(ex, size, s.etag, OCTET, v.cache, null, ranges = false) { offset, n ->
+                val bytes = s.read(h.indexOffset + offset, n)
                 if (bytes.size != n) throw EOFException("short index read")
-                gz.write(bytes)
-                at += n
-            }
-        }
-        return out.toByteArray()
-    }
-
-    /**
-     * 大块低清聚合（YMCR v1，见 [MacroTiles]）：同一快照强 ETag，If-Match 不符 412，If-None-Match 命中 304；
-     * 帧字节直接从快照原样流式输出（零解压/重压），`identity`、不支持 Range。目录列式索引按世界单飞构建并按 ETag 缓存。
-     */
-    private fun serveMacro(ex: Exchange, world: String) {
-        val store = api.map(world) ?: return sendError(ex, 404)
-        val req = ex.req!!
-        val q = MacroTiles.parse(req.query) ?: return sendError(ex, 400)
-        store.snapshot { s ->
-            val etag = s.etag
-            val cache = snapshotCache(ex, etag, CACHE_VMAP) ?: return@snapshot
-            fun base(status: Int) = HttpResponseHead(status)
-                .set("Cache-Control", cache).set("ETag", etag)
-                .set("Accept-Ranges", "none").set("Content-Encoding", "identity")
-            req.header("if-match")?.let { im ->
-                if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
-            }
-            req.header("if-none-match")?.let { inm ->
-                if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
-            }
-            val records = frameIndex(world, s).records(q)
-            val total = MacroTiles.responseSize(records)
-            if (total > MacroTiles.MAX_RESPONSE) return@snapshot sendError(ex, 413, base(413))
-            commit(ex, base(200).set("Content-Type", "application/octet-stream"), total)
-            val out = ex.conn.output
-            if (!ex.isHead) {
-                out.write(MacroTiles.header(q, records.size))
-                val header = ByteBuffer.allocate(MacroTiles.RECORD_HEADER_SIZE).order(LITTLE_ENDIAN)
-                for (r in records) {
-                    header.clear().put(r.localX.toByte()).put(r.localZ.toByte())
-                        .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32)
-                    out.write(header.array())
-                    writeFrame(ex, s, r)
-                }
-            }
-            out.flush()
-        }
-    }
-
-    /** VMAP：按原字节 Range 读取，显式 Content-Encoding: identity；非法/多段 Range 一律 416；ETag 来自同一快照，If-Match 不符回 412 */
-    private fun serveMap(ex: Exchange, world: String) {
-        val store = api.map(world) ?: return sendError(ex, 404)
-        store.snapshot { s ->
-            val etag = s.etag
-            serveRanged(ex, s.length, etag, "application/octet-stream", CACHE_VMAP, null, strictRange = true, contentEncoding = "identity") { offset, size ->
-                val bytes = s.read(offset, size)
-                if (bytes.size != size) throw EOFException("short vmap read")
                 bytes
             }
+            return
+        }
+        val body = derived.getOrBuild("igz\u0000$slot", s.etag, ::bytesWeight) {
+            HttpShards.encode(gzip = true, limits.chunkSize) { copySnapshot(s, h.indexOffset, size, it) }
+        }
+        send(ex, v.head(200).set("Content-Type", OCTET).set("Content-Encoding", "gzip"), body)
+    }
+
+    /**
+     * 单个快照（旧单文件世界或一个分片）的 YCR1：只读目录 LOD0 前缀，坐标按槽缓存；
+     * identity 流式编码，gzip 按槽缓存。[shard] 非空时校验坐标都在该分片内。
+     */
+    private fun sendCoords(ex: Exchange, s: VmapSnapshot, slot: String, shard: Pair<Int, Int>?) {
+        val v = validate(ex, listOf(s.etag), CACHE_REVALIDATE, identity = false) ?: return
+        val coords = derived.getOrBuild("crd\u0000$slot", s.etag, { c: HttpShards.Coords -> c.weight }) {
+            HttpShards.readLod0(s, shard, limits.chunkSize)
+        }
+        val head = v.head(200).set("Content-Type", OCTET)
+        if (acceptsGzip(ex)) {
+            val body = derived.getOrBuild("cgz\u0000$slot", s.etag, ::bytesWeight) {
+                HttpShards.encode(gzip = true, limits.chunkSize) { HttpShards.writeYcr(it, coords, limits.chunkSize) }
+            }
+            return send(ex, head.set("Content-Encoding", "gzip"), body)
+        }
+        commit(ex, head, HttpShards.ycrSize(coords.size.toLong()))
+        if (!ex.isHead) HttpShards.writeYcr(ex.conn.output, coords, limits.chunkSize)
+        ex.conn.output.flush()
+    }
+
+    /**
+     * 单帧：正文 = `u32 uncompressedSize, u32 crc32`（小端）+ 原 Zstd 帧字节。
+     * 快照中无此帧（含分片不存在，[s] 为 null）→ 204（带 ETag，无实体）。
+     */
+    private fun sendFrame(ex: Exchange, s: VmapSnapshot?, slot: String, tags: List<String>, q: MacroTiles.FrameQuery) {
+        val v = validate(ex, tags, CACHE_VMAP, identity = true) ?: return
+        val r = s?.let { frameIndex(it, slot).find(q.lod, q.x, q.z) } ?: return send(ex, v.head(204), null)
+        commit(ex, v.head(200).set("Content-Type", OCTET), MacroTiles.FRAME_HEADER_SIZE + r.compressedSize.toLong())
+        if (!ex.isHead) {
+            ex.conn.output.write(MacroTiles.frameHeader(r))
+            copySnapshot(s, r.offset, r.compressedSize.toLong(), ex.conn.output)
+        }
+        ex.conn.output.flush()
+    }
+
+    /** YMCR v1 大块聚合：帧字节从快照原样流式输出（零解压/重压），`identity`、不支持 Range；[s] 为 null 时是空包 */
+    private fun sendMacro(ex: Exchange, s: VmapSnapshot?, slot: String, tags: List<String>, q: MacroTiles.Query) {
+        val v = validate(ex, tags, CACHE_VMAP, identity = true) ?: return
+        val records = if (s == null) emptyList() else frameIndex(s, slot).records(q)
+        val total = MacroTiles.responseSize(records)
+        if (total > MacroTiles.MAX_RESPONSE) return sendError(ex, 413, v.head(413))
+        commit(ex, v.head(200).set("Content-Type", OCTET), total)
+        val out = ex.conn.output
+        if (!ex.isHead) {
+            out.write(MacroTiles.header(q, records.size))
+            val header = ByteBuffer.allocate(MacroTiles.RECORD_HEADER_SIZE).order(LITTLE_ENDIAN)
+            for (r in records) {
+                header.clear().put(r.localX.toByte()).put(r.localZ.toByte())
+                    .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32)
+                out.write(header.array())
+                copySnapshot(s!!, r.offset, r.compressedSize.toLong(), out)
+            }
+        }
+        out.flush()
+    }
+
+    // ---- 世界级路由
+
+    /**
+     * 整份快照（`map.vmap`、`/index`）。分片世界由 core 拼出虚拟的标准 v1 整图（兼容视图，仅限小世界）：
+     * 超出上限 → 413（`Link` 指向 `/shards`）；读取中分片换代 → 响应头未发出则 412（带当前世界 ETag），
+     * 已发出则断开连接，绝不拼接两代字节。
+     */
+    private fun withSnapshot(ex: Exchange, world: String, action: (VmapSnapshot) -> Unit) {
+        val store = api.map(world) ?: return sendError(ex, 404)
+        try {
+            store.snapshot(action)
+        } catch (e: VmapStaleSnapshotException) {
+            if (store !is ShardedVmapStore) throw e
+            if (ex.committed) throw EOFException("shard changed mid-response")
+            sendError(ex, 412, HttpResponseHead(412).set("ETag", store.view().etag).set("Accept-Ranges", "none"))
+        } catch (_: VmapCompatTooLargeException) {
+            if (ex.committed) throw EOFException("world outgrew the compat view")
+            sendError(ex, 413, HttpResponseHead(413).set("Link", "<shards>; rel=\"alternate\""))
         }
     }
+
+    private fun serveMap(ex: Exchange, world: String) = withSnapshot(ex, world) { s -> sendVmap(ex, s) }
+
+    private fun serveIndex(ex: Exchange, world: String) {
+        ex.vary += "Accept-Encoding"
+        withSnapshot(ex, world) { s -> sendIndex(ex, s, world) }
+    }
+
+    /**
+     * `/coords`：无 `sx`/`sz` 时为世界级 YCR1（旧存储读单文件目录；分片世界按分片聚合，ETag = 世界 ETag，绝不构建虚拟整图目录）。
+     * 带 `sx`+`sz` 时只取该分片的 YCR1，ETag = 分片 ETag：缺一个或不合法 400，分片不存在 204，未知世界或非分片世界 404。
+     */
+    private fun serveCoords(ex: Exchange, world: String) {
+        val store = api.map(world) ?: return sendError(ex, 404)
+        val query = ex.req!!.query
+        ex.vary += "Accept-Encoding"
+        if ("sx" in query || "sz" in query) {
+            val sx = query["sx"]?.let(HttpShards::parseShard)
+            val sz = query["sz"]?.let(HttpShards::parseShard)
+            if (sx == null || sz == null) return sendError(ex, 400)
+            if (store !is ShardedVmapStore) return sendError(ex, 404)
+            store.shardSnapshot(sx, sz) { s -> sendCoords(ex, s, HttpShards.shardSlot(world, sx, sz), sx to sz) }
+                ?: missingShard(ex)
+            return
+        }
+        if (store is ShardedVmapStore) return serveAggregateCoords(ex, world, store)
+        store.snapshot { s -> sendCoords(ex, s, world, null) }
+    }
+
+    /** 分片不存在：任何 `If-Match`（含 `*`）或 `if-match=v` → 412；否则 204、`no-cache`、无 ETag */
+    private fun missingShard(ex: Exchange) {
+        val req = ex.req!!
+        if (req.header("if-match") != null || req.query["if-match"] == "v") {
+            return sendError(ex, 412, HttpResponseHead(412).set("Accept-Ranges", "none"))
+        }
+        send(ex, HttpResponseHead(204).set("Cache-Control", CACHE_REVALIDATE).set("Accept-Ranges", "none"), null)
+    }
+
+    /** 单帧 `GET /api/v1/worlds/{world}/frame?lod=<0..4>&x=<scX>&z=<scZ>`；分片世界只读该帧所在分片 */
+    private fun serveFrame(ex: Exchange, world: String) {
+        val store = api.map(world) ?: return sendError(ex, 404)
+        val q = MacroTiles.parseFrame(ex.req!!.query) ?: return sendError(ex, 400)
+        if (store is ShardedVmapStore) {
+            return serveInShard(ex, world, store, HttpShards.shardOf(q.x), HttpShards.shardOf(q.z)) { s, slot, tags ->
+                sendFrame(ex, s, slot, tags, q)
+            }
+        }
+        store.snapshot { s -> sendFrame(ex, s, world, listOf(s.etag), q) }
+    }
+
+    /** 大块聚合（YMCR v1，见 [MacroTiles]）；span 整除分片边长，分片世界一个大块恰落在一个分片内 */
+    private fun serveMacro(ex: Exchange, world: String) {
+        val store = api.map(world) ?: return sendError(ex, 404)
+        val q = MacroTiles.parse(ex.req!!.query) ?: return sendError(ex, 400)
+        if (store is ShardedVmapStore) {
+            return serveInShard(ex, world, store, HttpShards.shardOf(q.minScX), HttpShards.shardOf(q.minScZ)) { s, slot, tags ->
+                sendMacro(ex, s, slot, tags, q)
+            }
+        }
+        store.snapshot { s -> sendMacro(ex, s, world, listOf(s.etag), q) }
+    }
+
+    /**
+     * 分片世界的 `/frame`、`/macro`：只读所在分片（已核对与世界视图同代）。可接受的强 ETag 依次为分片 ETag、世界 ETag，
+     * 客户端钉哪个就回应哪个（见 [validate]）；分片不存在时只有世界 ETag。
+     */
+    private fun serveInShard(
+        ex: Exchange, world: String, store: ShardedVmapStore, sx: Int, sz: Int,
+        action: (VmapSnapshot?, String, List<String>) -> Unit,
+    ) = withShard(ex, store, sx, sz) { view, s ->
+        action(s, HttpShards.shardSlot(world, sx, sz), listOfNotNull(s?.etag, view.etag))
+    }
+
+    /**
+     * 分片世界的聚合 YCR1（全局 (x, z) 升序，ETag = 世界 ETag），只用一个世界视图：每个分片快照都必须等于视图记录的
+     * 分片 ETag，否则丢弃本次结果换新视图重试，超过 [SHARD_ATTEMPTS] 次回 503。
+     * - 小（≤ [aggregateMemoryBytes]）：内存构建，按 world + gzip 槽、世界 ETag 缓存。
+     * - 大：不缓存。identity 的 HEAD 直接按元数据算长度；其余经 [largeAggregateGate]（拿不到 503），
+     *   按请求写临时文件（gzip 时写入即压缩）、再按实际长度流式发出，结束或异常都删除文件。
+     */
+    private fun serveAggregateCoords(ex: Exchange, world: String, store: ShardedVmapStore) {
+        val gzip = acceptsGzip(ex)
+        repeat(SHARD_ATTEMPTS) {
+            val view = store.view()
+            val v = validate(ex, listOf(view.etag), CACHE_REVALIDATE, identity = false) ?: return
+            val head = v.head(200).set("Content-Type", OCTET)
+            if (gzip) head.set("Content-Encoding", "gzip")
+            val length = HttpShards.ycrSize(view.shards.values.sumOf { it.count.toLong() })
+            try {
+                if (length <= aggregateMemoryBytes) {
+                    val body = derived.getOrBuild("agg\u0000$world\u0000$gzip", view.etag, ::bytesWeight) {
+                        HttpShards.encode(gzip, limits.chunkSize) { aggregate(it, store, world, view) }
+                    }
+                    return send(ex, head, body)
+                }
+                if (ex.isHead && !gzip) {
+                    commit(ex, head, length)
+                    return ex.conn.output.flush()
+                }
+                if (!largeAggregateGate.tryAcquire()) return unavailable(ex, 5)
+                try {
+                    sendLargeAggregate(ex, head, gzip) { aggregate(it, store, world, view) }
+                } finally {
+                    largeAggregateGate.release()
+                }
+                return
+            } catch (_: StaleShard) {
+            }
+        }
+        unavailable(ex, 1)
+    }
+
+    private fun sendLargeAggregate(ex: Exchange, head: HttpResponseHead, gzip: Boolean, write: (OutputStream) -> Unit) {
+        val file = HttpShards.tempFile(spoolDir, "yuiatlas-coords-")
+        try {
+            Files.newOutputStream(file).buffered(limits.chunkSize).use { raw ->
+                if (gzip) GZIPOutputStream(raw, limits.chunkSize).use(write) else write(raw)
+            }
+            commit(ex, head, Files.size(file))
+            if (!ex.isHead) Files.newInputStream(file).use { input ->
+                val buf = ByteArray(limits.chunkSize)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    ex.conn.output.write(buf, 0, n)
+                }
+            }
+            ex.conn.output.flush()
+        } finally {
+            runCatching { Files.deleteIfExists(file) }
+        }
+    }
+
+    /** 按 [view] 聚合；分片坐标命中 `/coords?sx=&sz=` 的缓存就复用，否则直接读快照且不入缓存（不冲掉热条目） */
+    private fun aggregate(out: OutputStream, store: ShardedVmapStore, world: String, view: WorldView) {
+        HttpShards.writeAggregate(out, view.shards.values, limits.chunkSize, columnMemoryBytes, spoolDir) { meta ->
+            beforeAggregateShard?.invoke(meta)
+            derived.get<HttpShards.Coords>("crd\u0000" + HttpShards.shardSlot(world, meta.x, meta.z), meta.etag)
+                ?: store.shardSnapshot(meta.x, meta.z) { s ->
+                    if (s.etag == meta.etag) HttpShards.readLod0(s, meta.x to meta.z, limits.chunkSize) else null
+                }
+                ?: throw StaleShard()
+        }
+    }
+
+    /**
+     * 分片清单 `GET /api/v1/worlds/{world}/shards`（JSON，见 [HttpShards.manifest]）。强 ETag = 世界 ETag；
+     * 条件请求与 `v=`/`if-match=v` 同其它快照派生路由。未知世界或非分片世界 404。
+     */
+    private fun serveManifest(ex: Exchange, world: String) {
+        ex.vary += "Accept-Encoding"
+        val store = api.map(world) as? ShardedVmapStore ?: return sendError(ex, 404)
+        val view = store.view()
+        val v = validate(ex, listOf(view.etag), CACHE_REVALIDATE, identity = false) ?: return
+        val gzip = acceptsGzip(ex)
+        val head = v.head(200).set("Content-Type", JSON)
+        if (gzip) head.set("Content-Encoding", "gzip")
+        val body = derived.getOrBuild("manifest\u0000$world\u0000$gzip", view.etag, ::bytesWeight) {
+            HttpShards.encode(gzip, limits.chunkSize) { it.write(HttpShards.manifest(view).toByteArray(UTF_8)) }
+        }
+        send(ex, head, body)
+    }
+
+    /**
+     * 全世界共享调色板 `GET /api/v1/worlds/{world}/palette`：正文为 8 字节头（`u32 uncompressedSize, u32 crc32`）+ Zstd 帧，
+     * 强 ETag = 调色板 ETag，identity、不支持 Range。未知世界或非分片世界 404。
+     */
+    private fun servePalette(ex: Exchange, world: String) {
+        val store = api.map(world) as? ShardedVmapStore ?: return sendError(ex, 404)
+        val view = store.view()
+        val v = validate(ex, listOf(view.paletteEtag), CACHE_VMAP, identity = true) ?: return
+        send(ex, v.head(200).set("Content-Type", OCTET), view.paletteFrame)
+    }
+
+    private fun acceptsGzip(ex: Exchange) = HttpEncoding.acceptsGzip(ex.req!!.header("accept-encoding"))
+
+    private fun bytesWeight(b: ByteArray): Long = b.size + 64L
+
+    /** 503 + Retry-After（错误响应一律 no-store） */
+    private fun unavailable(ex: Exchange, retryAfterSeconds: Int) =
+        sendError(ex, 503, HttpResponseHead(503).set("Retry-After", retryAfterSeconds.toString()))
 
     /**
      * 内置资源：内容摘要强 ETag，支持单段 Range；文件名带构建 hash（`app-<hash>.js` 等，见
@@ -725,11 +937,14 @@ class AtlasHttpServer(
             HttpRange.None -> Triple(base(200), 0L, length)
         }
         head.set("Content-Type", contentType)
+        // 先读首块再提交响应头：兼容视图的单帧 Range 若读取失败（分片已换代），仍可回 412 而非截断的 200/206
+        val first = if (ex.isHead || count == 0L) null else read(start, minOf(count, limits.chunkSize.toLong()).toInt())
         commit(ex, head, count)
         val out = ex.conn.output
-        if (!ex.isHead) {
-            var offset = start
-            var remaining = count
+        if (first != null) {
+            out.write(first)
+            var offset = start + first.size
+            var remaining = count - first.size
             while (remaining > 0) {
                 val n = minOf(remaining, limits.chunkSize.toLong()).toInt()
                 out.write(read(offset, n))
@@ -845,6 +1060,16 @@ class AtlasHttpServer(
         const val ALLOW = "GET, HEAD, OPTIONS"
         const val JSON = "application/json; charset=utf-8"
         const val EXPOSE = "X-YuiAtlas-If-Match, ETag, Content-Range, Accept-Ranges, Content-Length, Content-Encoding, Last-Modified"
+        const val OCTET = "application/octet-stream"
+
+        /** 派生表示缓存（列式目录 + 坐标 + gzip 副本等）的估算堆上限，保证 < 50 MB */
+        const val CACHE_BUDGET = 48L * 1024 * 1024
+        /** 派生表示缓存的条目上限 */
+        const val CACHE_ENTRIES = 64
+        /** 聚合 YCR1 / 单个分片列 z 值的堆内上限，超过则走临时文件 */
+        const val AGGREGATE_MEMORY_BYTES = 1L * 1024 * 1024
+        /** 分片快照与世界视图不同代时的最大重取次数，超出回 503 */
+        const val SHARD_ATTEMPTS = 3
         const val CACHE_NONE = "no-store"
         const val CACHE_REVALIDATE = "no-cache"
         const val CACHE_IMMUTABLE = "public, max-age=31536000, immutable"

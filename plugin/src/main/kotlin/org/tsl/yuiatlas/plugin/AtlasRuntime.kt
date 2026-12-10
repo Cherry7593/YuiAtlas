@@ -2,8 +2,12 @@ package org.tsl.yuiatlas.plugin
 
 import org.tsl.yuiatlas.core.extract.ChunkData
 import org.tsl.yuiatlas.core.extract.Dimension
+import org.tsl.yuiatlas.core.vmap.SHARD_SPAN
+import org.tsl.yuiatlas.core.vmap.ShardMeta
+import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
 import org.tsl.yuiatlas.core.vmap.VmapReader
-import org.tsl.yuiatlas.core.vmap.VmapStore
+import org.tsl.yuiatlas.core.vmap.WorldMapStore
+import org.tsl.yuiatlas.core.vmap.WorldView
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -13,7 +17,7 @@ import java.util.concurrent.TimeUnit
 
 /** Internal handles are intentionally separate from all wire DTOs. */
 data class AtlasWorld(val id: String, val displayName: String, val dimension: Dimension, val spawn: List<Double>,
-                      val folder: Path, val store: VmapStore, val deepCaves: Boolean, val netherCeilingY: Int)
+                      val folder: Path, val store: WorldMapStore, val deepCaves: Boolean, val netherCeilingY: Int)
 data class WorldStat(val id: String, val displayName: String, val dimension: String, val spawn: List<Double>,
                      val etag: String, val generation: Long, val superChunkCount: Int, val fileSize: Long, val updatedAt: Long)
 data class LivePlayer(val uuid: String, val name: String, val world: String, val x: Double, val y: Double,
@@ -30,6 +34,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     private val states = ConcurrentHashMap.newKeySet<String>()
     private val stats = ConcurrentHashMap<String, WorldStat>()
     private val weather = ConcurrentHashMap<String, Weather>()
+    /** Last published (immutable) [WorldView.shards] per world; a changed etag marks a dirty shard (also after a compaction). */
+    private val shardMetas = ConcurrentHashMap<String, Map<Pair<Int, Int>, ShardMeta>>()
     @Volatile private var online: List<LivePlayer> = emptyList()
     @Volatile private var http: AtlasHttpServer? = null
     private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("YuiAtlas-resources").factory())
@@ -50,16 +56,49 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         }, 30, 30, TimeUnit.SECONDS)
     }
 
-    private fun inspect(w: AtlasWorld): WorldStat = w.store.snapshot { s ->
-        states.addAll(VmapReader(s.length, s::read).readPalette().blockStates)
-        WorldStat(w.id, w.displayName, w.dimension.name.lowercase(), w.spawn, s.etag, s.header.generation,
-            s.header.indexCount / 5, s.length, s.updatedAt).also { stats[w.id] = it }
+    /** Sharded stores use the cheap [WorldView] (no world-level virtual snapshot); the legacy store reads its snapshot. */
+    private fun inspect(w: AtlasWorld): WorldStat {
+        val store = w.store
+        if (store is ShardedVmapStore) return inspect(w, store.view())
+        return store.snapshot { s ->
+            states.addAll(VmapReader(s.length, s::read).readPalette().blockStates)
+            WorldStat(w.id, w.displayName, w.dimension.name.lowercase(), w.spawn, s.etag, s.header.generation,
+                s.header.indexCount / 5, s.length, s.updatedAt).also { stats[w.id] = it }
+        }
+    }
+    private fun inspect(w: AtlasWorld, v: WorldView): WorldStat {
+        states.addAll(v.palette.blockStates)
+        shardMetas.putIfAbsent(w.id, v.shards)
+        return WorldStat(w.id, w.displayName, w.dimension.name.lowercase(), w.spawn, v.etag, v.generation,
+            v.totalSuperChunks, v.totalFileBytes, v.updatedAt).also { stats[w.id] = it }
     }
     @Synchronized private fun published(world: String, chunks: List<Pair<Int, Int>>) {
-        val s = inspect(worlds.getValue(world))
+        val w = worlds.getValue(world)
+        val store = w.store
+        if (store !is ShardedVmapStore) {
+            val s = inspect(w)
+            resources.refresh(states.toSet())
+            emit("map_updated", "world" to world, "etag" to s.etag, "generation" to s.generation,
+                "superChunks" to chunks.map { listOf(it.first, it.second) })
+            return
+        }
+        val view = store.view()
+        val now = view.shards
+        val before = shardMetas.put(world, now)
+        val s = inspect(w, view)
         resources.refresh(states.toSet())
+        // Dirty shards: those of the reported superchunks plus any shard whose etag changed (compaction, partial write).
+        val dirty = sortedSetOf<Pair<Int, Int>>(compareBy({ it.first }, { it.second }))
+        for ((sx, sz) in chunks) dirty += Math.floorDiv(sx, SHARD_SPAN) to Math.floorDiv(sz, SHARD_SPAN)
+        for ((k, m) in now) if (before?.get(k)?.etag != m.etag) dirty += k
+        dirty.retainAll(now.keys) // a shard that no longer exists has nothing to refetch
         emit("map_updated", "world" to world, "etag" to s.etag, "generation" to s.generation,
-            "superChunks" to chunks.map { listOf(it.first, it.second) })
+            "paletteEtag" to view.paletteEtag,
+            "superChunks" to chunks.map { listOf(it.first, it.second) },
+            "shards" to dirty.map { k ->
+                val m = now.getValue(k)
+                mapOf("x" to k.first, "z" to k.second, "etag" to m.etag, "count" to m.count)
+            })
     }
     private fun emit(type: String, vararg fields: Pair<String, Any>) {
         http?.takeIf { it.wsCount > 0 }?.broadcast(json.toJson(mapOf("type" to type, *fields)))

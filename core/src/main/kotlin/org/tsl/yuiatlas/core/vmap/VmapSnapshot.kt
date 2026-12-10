@@ -6,6 +6,7 @@ import java.nio.channels.FileChannel
 /** A raw HTTP representation; usable only inside its store.snapshot callback. */
 class VmapSnapshot internal constructor(
     val length: Long, val etag: String, val updatedAt: Long, val header: VmapHeader,
+    internal val fileEpoch: Long = 0L,
     private val range: (Long, Int) -> ByteArray,
 ) {
     fun read(offset: Long, size: Int): ByteArray {

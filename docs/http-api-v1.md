@@ -37,9 +37,11 @@
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/index` | 无 | `no-cache` + 强 ETag | 同一快照的目录区间原字节，可 gzip，不支持 Range |
-| `GET`/`HEAD` | `/api/v1/worlds/{world}/coords` | 无 | `no-cache` + 强 ETag | 同一快照的 LOD0 超区块坐标差分紧凑列表（YCR1），可 gzip，不支持 Range |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/coords` | 无 | `no-cache` + 强 ETag | 同一快照的 LOD0 超区块坐标差分紧凑列表（YCR1），可 gzip，不支持 Range；分片世界可加 `?sx=&sz=` 只取一个分片，见 5.7 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/macro` | 无 | `no-cache, no-transform` + 强 ETag | 同一快照的 LOD2..4 大块低清聚合（YMCR v1），不支持 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/frame` | 无 | 同 `/macro` | 同一快照的一帧，见 5.6 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/shards` | 无 | `no-cache` + 强 ETag（世界 ETag） | 分片世界的分片清单 JSON，见 5.7 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/palette` | 无 | `no-cache, no-transform` + 强 ETag（调色板 ETag） | 分片世界共享调色板帧，见 5.7 |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
 | `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
 
@@ -119,7 +121,7 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 - `dimension`：`overworld` | `nether` | `end`。
 - `spawn`：三个 JSON number，世界坐标。
 - `etag`：该世界当前 VMAP 快照的强 ETag **字符串值（含引号）**，与 `map.vmap` 响应头 `ETag` 相同。
-- `generation`：该快照头里的代数，从 0 起，每次发布加 1。不能单独当缓存键。
+- `generation`：该快照头里的代数。单文件从 0 起，每次发布加 1；分片世界的兼容视图正常追加加 1，偏移重排时加 2，重开时根据盘上状态计算。不能单独当缓存键。
 - `superChunkCount`：`indexCount / 5`（每个超区块 5 条 LOD 索引）。
 - `fileSize`：当前快照逻辑长度（头 + 活动载荷区直到索引末尾），不是磁盘上可能更长的未回收尾部。
 - `updatedAt`：快照捕获时文件修改时间，epoch 毫秒。它不是并发版本号。
@@ -260,7 +262,7 @@ ETag: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 - **始终** `Content-Encoding: identity`。Range 按文件原字节计算。禁止中间层 gzip/br 转码（`no-transform`）。本路由不看 `Accept-Encoding`。
 - 逻辑长度是当前代的 `indexOffset + 40*indexCount`，不是磁盘文件可能更长的尾部。`Content-Range` 的总长用这个长度。
-- 强 ETag = SHA-256( `实例id:文件身份:创建时间:generation` ) 的 64 位十六进制，加引号。generation、文件被替换（含 compact 的原子替换）或新 store 实例都会变。**不要**用 `updatedAt`、秒级时间或单独的 generation 当版本。响应头没有 `Last-Modified`，`If-Modified-Since` 在此路由无效。
+- 分片世界的兼容视图使用世界 ETag（见 5.7）；单文件的强 ETag = SHA-256( `实例id:文件身份:创建时间:generation` ) 的 64 位十六进制，加引号。generation、文件被替换（含 compact 的原子替换）或新 store 实例都会变。**不要**用 `updatedAt`、秒级时间或单独的 generation 当版本。响应头没有 `Last-Modified`，`If-Modified-Since` 在此路由无效。
 - 一次 `snapshot` 内的 ETag、长度和字节来自同一代。compact 替换路径后，已打开的旧读仍读旧字节；新请求看到新 ETag 和新偏移。
 
 ### 5.1 条件请求顺序
@@ -417,7 +419,64 @@ ETag: "…"
 
 `lod` 为 0..4，`x/z` 为有符号 i32 超区块坐标（十进制格式同 5.5）。非法参数 400。快照存在但无此帧返回 **204**；未知世界或没有此路由为 **404**。成功的 200 正文是小端 `[u32 uncompressedSize, u32 crc32]` 加原 Zstd 帧；CRC32 针对压缩字节。与 `/macro` 相同：identity、无 Range、强 ETag；先检查 If-Match（412），再检查 If-None-Match（304）。客户端遇 404 回退到原目录 + Range，遇 412 重建快照，不因旧快照的并发响应关闭路由。
 
-**版本缓存**：上述 `/coords`、`/index`、`/macro`、`/frame` 均可附加 `v=<完整快照 ETag 去引号>`。与实际服务的快照一致时返回 `public, max-age=3600, immutable, no-transform`，否则保持原来的 no-cache 策略；条件检查不变，412 始终 no-store。若 `map.vmap` 响应宣告 `X-YuiAtlas-If-Match: v`，客户端可在上述版本 URL 加 `&if-match=v`，将 `v` **作为强 If-Match 前置条件**，版本不同必定 412。此形式避免 Chromium 对显式 If-Match 请求头绕开 HTTP 缓存；未宣告的服务端及所有 Range 读取仍使用标准条件头。
+**版本缓存**：上述 `/coords`、`/index`、`/macro`、`/frame`（以及 5.7 的 `/shards`、`/palette`、`/coords?sx=&sz=`，`v` 取各自的 ETag；分片世界的 `/frame`、`/macro` 可取分片或世界 ETag）均可附加 `v=<完整快照 ETag 去引号>`。与实际服务的快照一致时返回 `public, max-age=3600, immutable, no-transform`，否则保持原来的 no-cache 策略；条件检查不变，412 始终 no-store。若 `map.vmap` 响应宣告 `X-YuiAtlas-If-Match: v`，客户端可在上述版本 URL 加 `&if-match=v`，将 `v` **作为强 If-Match 前置条件**，版本不同必定 412。此形式避免 Chromium 对显式 If-Match 请求头绕开 HTTP 缓存；未宣告的服务端及所有 Range 读取仍使用标准条件头。
+
+### 5.7 分片存储（`ShardedVmapStore`）
+
+服务端可以把一个世界存成多个独立的 VMAP 分片文件：分片 `(sx, sz)` 覆盖超区块 `scX ∈ [sx*64, sx*64+63]`、`scZ ∈ [sz*64, sz*64+63]`，即 `sx = floor(scX / 64)`（`shardSpan` = 64）。所有分片共用一份只追加的全局调色板，状态/群系 id 在分片间一致。
+
+三种强 ETag（均带引号）：
+
+- **世界 ETag**：任一分片或调色板变化即变。分片世界的 `map.vmap`、`/index`、世界级 `/coords`、`/shards` 都用它，与 `/meta` 里该世界的 `etag` 相同。
+- **分片 ETag**：只随该分片变化，别的分片更新**不会**让钉在它上的 `If-Match` 失败。`/coords?sx=&sz=` 用它；`/frame`、`/macro` 默认用它。
+- **调色板 ETag**：只随调色板增长变化。`/palette` 用它。
+
+分片世界上 5–5.6 的路由照常可用：
+
+- `map.vmap` 与 `/index` 是服务端把全部分片拼成的虚拟标准 v1 文件（兼容视图），**最多 20 万个超区块**（旧前端的 100 万条目录项上限，每个超区块有 5 个 LOD），超出回 `413`，客户端应改用本节接口。读取中某个分片换代：响应头未发出则 `412`（带当前世界 `ETag`），已发出则直接断开连接；两种都按 5.3 第 5 步重来。服务端不会把两代字节拼进同一响应。
+- 世界级 `/coords`（不带 `sx`/`sz`）不生成虚拟目录，按分片聚合，不受兼容视图上限限制，顺序仍为 `(scX, scZ)` 有符号全局升序，ETag = 世界 ETag。服务端只用同一代世界视图里的分片拼装；分片不断变化、无法拼出一致结果时回 `503` + `Retry-After: 1`。
+- `/frame` 与 `/macro` 只读所在分片（一个大块恰落在一个分片内），不受兼容视图上限限制。分片不存在等同于没有帧：`/frame` 回 `204`，`/macro` 回 `count = 0` 的空包。它们**同时接受分片 ETag 与世界 ETag**：
+  - `If-Match` 头，或 `v=<去引号 ETag>&if-match=v`，钉的是哪个就按哪个比较，响应 `ETag` 也回那个；两个都不符回 `412`。
+  - 只带 `v=` 时同理：`v` 等于哪个就回哪个，并且是 immutable 缓存（见 5.6 版本缓存）。
+  - 什么都不带时回分片 ETag；分片不存在时回世界 ETag。
+  - `If-None-Match` 命中分片或世界 ETag 都回 `304`，`ETag` 为被命中的那个。
+
+#### 5.7.1 `GET`/`HEAD` `/api/v1/worlds/{world}/shards`
+
+分片清单。`Content-Type: application/json; charset=utf-8`，`Cache-Control: no-cache`，强 ETag = 世界 ETag，支持 gzip 协商（`Vary: Accept-Encoding`）。`If-Match` 不符回 `412`，`If-None-Match` 命中回 `304`；`v=` / `if-match=v` 同 5.6。未知世界或未分片的世界回 `404`。
+
+```json
+{
+  "shardSpan": 64,
+  "worldEtag": "\"9f…\"",
+  "paletteEtag": "\"5c…\"",
+  "shards": [
+    {"x": -1, "z": 0, "etag": "\"ab…\"", "count": 812}
+  ]
+}
+```
+
+- `shards` 按 `(x, z)` 升序。`x`/`z` 是**分片坐标**，`count` 是该分片的超区块数。
+- `worldEtag`、`paletteEtag`、`etag` 是**含双引号**的字符串值，和响应头里的写法一样，可以直接放进 `If-Match`。
+
+#### 5.7.2 `GET`/`HEAD` `/api/v1/worlds/{world}/palette`
+
+全世界共享的调色板。正文是 8 字节头（小端 `u32 uncompressedSize, u32 crc32`，CRC 针对压缩字节）加一个 Zstd 帧，头部格式与 5.6 `/frame` 相同；解压后就是 `vmap-spec-v1.md` 里调色板区的原始内容。`Content-Encoding: identity`，`Cache-Control: no-cache, no-transform`，强 ETag = 调色板 ETag，不支持 Range；条件请求与 `v=` 同 `/frame`。未知世界或未分片的世界回 `404`。
+
+调色板只追加，新版是旧版的超集，客户端持有的调色板只要包含分片使用的所有 ID 即可解码（更新的调色板也可读旧分片）；发现 id 越界时重新拉 `/palette`。
+
+#### 5.7.3 `GET`/`HEAD` `/api/v1/worlds/{world}/coords?sx={sx}&sz={sz}`
+
+只取一个分片的 YCR1（格式同 5.4.1，只含该分片的坐标）。强 ETag = 该分片 ETag，其余（gzip 协商、`Vary`、`Accept-Ranges: none`、条件请求、`v=` / `if-match=v`）同 5.4.1。
+
+- `sx`/`sz` 是分片坐标，十进制规范写法：可以带 `-`，不能写 `+`、前导零、`-0` 或小数，取值 `[-33554432, 33554431]`。只给一个或任一不合法回 `400`；未知世界或未分片的世界回 `404`。
+- **分片不存在**：请求带任意 `If-Match`（包括 `*`）或 `if-match=v` 时回 `412`；否则回 `204`，`Cache-Control: no-cache`，不带 ETag。
+
+客户端流程：
+
+1. `GET /shards`，记下 `worldEtag`、`paletteEtag` 与每个分片的 `etag`。
+2. `GET /palette`，带 `If-Match: <paletteEtag>`；`412` 就重新拉清单。
+3. 对需要的分片 `GET /coords?sx=&sz=`、`/frame`、`/macro`，带 `If-Match: <该分片 etag>`，可以并行。`412`：只丢弃这一个分片，重新拉清单拿它的新 ETag；`204`（`/coords?sx=&sz=`）：分片已经没了。
 
 ## 6. WebSocket `GET /ws/v1/live`
 
@@ -473,7 +532,7 @@ ETag: "…"
 {"type": "map_updated", "world": "world", "etag": "\"0123…cdef\"", "generation": 4, "superChunks": [[1, -2]]}
 ```
 
-`etag` 含引号，与随后 `map.vmap` 的 `ETag` 头一致。全图扫描期间不再每个 region 发布一次：服务端按批（默认累计 16 个 region 或距上次提交约 12 秒）合并写入并只发一条 `map_updated`，扫描结束后按 `compact-dead-ratio` 最多 compact 一次，客户端因此不会在扫图期反复遇到 `412`。`superChunks` 为 `[scX, scZ]` 列表。compact 时**必定**为 `[]`，表示偏移已全部作废（见 5.3 第 9 步）。增量发布只列出本次写入的超区块；空写入不会发这条消息。
+`etag` 含引号，与随后 `map.vmap` 的 `ETag` 头一致。全图扫描期间不再每个 region 发布一次：服务端按批（默认累计 16 个 region 或距上次提交约 12 秒）合并写入并只发一条 `map_updated`，扫描结束后按 `compact-dead-ratio` 最多 compact 一次，客户端因此不会在扫图期反复遇到 `412`。`superChunks` 为 `[scX, scZ]` 列表。compact 时**必定**为 `[]`，表示偏移已全部作废（见 5.3 第 9 步）。增量发布列出本次写入的超区块。分片世界另带 `paletteEtag` 和 `shards`；后者仅列受影响的分片，元素结构与 `/shards` 清单相同。跨片写入部分成功时也会通知：`superChunks: []` 让旧客户端重新同步，分片客户端按 `shards` 刷新。
 
 **markers_updated**（该世界标记增删成功后）：
 
@@ -512,5 +571,6 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 只有 `baked.json`、`/index` 与 `/coords` 可能是 gzip；`map.vmap` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
+- 只有 `baked.json`、`/index` 与 `/coords` 可能是 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
+- 分片世界里，世界 ETag、分片 ETag 和调色板 ETag 是三个不同的校验器；只有 `/frame`、`/macro` 同时接受分片与世界 ETag，其余路由只认自己那一个。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。

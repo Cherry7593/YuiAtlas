@@ -288,6 +288,15 @@ object AtlasPaths {
 
     fun mapsDir(data: Path): Path = data.toAbsolutePath().normalize().resolve(MAPS_DIR)
 
+    /** `<data>/maps/<id>` 分片目录（旧 `<id>.vmap` 由 ShardedVmapStore 自动迁移）；id 必须是纯 slug，不得逃出 maps 目录。 */
+    fun shardDir(data: Path, id: String): Path {
+        require(isValidId(id)) { "invalid map id: $id" }
+        val dir = mapsDir(data)
+        val sub = dir.resolve(id).normalize()
+        require(sub.parent == dir) { "map path escapes maps dir: $sub" }
+        return sub
+    }
+
     /** `<data>/maps/<id>.vmap`; rejects ids that are not plain slugs or would escape the maps folder. */
     fun storePath(data: Path, id: String): Path {
         require(isValidId(id)) { "invalid map id: $id" }

@@ -2,7 +2,7 @@ package org.tsl.yuiatlas.plugin
 
 import org.bukkit.World
 import org.tsl.yuiatlas.core.extract.Dimension
-import org.tsl.yuiatlas.core.vmap.VmapStore
+import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
@@ -41,7 +41,7 @@ class PaperWorldSet(
 
         /**
          * Builds the enabled worlds. Ids are assigned over *all* worlds (stable even when one is
-         * disabled); each store lives at `<data>/maps/<id>.vmap`. Performs file-system IO, so call it
+         * disabled); each store is a shard directory `<data>/maps/<id>` (a legacy `<id>.vmap` is migrated automatically). Performs file-system IO, so call it
          * off the server threads.
          */
         fun build(infos: List<PaperWorldInfo>, config: AtlasConfig, data: Path, warn: (String) -> Unit): PaperWorldSet {
@@ -56,7 +56,7 @@ class PaperWorldSet(
                 val id = ids.getValue(info.name)
                 if (id != AtlasPaths.worldId(info.name)) warn("世界 ${info.name} 的地图编号与其他世界冲突，已改用 $id")
                 val dimension = settings.dimension ?: dimensionOf(info.environment)
-                val store = VmapStore(AtlasPaths.storePath(data, id), dimension)
+                val store = ShardedVmapStore(AtlasPaths.shardDir(data, id), dimension)
                 worlds[id] = AtlasWorld(
                     id = id,
                     displayName = settings.displayName ?: info.name,

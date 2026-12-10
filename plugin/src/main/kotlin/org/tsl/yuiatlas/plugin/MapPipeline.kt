@@ -3,8 +3,11 @@ package org.tsl.yuiatlas.plugin
 import org.tsl.yuiatlas.core.extract.ChunkData
 import org.tsl.yuiatlas.core.extract.ExtractConfig
 import org.tsl.yuiatlas.core.extract.SuperChunkData
+import org.tsl.yuiatlas.core.vmap.ShardMeta
+import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
 import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
 import org.tsl.yuiatlas.core.vmap.VMAP_HEADER_SIZE
+import org.tsl.yuiatlas.core.vmap.WorldView
 import java.nio.file.NoSuchFileException
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
@@ -20,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
 /**
@@ -46,7 +50,10 @@ import kotlin.concurrent.withLock
  * end of the scan). Automatic compaction is skipped while a world is scanning and runs at most once when the scan ends.
  *
  * Shutdown never starts new IO: the running write transaction finishes (threads are never interrupted),
- * unstarted dirty marks are dropped with a warning and picked up by the next scan.
+ * unstarted dirty marks are dropped with a warning and picked up by the next scan. Every store transaction
+ * (`putAll`, shard / legacy compaction) runs under the shared side of [storeGate] and re-checks [closing] there;
+ * [close] sets [closing] and then waits for the exclusive side, so after [close] returns no write is running and
+ * none can start, and the next generation may open the same files.
  *
  * Callbacks ([capture], [updated], [warn]) are invoked from pipeline threads, never from a region thread.
  *
@@ -99,6 +106,8 @@ class MapPipeline(
     private val scanners: ExecutorService = Executors.newCachedThreadPool(daemon("YuiAtlas-map-scan"))
     private val started = AtomicBoolean()
     private val closing = AtomicBoolean()
+    /** Close barrier for store transactions (shared: one transaction; exclusive: [close] waiting them out). */
+    private val storeGate = ReentrantReadWriteLock()
     @Volatile private var ticker: ScheduledFuture<*>? = null
 
     val queueSize: Int get() = queue.size
@@ -151,7 +160,8 @@ class MapPipeline(
     /**
      * Stops the periodic flush and scans without starting new IO: write transactions already running are
      * allowed to finish (never interrupted), still-queued dirty marks are dropped with a warning (the next
-     * scan repairs them). Idempotent; blocks for a bounded time.
+     * scan repairs them). Idempotent. Waits without bound (and uninterruptibly) only for store transactions
+     * that are already running, never for chunk captures; every other wait is bounded.
      *
      * Every pool is always shut down, even when the waits are interrupted: an idle fixed-pool thread never
      * exits on its own and would pin the plugin class loader after an unload. An interrupted wait stops
@@ -163,6 +173,7 @@ class MapPipeline(
         maintenance.shutdown()
         scanners.shutdown()
         try {
+            awaitStoreIdle()
             if (!maintenance.awaitTermination(15, TimeUnit.SECONDS)) warn("YuiAtlas map: a flush/compaction is still running at shutdown; not interrupting it")
             if (!scanners.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: a scan is still running at shutdown; it stops after its current region")
             val left = queue.size
@@ -174,6 +185,33 @@ class MapPipeline(
             Thread.currentThread().interrupt()
         } finally {
             workers.shutdown()
+        }
+    }
+
+    /**
+     * Close barrier: [closing] is already set, so once the exclusive gate is acquired no store transaction is running
+     * and none can start (each re-checks [closing] under the shared gate). Unbounded and uninterruptible on purpose
+     * (fail closed): the next generation opens the same files with its own locks.
+     */
+    private fun awaitStoreIdle() {
+        val gate = storeGate.writeLock()
+        try {
+            while (!gate.tryLock(15, TimeUnit.SECONDS)) warn("YuiAtlas map: waiting for a running store write before releasing the map files")
+        } catch (_: InterruptedException) {
+            gate.lock()
+            Thread.currentThread().interrupt()
+        }
+        gate.unlock()
+    }
+
+    /** Runs [block] as one store transaction inside the close barrier; `null` (nothing started) once closing. */
+    private inline fun <T> storeOp(block: () -> T): T? {
+        val gate = storeGate.readLock()
+        gate.lock()
+        try {
+            return if (closing.get()) null else block()
+        } finally {
+            gate.unlock()
         }
     }
 
@@ -245,7 +283,7 @@ class MapPipeline(
                 }
                 s.liveUpdated.addAndGet(data.size.toLong())
                 notifyUpdated(world, data)
-                if (!s.scanning.get()) autoCompact(s) // a running scan compacts once when it ends
+                if (!s.scanning.get()) autoCompact(s, shardsOf(data)) // a running scan compacts once when it ends
             }
         } finally {
             if (deferred.isNotEmpty()) queue.addAll(deferred)
@@ -345,6 +383,7 @@ class MapPipeline(
                     fresh
                 }
             } catch (e: Exception) {
+                if (closing.get()) return false // the write was never started
                 // The batch keeps its previous renders; later batches are still attempted.
                 regionsSkipped += regions
                 s.chunkErrors.addAndGet(regions.toLong())
@@ -429,42 +468,68 @@ class MapPipeline(
         } finally {
             s.scanState = state
             s.scanFinishedAt = System.currentTimeMillis()
-            autoCompact(s, bypassCooldown = true) // at most one compaction per scan; never throws, skipped while closing
+            autoCompact(s, bypassCooldown = true) // include garbage left by live writes during the scan
             s.scanning.set(false)
         }
     }
 
     // ---- store ------------------------------------------------------------------------------------
 
+    /**
+     * `false` when the write failed or was never started (closing). A sharded `putAll` is atomic per shard only: when a
+     * failed write still published something (earlier shards or palette growth), an `updated` without superchunks makes
+     * the runtime re-inspect and diff shard etags, so meta and WS clients catch up without the unwritten superchunks
+     * being reported as rendered (they stay queued / keep their previous render).
+     */
     private fun write(s: WorldState, data: List<SuperChunkData>, source: String, sourceStates: Set<String> = emptySet()): Boolean {
         if (data.isEmpty()) return true
-        if (closing.get()) return false // never start a new write transaction during shutdown
-        return try {
-            s.world.store.putAll(data, java.time.Instant.now().epochSecond, sourceStates)
-            true
-        } catch (e: Exception) {
-            warn("YuiAtlas map: $source write of ${data.size} superchunks to ${s.world.id} failed: ${rootMessage(e)}")
-            false
-        }
+        val sharded = s.world.store as? ShardedVmapStore
+        val before = sharded?.view()?.etag
+        val ok = storeOp {
+            try {
+                s.world.store.putAll(data, java.time.Instant.now().epochSecond, sourceStates)
+                true
+            } catch (e: Exception) {
+                warn("YuiAtlas map: $source write of ${data.size} superchunks to ${s.world.id} failed: ${rootMessage(e)}")
+                false
+            }
+        } ?: return false
+        if (!ok && sharded != null && sharded.view().etag != before) notifyUpdated(s.world.id, emptyList())
+        return ok
     }
 
     private fun notifyUpdated(world: String, data: List<SuperChunkData>) =
         guarded("update callback") { updated(world, data.map { it.scX to it.scZ }) }
 
+    private fun shardsOf(data: List<SuperChunkData>): Set<Pair<Int, Int>> =
+        data.mapTo(HashSet()) { ShardedVmapStore.shardOf(it.scX) to ShardedVmapStore.shardOf(it.scZ) }
+
+    private fun wastedShare(m: ShardMeta): Double = if (m.fileSize > 0) (m.fileSize - m.liveBytes).toDouble() / m.fileSize else 0.0
+
     /**
-     * Measures the current file and live bytes after every write and compacts when the wasted share exceeds
-     * the threshold. No cached live size is trusted: live bytes can shrink (smaller rewrites) and the file
-     * can be replaced, so a stale estimate could suppress compaction indefinitely. The extra directory read
-     * is the same size as the one every `putAll` already performs. Never throws.
+     * Measures the store after every write (from the cheap [WorldView], never a world-level virtual snapshot)
+     * and compacts when the wasted share exceeds the threshold. Sharded stores judge only [dirtyShards] (the
+     * shards this write touched), each with its own cooldown, so a hot shard never forces a whole-map rewrite
+     * and other shards are never blocked. The legacy single-file store is judged as a whole. No cached live
+     * size is trusted. Never throws.
      */
-    private fun autoCompact(s: WorldState, bypassCooldown: Boolean = false) {
+    private fun autoCompact(s: WorldState, dirtyShards: Set<Pair<Int, Int>>? = null, bypassCooldown: Boolean = false) {
         val threshold = wasteThreshold ?: return
         if (closing.get()) return
-        val last = s.lastCompactAt
-        if (!bypassCooldown && compactCooldownMillis > 0 && last != null && System.currentTimeMillis() - last < compactCooldownMillis) return
         try {
-            val (file, live) = measure(s) ?: return
-            if (file > 0 && (file - live).toDouble() / file > threshold) compactNow(s)
+            val store = s.world.store
+            if (store is ShardedVmapStore) {
+                val view = measure(s) ?: return
+                val due = (dirtyShards ?: view.shards.keys).filter { k ->
+                    val m = view.shards[k]
+                    m != null && wastedShare(m) > threshold && (bypassCooldown || cooledDown(s.shardCompactAt[pack(k.first, k.second)]))
+                }
+                if (due.isNotEmpty()) compactShards(s, store, due)
+            } else {
+                if (!bypassCooldown && !cooledDown(s.lastCompactAt)) return
+                val (file, live) = measureLegacy(s) ?: return
+                if (file > 0 && (file - live).toDouble() / file > threshold) compactNow(s)
+            }
         } catch (e: NoSuchFileException) {
             return
         } catch (e: Exception) {
@@ -472,8 +537,19 @@ class MapPipeline(
         }
     }
 
-    /** `(file bytes, live bytes)`, or `null` when the store does not exist yet. */
-    private fun measure(s: WorldState): Pair<Long, Long>? = try {
+    private fun cooledDown(last: Long?): Boolean =
+        compactCooldownMillis <= 0 || last == null || System.currentTimeMillis() - last >= compactCooldownMillis
+
+    /** Sharded stores only: current [WorldView] (also recording the byte stats). */
+    private fun measure(s: WorldState): WorldView? {
+        val store = s.world.store as? ShardedVmapStore ?: return null
+        return store.view().also { v ->
+            s.storeBytes = v.totalFileBytes; s.storeLiveBytes = v.totalLiveBytes
+        }
+    }
+
+    /** Legacy single-file store: `(file bytes, live bytes)`, or `null` when the store does not exist yet. */
+    private fun measureLegacy(s: WorldState): Pair<Long, Long>? = try {
         s.world.store.read { r ->
             val h = r.readHeader()
             val index = h.indexCount.toLong() * VMAP_ENTRY_SIZE
@@ -485,19 +561,60 @@ class MapPipeline(
         null
     }
 
+    /**
+     * Manual compaction. Sharded: every shard whose wasted share exceeds the threshold (any garbage when
+     * automatic compaction is disabled), never an unconditional rewrite of every shard. Legacy: whole file.
+     */
     private fun compactNow(s: WorldState): Boolean {
-        if (closing.get() || !s.compacting.compareAndSet(false, true)) return false
+        if (closing.get()) return false
+        val store = s.world.store
+        if (store is ShardedVmapStore) {
+            val view = measure(s) ?: return false
+            val threshold = wasteThreshold ?: 0.0
+            val due = view.shards.values.filter { wastedShare(it) > threshold }.map { it.x to it.z }
+            return due.isNotEmpty() && compactShards(s, store, due)
+        }
+        if (!s.compacting.compareAndSet(false, true)) return false
         try {
-            if (measure(s) == null) return false
-            s.world.store.compact()
+            if (measureLegacy(s) == null) return false
+            storeOp { store.compact() } ?: return false
             s.compactions.incrementAndGet()
             s.lastCompactAt = System.currentTimeMillis()
-            measure(s)
+            measureLegacy(s)
             notifyUpdated(s.world.id, emptyList())
             return true
         } catch (e: Exception) {
             warn("YuiAtlas map: compaction of ${s.world.id} failed: ${rootMessage(e)}")
             return false
+        } finally {
+            s.compacting.set(false)
+        }
+    }
+
+    /**
+     * Compacts the given shards one by one; each takes only its own shard lock (not [WorldState.writeLock]),
+     * so scans and live writes to other shards continue. One `updated` for all.
+     */
+    private fun compactShards(s: WorldState, store: ShardedVmapStore, shards: List<Pair<Int, Int>>): Boolean {
+        if (closing.get() || !s.compacting.compareAndSet(false, true)) return false
+        var done = 0
+        try {
+            for ((sx, sz) in shards) {
+                try {
+                    if (storeOp { store.compactShard(sx, sz) } ?: break) {
+                        s.shardCompactAt[pack(sx, sz)] = System.currentTimeMillis()
+                        done++
+                    }
+                } catch (e: Exception) {
+                    warn("YuiAtlas map: compaction of ${s.world.id} shard ($sx,$sz) failed: ${rootMessage(e)}")
+                }
+            }
+            if (done == 0) return false
+            s.compactions.addAndGet(done.toLong())
+            s.lastCompactAt = System.currentTimeMillis()
+            measure(s)
+            notifyUpdated(s.world.id, emptyList()) // the runtime diffs shard etags, so compacted shards are announced
+            return true
         } finally {
             s.compacting.set(false)
         }
@@ -534,6 +651,8 @@ class MapPipeline(
         /** Packed superchunk -> epoch ms of its last live write (pruned after [liveProtectMillis]). */
         val recentLive = ConcurrentHashMap<Long, Long>()
         val compacting = AtomicBoolean()
+        /** Packed shard -> epoch ms of its last compaction (per-shard cooldown). */
+        val shardCompactAt = ConcurrentHashMap<Long, Long>()
         val compactions = AtomicLong()
         @Volatile var lastCompactAt: Long? = null
         @Volatile var storeBytes: Long? = null
