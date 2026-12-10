@@ -62,10 +62,11 @@ val webBuild = tasks.register<Exec>("webBuild") {
 
 tasks.processResources {
     dependsOn(webBuild)
-    inputs.property("version", project.version)
+    val pluginVersion = project.version.toString()
+    inputs.property("version", pluginVersion)
     filteringCharset = "UTF-8"
     filesMatching("plugin.yml") {
-        expand("version" to project.version)
+        expand("version" to pluginVersion)
     }
 }
 
@@ -98,10 +99,11 @@ tasks.register<JavaExec>("devServer") {
     workingDir = rootProject.projectDir
     maxHeapSize = "2g"
     systemProperty("yuiatlas.devRoot", rootProject.layout.buildDirectory.dir("dev-server").get().asFile.absolutePath)
-    systemProperty("java.io.tmpdir", rootProject.layout.buildDirectory.dir("tmp").get().asFile.absolutePath)
+    val scratch = rootProject.layout.buildDirectory.dir("tmp").get().asFile
+    systemProperty("java.io.tmpdir", scratch.absolutePath)
     args(
         (findProperty("devPort") ?: "8765").toString(),
         (findProperty("devStatic") ?: "").toString(),
     )
-    doFirst { rootProject.layout.buildDirectory.dir("tmp").get().asFile.mkdirs() }
+    doFirst { scratch.mkdirs() }
 }
