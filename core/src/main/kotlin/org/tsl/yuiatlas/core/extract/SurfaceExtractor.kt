@@ -318,6 +318,8 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             val hasBlocks = chunk.minBlockSectionY != null
             val minY = (chunk.minBlockSectionY ?: 0) shl 4
             val maxY = ((chunk.maxBlockSectionY ?: -1) + 1 shl 4) - 1
+            /** Highest section Y carrying a SkyLight array, or `null` if the chunk has no sky-light data at all. */
+            private val maxSkySectionY: Int? = chunk.sections.lastOrNull { it.skyLight != null }?.y
             private val minSec = chunk.minBlockSectionY ?: 0
             private val cache = arrayOfNulls<Decoded>(if (hasBlocks) chunk.maxBlockSectionY!! - minSec + 1 else 0)
 
@@ -353,7 +355,18 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
 
             fun biome(lx: Int, y: Int, lz: Int): String = chunk.biome(lx, y, lz) ?: BlockStates.DEFAULT_BIOME
             fun recordedSkyLight(lx: Int, y: Int, lz: Int): Int? = chunk.skyLight(lx, y, lz)
-            fun skyLight(lx: Int, y: Int, lz: Int): Int = chunk.skyLight(lx, y, lz) ?: defaultSky
+
+            /**
+             * Minecraft / Paper omits the `SkyLight` array for completely dark sections (all zeros).
+             * When the chunk has sky-light data in a higher section, a missing array at or below
+             * [maxSkySectionY] means `0` (shadow), not `defaultSky` (15).
+             */
+            fun skyLight(lx: Int, y: Int, lz: Int): Int {
+                chunk.skyLight(lx, y, lz)?.let { return it }
+                val hi = maxSkySectionY ?: return defaultSky
+                if ((y shr 4) <= hi) return 0
+                return if (flags(lx, y, lz) and OPAQUE != 0) 0 else defaultSky
+            }
             fun blockLight(lx: Int, y: Int, lz: Int): Int = chunk.blockLight(lx, y, lz)
         }
     }

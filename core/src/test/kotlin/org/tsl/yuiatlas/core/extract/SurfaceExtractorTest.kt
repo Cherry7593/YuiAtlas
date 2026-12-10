@@ -325,6 +325,32 @@ class SurfaceExtractorTest {
         assertTrue(b.any { it.x == 15 && it.z == 15 && it.y == 9 }, "sky-lit floor below threshold is kept")
     }
 
+    @Test
+    fun `missing SkyLight array below a lit section resolves to 0 instead of 15`() {
+        // Simulates Paper/Anvil omitting SkyLight on completely dark sections (sy=3 under a Y=100 stadium roof),
+        // while the upper section sy=6 carries a SkyLight array.
+        val chunks = LinkedHashMap<Pair<Int, Int>, ChunkData>()
+        for (cz in ringRange(0)) for (cx in ringRange(0)) {
+            val secs = (0..6).map { sy ->
+                val sky = if (sy == 6) NibbleArray.constant(15) else null
+                ChunkSection.of(sy, skyLight = sky) { _, ly, _ ->
+                    val wy = sy * 16 + ly
+                    when {
+                        wy == 100 -> "minecraft:grass_block[snowy=false]"
+                        wy in 56..62 -> water
+                        wy <= 55 -> stone
+                        else -> air
+                    }
+                }
+            }
+            chunks[cx to cz] = ChunkData(cx, cz, secs, status = "minecraft:full")
+        }
+        val b = blocks(SurfaceExtractor().extract(0, 0, chunks))
+        val waterRow = b.filter { it.y == 62 && it.state == water }
+        assertEquals(4096, waterRow.size)
+        assertTrue(waterRow.all { (it.light shr 4) == 0 }, "dark section with omitted SkyLight must stay in shadow (0), not 15")
+    }
+
     // ---- config / culling / light ----------------------------------------------------------------
 
     @Test
