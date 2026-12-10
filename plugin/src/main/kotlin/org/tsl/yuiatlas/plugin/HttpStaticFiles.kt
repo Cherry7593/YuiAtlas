@@ -114,6 +114,10 @@ internal class HttpStaticFiles(
             "vmap" to "application/octet-stream",
         )
 
+        // Bundled Vite assets use the default 8-character base64url content hash.
+        private val HASHED = Regex("""[\w.]+-[\w-]{8}\.(?:js|css)""")
+        fun isHashedAsset(fileName: String): Boolean = HASHED.matches(fileName)
+
         fun contentType(fileName: String): String {
             val dot = fileName.lastIndexOf('.')
             return if (dot < 0) "application/octet-stream" else TYPES[fileName.substring(dot + 1).lowercase()] ?: "application/octet-stream"

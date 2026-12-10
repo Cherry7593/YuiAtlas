@@ -28,16 +28,18 @@
 | 方法 | 路径 | 鉴权 | 缓存 | 说明 |
 |---|---|---|---|---|
 | `GET`/`HEAD` | `/` | 无 | 内置 `no-cache`，覆盖 `no-store` | 地图页 `index.html` |
-| `GET`/`HEAD` | `/assets/…` | 无 | 内置 `no-cache`，覆盖 `no-store` | 前端静态文件，单文件名须带扩展名 |
+| `GET`/`HEAD` | `/assets/…` | 无 | 内置带构建哈希的 JS/CSS 缓存一年（`public, immutable`）；其余内置 `no-cache`，覆盖 `no-store` | 前端静态文件，单文件名须带扩展名 |
 | `GET`/`HEAD` | `/api/v1/meta` | 无 | `no-cache` + 强 ETag | 公开元数据 |
 | `GET`/`HEAD` | `/api/v1/status` | Bearer（token 非空时） | `no-store` | 管线与运维快照 |
 | `GET`/`HEAD` | `/api/v1/players` | 无 | `no-store` | 在线玩家 |
 | `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；会协商 gzip（另一条是 `/index`） |
+| `GET`/`HEAD` | `/api/v1/resources/atlas/{i}.png?v={resourcesHash}` | 无 | 一年，`immutable` | 无损 PNG 图集页，见 4.4 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/index` | 无 | `no-cache` + 强 ETag | 同一快照的目录区间原字节，可 gzip，不支持 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/coords` | 无 | `no-cache` + 强 ETag | 同一快照的 LOD0 超区块坐标差分紧凑列表（YCR1），可 gzip，不支持 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/macro` | 无 | `no-cache, no-transform` + 强 ETag | 同一快照的 LOD2..4 大块低清聚合（YMCR v1），不支持 Range |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/frame` | 无 | 同 `/macro` | 同一快照的一帧，见 5.6 |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
 | `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
 
@@ -69,7 +71,7 @@ Content-Type: application/json; charset=utf-8
 允许时，响应回显请求的 `Origin`（不是 `*`），并：
 
 ```http
-Access-Control-Expose-Headers: ETag, Content-Range, Accept-Ranges, Content-Length, Content-Encoding, Last-Modified
+Access-Control-Expose-Headers: X-YuiAtlas-If-Match, ETag, Content-Range, Accept-Ranges, Content-Length, Content-Encoding, Last-Modified
 Vary: Origin
 ```
 
@@ -221,7 +223,9 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 ```
 
 - `pngs`：按字节去重的 base64 PNG。
-- `textures`：`png` 为下标；`anim` 仅动画贴图出现。
+- 旧包和超大贴图仍用 `textures[id].png` 指向 `pngs`；`w/h` 始终为单帧尺寸，`anim.order` 是源帧编号。
+- 新包可含 `atlases:[{sha256}, …]`，摘要绑定进 JSON 的 ETag。并行 GET `atlas/{i}.png?v=<本次 baked.json 的 ETag 去引号>`；缺版本 400、版本已切换 412（重新获取资源清单）、未知页 404，成功为 `image/png`。
+- `atlas:[i,start,frames]` 指向该页灰度 PNG 红通道的一段字节（逐行，无色彩转换）。设单帧像素数为 N，帧 f、像素 p 的下标为 j=f*N+p。若有 `pal:[offset,count]`，读 `R[start+j]` 作颜色编号；当 count>256 时高字节在 `R[start+frames*N+j]`。从顶层 `palette:{rgb,a}`（分别为 base64 RGB 三字节序列、直通 alpha 单字节序列）取第 offset+编号 项。无 `pal` 时每帧依次存 R/G/B/A 四个 N 字节的差分平面，每平面从 0 开始逐字节累加模 256。
 - `quads`：跨状态复用的扁平面。分量依次为 12 个位置 float、8 个 uv float、纹理 id、方向序号、剔除面序号或 -1、tintIndex、tintKind 序号、tintRgb、layer 序号、shade 覆盖序号或 -1、发光、环境光遮蔽（布尔编码为 0/1）。
 - `blocks` 的键是输入状态串。`t` 为轨道名小写。`o: 1` 表示不透明实心。`fl` 为流体名小写。`u: 0` 表示未解析。multipart 只有 `m`（每部分一组 `[weight, [quadIndex…]]`）；否则非空气、非流体轨道有 `a`。不重复像素数组。
 
@@ -304,8 +308,8 @@ ETag: "…"
 
 1. `GET` `bytes=0-127`，记下响应 `ETag` 与 `Content-Range` 总长。解码两个头槽，选代数最大且 CRC 通过的槽。
 2. 宏块客户端优先用同一 `If-Match` 取 `/coords`（见 5.4.1），可跳过本步的完整目录；其他客户端用**同一个** `If-Match: <该 ETag>` 拉取 `[indexOffset, indexOffset+40*indexCount)`，校验 `indexCrc32`。空目录（`indexCount=0`）不发零字节 Range 请求。
-3. 同样带 `If-Match` 拉取调色板 `[paletteOffset, paletteOffset+paletteSize)`，校验 CRC 再解压。
-4. 二分目录后，只请求条目上的 `[dataOffset, dataOffset+compressedSize)`，闭区间写成 `Range: bytes=start-(endExclusive-1)`，仍带同一 `If-Match`。校验压缩 CRC 再解压。
+3. 与步骤 2 并行，同样带 `If-Match` 拉取调色板 `[paletteOffset, paletteOffset+paletteSize)`，校验 CRC 再解压。
+4. 优先直接请求单帧（5.6）；若不支持该路由，二分目录后，只请求条目上的 `[dataOffset, dataOffset+compressedSize)`，闭区间写成 `Range: bytes=start-(endExclusive-1)`，仍带同一 `If-Match`。校验压缩 CRC 再解压。
 5. 任一步 `412`：丢弃已缓存的头、目录、调色板、载荷和偏移，从步骤 1 重来。禁止把旧目录的偏移套到新 ETag 上。
 6. `416`：不要用同一 Range 重试。重新读头；若 ETag 变了，按 412 处理。
 7. `404`：该世界 id 不在服务器配置中，不要当临时故障重试。
@@ -347,7 +351,7 @@ ETag: "…"
 - 顺序与目录里 LOD0 条目相同，即 `(scX, scZ)` 按有符号数升序。
 - 总长 `8 + 8*count`；空 LOD0 回 `count=0` 的 8 字节。
 
-启用 `/macro` 时，头、坐标和调色板就绪即可请求大块。首次需要单帧偏移时再取 `/index`（同一快照只加载一次）；换快照即取消旧加载，不复用偏移。不能从坐标证明旧网格仍有效时，保留画面并逐块替换。`/coords` 不可用则回退 5.4，`/index` 也不存在则按 5.3 读 Range；`/macro` 不存在则改为单超区块读取。
+启用 `/macro` 时，头、坐标和调色板就绪即可请求大块。仅当单帧直取不可用、确实需要偏移时才取 `/index`（同一快照只加载一次）；换快照即取消旧加载，不复用偏移。不能从坐标证明旧网格仍有效时，保留画面并逐块替换。`/coords` 不可用则回退 5.4，`/index` 也不存在则按 5.3 读 Range；`/macro` 不存在则改为单超区块读取。
 
 ### 5.5 `GET`/`HEAD` `/api/v1/worlds/{world}/macro`
 
@@ -407,7 +411,13 @@ ETag: "…"
 - 客户端必须严格校验：魔数、`version = 1`、`lod`/`span`/`mx`/`mz` 与请求一致、`localScX`/`localScZ` 在范围内且不重复、记录恰好读到正文末尾（无尾随字节）。每帧按 `vmap-spec-v1.md` 校验 CRC32、单帧边界与解压长度后，按对应 LOD 网格解码。
 - 调色板 id 引用**同一快照**的调色板；不同 ETag 的大块与调色板不得混用。
 
-客户端回退：`/macro` 返回 `404`（老服务端，或只托管静态 `map.vmap` 的对象存储）时，标记本服务器不支持大块聚合，改回 5.3 的逐超区块 Range 读取；`503`/`429`/`5xx` 为临时故障，可对同一 ETag 退避重试。收到非空 `map_updated.superChunks` 时，包含所列 `(scX, scZ)` 的大块（`floor(scX/span)`, `floor(scZ/span)`）与该坐标的逐块帧一并失效。
+客户端回退：`/macro` 返回 `404`（老服务端，或只托管静态 `map.vmap` 的对象存储）时，标记本服务器不支持大块聚合，改为 5.6 的逐帧读取（必要时回退到 Range）；`503`/`429`/`5xx` 为临时故障，可对同一 ETag 退避重试。收到非空 `map_updated.superChunks` 时，包含所列 `(scX, scZ)` 的大块（`floor(scX/span)`, `floor(scZ/span)`）与该坐标的逐块帧一并失效。
+
+### 5.6 `GET`/`HEAD` `/api/v1/worlds/{world}/frame?lod=0&x=-2&z=3`
+
+`lod` 为 0..4，`x/z` 为有符号 i32 超区块坐标（十进制格式同 5.5）。非法参数 400。快照存在但无此帧返回 **204**；未知世界或没有此路由为 **404**。成功的 200 正文是小端 `[u32 uncompressedSize, u32 crc32]` 加原 Zstd 帧；CRC32 针对压缩字节。与 `/macro` 相同：identity、无 Range、强 ETag；先检查 If-Match（412），再检查 If-None-Match（304）。客户端遇 404 回退到原目录 + Range，遇 412 重建快照，不因旧快照的并发响应关闭路由。
+
+**版本缓存**：上述 `/coords`、`/index`、`/macro`、`/frame` 均可附加 `v=<完整快照 ETag 去引号>`。与实际服务的快照一致时返回 `public, max-age=3600, immutable, no-transform`，否则保持原来的 no-cache 策略；条件检查不变，412 始终 no-store。若 `map.vmap` 响应宣告 `X-YuiAtlas-If-Match: v`，客户端可在上述版本 URL 加 `&if-match=v`，将 `v` **作为强 If-Match 前置条件**，版本不同必定 412。此形式避免 Chromium 对显式 If-Match 请求头绕开 HTTP 缓存；未宣告的服务端及所有 Range 读取仍使用标准条件头。
 
 ## 6. WebSocket `GET /ws/v1/live`
 

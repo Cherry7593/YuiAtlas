@@ -37,12 +37,12 @@ function setup(f: Fixture, options: VmapClientOptions = {}) {
   const server: { file: Fixture; respond?: Respond } = { file: f };
   const fetchFn: FetchFn = async (url, init) => {
     const headers = new Headers(init?.headers);
-    const call = { url, range: headers.get('Range'), match: headers.get('If-Match'), cache: init?.cache, signal: init?.signal };
+    const call = { url: url.replace(/[?&]v=[^&]*$/, ''), range: headers.get('Range'), match: headers.get('If-Match'), cache: init?.cache, signal: init?.signal };
     calls.push(call);
     return server.respond?.(call, server.file) ?? rangeResponse(call, server.file);
   };
   // These Range-protocol tests pin the map.vmap directory path; /index and /coords have their own tests.
-  const client = new VmapClient(URL, fetchFn, { indexUrl: null, coordsUrl: null, sleep: async (ms) => { sleeps.push(ms); }, ...options });
+  const client = new VmapClient(URL, fetchFn, { indexUrl: null, coordsUrl: null, frameUrl: null, sleep: async (ms) => { sleeps.push(ms); }, ...options });
   client.onChange((c) => changes.push(c));
   client.onInvalidate((s) => invalidations.push(s));
   const ranges = () => calls.map(({ range, match }) => [range, match]);
@@ -64,7 +64,7 @@ function deferred<T>() {
 }
 
 function metadataRanges(f: Fixture) {
-  return [[HEADER, null], [f.directoryRange, f.etag], [f.paletteRange, f.etag]];
+  return [[HEADER, null], [f.paletteRange, f.etag], [f.directoryRange, f.etag]];
 }
 
 describe('metadata reconciliation', () => {
@@ -85,8 +85,8 @@ describe('metadata reconciliation', () => {
     expect(invalidations).toHaveLength(1);
   });
   it('identifies baked bytes by the response ETag, not the requested meta hash', async () => {
-    const api = new Api('https://fixture.invalid/', async () => Response.json({ blocks: {} }, { headers: { ETag: '"B"' } }));
-    expect(await api.baked('A')).toEqual({ hash: 'B', json: { blocks: {} } });
+    const api = new Api('https://fixture.invalid/sub/', async () => Response.json({ atlases: [{ sha256: 'aa' }] }, { headers: { ETag: '"B"' } }));
+    expect(await api.baked('A')).toEqual({ hash: 'B', json: { atlases: [{ sha256: 'aa', url: 'https://fixture.invalid/sub/api/v1/resources/atlas/0.png?v=B' }] } });
   });
 });
 
@@ -377,7 +377,7 @@ describe('compressed directory route (/index)', () => {
     await client.open();
     expect(client.superChunks()).toEqual([[-2, 3]]);
     expect(client.stats).toMatchObject({ index: 1, directory: 0 });
-    expect(calls.find(c => c.url === INDEX)).toMatchObject({ match: f.etag, cache: 'no-store' });
+    expect(calls.find(c => c.url === INDEX)).toMatchObject({ match: f.etag, cache: 'force-cache' });
     expect(ranges().filter(([r]) => r === f.directoryRange)).toEqual([]);
   });
 
@@ -387,7 +387,7 @@ describe('compressed directory route (/index)', () => {
     server.respond = (call) => call.url === INDEX ? new Response('{"status":404}', { status: 404 }) : undefined;
     await client.open();
     expect(client.superChunks()).toEqual([[-2, 3]]);
-    expect(ranges().filter(([r]) => r !== null)).toEqual(metadataRanges(f));
+    expect(ranges().filter(([r]) => r !== null)).toEqual([[HEADER, null], [f.paletteRange, f.etag], [f.directoryRange, f.etag]]); // palette runs alongside /index
     await client.open('reset');
     expect(client.stats).toMatchObject({ index: 1, directory: 2 });
   });
@@ -495,7 +495,7 @@ describe('YCR1 coordinate list and lazy directory (/coords)', () => {
     expect(client.superChunkCount).toBe(3);
     expect(changes).toEqual([{ kind: 'open', superChunks: [], snapshot: 1, etag: f.etag }]);
     expect(ranges()).toEqual(lazyRanges(f));
-    expect(calls[1]).toMatchObject({ url: COORDS, cache: 'no-store' });
+    expect(calls[1]).toMatchObject({ url: COORDS, cache: 'force-cache' });
     // Absent frames are answered from the coordinate list without loading the directory.
     await expect(client.request(0, 0, 0, 0)).resolves.toBeNull();
     await expect(client.request(7, -2, 3, 0)).resolves.toBeNull();
@@ -532,7 +532,7 @@ describe('YCR1 coordinate list and lazy directory (/coords)', () => {
     await client.open();
     expect(client.directoryLoaded).toBe(true);
     expect(client.superChunks()).toEqual(CHUNKS);
-    expect(ranges()).toEqual([[HEADER, null], [null, f.etag], [f.directoryRange, f.etag], [f.paletteRange, f.etag]]);
+    expect(ranges()).toEqual([[HEADER, null], [null, f.etag], [f.paletteRange, f.etag], [f.directoryRange, f.etag]]);
     await client.open('reset');
     expect(client.stats).toMatchObject({ coords: 1, directory: 2 });
   });
@@ -674,5 +674,134 @@ describe('YCR1 coordinate list and lazy directory (/coords)', () => {
     expect(ranges().slice(seen)).toEqual(lazyRanges(after));
     expect(client.directoryLoaded).toBe(false);
     expect(changes.at(-1)).toMatchObject({ kind: 'partial', superChunks: [[-2, 3]], snapshot: 2 });
+  });
+});
+
+describe('single-frame route (/frame)', () => {
+  const FRAME = '/api/v1/worlds/world/frame';
+  const CHUNKS: [number, number][] = [[-2, 3], [-2, 4], [5, -1]];
+  const body = (raw: number, crc: number, payload: Uint8Array) => {
+    const out = new Uint8Array(8 + payload.length);
+    const v = new DataView(out.buffer);
+    v.setUint32(0, raw, true);
+    v.setUint32(4, crc, true);
+    out.set(payload, 8);
+    return out;
+  };
+  const answer = (call: RangeCall, f: Fixture) => {
+    if (!call.url.startsWith(FRAME)) return undefined;
+    const q = new globalThis.URL(call.url, 'http://x').searchParams;
+    if (call.match !== f.etag) return new Response(null, { status: 412 });
+    const e = f.entries.findIndex(x => x.lod === Number(q.get('lod')) && x.scX === Number(q.get('x')) && x.scZ === Number(q.get('z')));
+    if (e < 0) return new Response(null, { status: 204 });
+    const entry = f.entries[e]!;
+    return new Response(body(entry.uncompressedSize, entry.crc32, f.frames[e]!), { status: 200, headers: { ETag: f.etag } });
+  };
+  function frameSetup(f: Fixture, options: VmapClientOptions = {}) {
+    const s = setup(f, { frameUrl: FRAME, coordsUrl: '/api/v1/worlds/world/coords', ...options });
+    const hooks: { extra?: Respond } = {};
+    s.server.respond = (call, file) => hooks.extra?.(call, file) ??
+      (call.url === '/api/v1/worlds/world/coords' ? new Response(file.coords, { headers: { ETag: file.etag } }) : answer(call, file));
+    return { ...s, hooks };
+  }
+
+  it('reads a frame directly (LE rawSize+crc header), versioned by ETag, without loading the directory', async () => {
+    const f = snapshot(3n, 0, CHUNKS);
+    const { client, calls } = frameSetup(f);
+    await client.open();
+    const data = await client.request(0, -2, 3, 0);
+    const e = f.entries[0]!;
+    expect(data).toMatchObject({ etag: f.etag, snapshot: 1, entry: { scX: -2, scZ: 3, lod: 0, crc32: e.crc32, uncompressedSize: e.uncompressedSize } });
+    expect(unpack(new Uint8Array(data!.bytes), e.crc32, e.uncompressedSize)).toEqual(Uint8Array.of(0, 0));
+    expect(client.stats).toMatchObject({ directory: 0, index: 0 });
+    expect(client.frameSupported).toBe(true);
+    const frame = calls.find(c => c.url.startsWith(FRAME))!;
+    expect(frame).toMatchObject({ match: f.etag, cache: 'force-cache' });
+  });
+
+  it('answers absent frames (204) and resolves from the coordinate list', async () => {
+    const f = snapshot(3n, 0, CHUNKS);
+    const { client, calls, hooks } = frameSetup(f);
+    await client.open();
+    await expect(client.request(0, 0, 0, 0)).resolves.toBeNull();
+    expect(calls.filter(c => c.url.startsWith(FRAME))).toHaveLength(0);
+    expect(client.frameSupported).toBeNull();
+    hooks.extra = call => call.url.startsWith(FRAME) ? new Response(null, { status: 204, headers: { ETag: f.etag } }) : undefined;
+    await expect(client.request(0, -2, 3, 0)).resolves.toBeNull();
+    expect(client.frameSupported).toBe(true);
+    expect(client.stats.index).toBe(0);
+  });
+
+  it('falls back to Range reads on 404 and stops asking', async () => {
+    const f = snapshot(3n, 0, CHUNKS);
+    const { client, hooks, ranges, calls } = frameSetup(f);
+    hooks.extra = (call) => call.url.startsWith(FRAME) ? new Response(null, { status: 404 }) : undefined;
+    await client.open();
+    await expect(client.request(0, -2, 3, 0)).resolves.toMatchObject({ entry: f.entries[0], snapshot: 1 });
+    await expect(client.request(0, -2, 4, 0)).resolves.toMatchObject({ entry: f.entries[1] });
+    expect(client.frameSupported).toBe(false);
+    expect(calls.filter(c => c.url.startsWith(FRAME))).toHaveLength(1);
+    expect(ranges()).toContainEqual([frameRange(f.entries[0]!), f.etag]);
+  });
+
+  it('works without /coords on the new frame route', async () => {
+    const f = snapshot(3n, 0, CHUNKS);
+    const { client, hooks } = frameSetup(f);
+    hooks.extra = (call) => call.url === '/api/v1/worlds/world/coords' ? new Response(null, { status: 404 }) : undefined;
+    await client.open();
+    expect(client.directoryLoaded).toBe(true);
+    await expect(client.request(0, -2, 3, 0)).resolves.toMatchObject({ entry: { crc32: f.entries[0]!.crc32 } });
+  });
+
+  it('a 412 on a snapshot that already moved on neither resets the new one nor disables the route', async () => {
+    const before = snapshot(1n, 0, CHUNKS), after = snapshot(2n, 0, CHUNKS);
+    const { client, server, hooks, invalidations } = frameSetup(before);
+    await client.open();
+    const gate = deferred<Response>();
+    hooks.extra = (call) => call.url.startsWith(FRAME) && call.match === before.etag ? gate.promise : undefined;
+    const pending = client.request(0, -2, 3, 0);
+    await until(() => client.inFlight === 1);
+    server.file = after;
+    await client.mapUpdated(after.etag, [[-2, 3]]);
+    const invalidated = invalidations.length;
+    gate.resolve(new Response(null, { status: 412 }));
+    await expect(pending).resolves.toMatchObject({ etag: after.etag, snapshot: 2 });
+    expect(invalidations).toHaveLength(invalidated);
+    expect(client.frameSupported).toBe(true);
+  });
+
+  it('a current 412 rebuilds once and serves the request from the new snapshot', async () => {
+    const before = snapshot(1n, 0, CHUNKS), after = snapshot(2n, 0, CHUNKS);
+    const { client, server, hooks, invalidations } = frameSetup(before);
+    await client.open();
+    hooks.extra = (call) => {
+      if (!call.url.startsWith(FRAME) || call.match !== before.etag) return undefined;
+      server.file = after;
+      return new Response(null, { status: 412 });
+    };
+    await expect(client.request(0, -2, 3, 0)).resolves.toMatchObject({ etag: after.etag, snapshot: 2 });
+    expect(invalidations).toEqual([2]);
+    expect(client.frameSupported).toBe(true);
+  });
+
+  it('rejects a frame response shorter than its 8-byte header', async () => {
+    const f = snapshot(3n, 0, CHUNKS);
+    const { client, hooks } = frameSetup(f);
+    hooks.extra = (call, file) => call.url.startsWith(FRAME) ? new Response(new Uint8Array(4), { headers: { ETag: file.etag } }) : undefined;
+    await client.open();
+    await expect(client.request(0, -2, 3, 0)).rejects.toMatchObject({ status: 200 });
+  });
+
+  it('fetches /coords and the palette concurrently, both versioned and cacheable', async () => {
+    const f = snapshot(3n, 0, CHUNKS);
+    const { client, hooks, calls } = frameSetup(f);
+    const coords = deferred<Response>();
+    hooks.extra = (call) => call.url === '/api/v1/worlds/world/coords' ? coords.promise : undefined;
+    const opened = client.open();
+    await until(() => calls.some(c => c.range === f.paletteRange));
+    expect(calls.some(c => c.url === '/api/v1/worlds/world/coords')).toBe(true);
+    coords.resolve(new Response(f.coords, { headers: { ETag: f.etag } }));
+    await opened;
+    expect(client.state).toBe('ready');
   });
 });

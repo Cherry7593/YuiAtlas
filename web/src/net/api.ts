@@ -1,5 +1,7 @@
 /** Wire types of docs/http-api-v1.md and small JSON helpers. */
 
+import type { BakedJson } from '../resources/baked';
+
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export interface WorldMeta {
@@ -82,7 +84,7 @@ export class Api {
   constructor(readonly base: string, readonly fetchFn: FetchFn) {}
 
   meta(): Promise<Meta> {
-    return getJson<Meta>(this.fetchFn, apiUrl(this.base, 'api/v1/meta'));
+    return getJson<Meta>(this.fetchFn, apiUrl(this.base, 'api/v1/meta'), { cache: 'default' });
   }
 
   markers(world: string): Promise<Marker[]> {
@@ -94,13 +96,15 @@ export class Api {
   }
 
   /** The query is a cache hint; only the response ETag identifies the returned body. */
-  async baked(hash: string): Promise<{ hash: string; json: unknown }> {
+  async baked(hash: string): Promise<{ hash: string; json: BakedJson }> {
     const url = apiUrl(this.base, `api/v1/resources/baked.json${hash ? `?v=${encodeURIComponent(hash)}` : ''}`);
     const r = await this.fetchFn(url, { cache: hash ? 'default' : 'no-cache' });
     if (!r.ok) throw new HttpError(r.status, `${r.status} baked.json`);
     const tag = r.headers.get('ETag');
     if (!tag || !/^"[^"\r\n]+"$/.test(tag)) throw new HttpError(r.status, 'missing baked resource ETag');
-    return { hash: tag.slice(1, -1), json: await r.json() };
+    const served = tag.slice(1, -1), json = await r.json() as BakedJson;
+    json.atlases?.forEach((page, i) => { page.url = apiUrl(this.base, `api/v1/resources/atlas/${i}.png?v=${encodeURIComponent(served)}`); });
+    return { hash: served, json };
   }
 
   mapUrl(world: string): string {

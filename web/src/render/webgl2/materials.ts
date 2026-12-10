@@ -1,4 +1,5 @@
-import { COLORMAP_IDS, compileResources, QT, type BakedJson, type CompiledResources } from '../../resources/baked';
+import { HttpError } from '../../net/api';
+import { COLORMAP_IDS, compileResources, QT, type BakedJson, type BakedTextureJson, type CompiledResources } from '../../resources/baked';
 
 interface Page {
   texture: WebGLTexture;
@@ -181,62 +182,139 @@ export function animator(gl: WebGL2RenderingContext, pages: readonly Page[], ani
   };
 }
 
-/** Decode each unique source sheet once, then release it before the next decode. */
+const base64Bytes = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const int = (v: unknown, min = 0): v is number => Number.isInteger(v) && (v as number) >= min;
+
+/**
+ * Index pages are all fetched + decoded in parallel (raw pixels), then read back one at a time with a single
+ * full-page getImageData each. Legacy base64 sheets are decoded one by one exactly as before.
+ */
 export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJson, m: Materials, active: () => boolean): Promise<void> {
-  const groups = new Map<number, string[]>();
+  const atlasGroups = new Map<number, string[]>();
+  const pngGroups = new Map<number, string[]>();
   const layers = new Map(m.resources.layerIds.map((id, i) => [id, i] as const));
   for (const [id, tex] of Object.entries(json.textures)) {
-    const group = groups.get(tex.png);
-    if (group) group.push(id); else groups.set(tex.png, [id]);
+    const [groups, key] = tex.atlas ? [atlasGroups, tex.atlas[0]] : [pngGroups, tex.png ?? -1];
+    const group = groups.get(key);
+    if (group) group.push(id); else groups.set(key, [id]);
   }
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('无法读取材质颜色');
   const animations: Animation[] = [];
   const check = () => { if (!active()) throw new DOMException('资源加载已取消', 'AbortError'); };
-  for (const [png, ids] of groups) {
-    check();
-    const bytes = Uint8Array.from(atob(json.pngs[png]!), c => c.charCodeAt(0));
-    const image = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+  const draw = (image: ImageBitmap) => {
     try {
       check();
       canvas.width = image.width;
       canvas.height = image.height;
       ctx.drawImage(image, 0, 0);
     } finally { image.close(); }
-    for (const id of ids) {
-      const t = json.textures[id]!;
-      const cols = canvas.width / t.w, rows = canvas.height / t.h;
-      if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) throw new Error(`纹理帧尺寸无效：${id}`);
-      const frames: Uint8Array[] = [];
-      const frame = (i: number): Uint8Array => {
-        if (!Number.isInteger(i) || i < 0 || i >= cols * rows) throw new Error(`纹理帧编号无效：${id}`);
-        return frames[i] ??= new Uint8Array(ctx.getImageData((i % cols) * t.w, Math.floor(i / cols) * t.h, t.w, t.h).data.buffer);
-      };
-      const first = t.anim?.order[0] ?? 0;
-      const px = frame(first);
-      const map = COLORMAP_IDS.indexOf(id);
-      if (map >= 0) {
-        if (t.present) m.resources.colormaps[(['grass', 'foliage', 'dryFoliage'] as const)[map]!] = { width: t.w, height: t.h, rgba: px };
-        continue;
+  };
+
+  /** Uploads frame 0 (or fills a colormap) and records the animation; `read(i)` yields frame i as RGBA8. */
+  const place = (id: string, t: BakedTextureJson, count: number, read: (i: number) => Uint8Array) => {
+    const frames: Uint8Array[] = [];
+    const frame = (i: number): Uint8Array => {
+      if (!Number.isInteger(i) || i < 0 || i >= count) throw new Error(`纹理帧编号无效：${id}`);
+      return frames[i] ??= read(i);
+    };
+    const first = t.anim?.order[0] ?? 0;
+    const px = frame(first);
+    const map = COLORMAP_IDS.indexOf(id);
+    if (map >= 0) {
+      if (t.present) m.resources.colormaps[(['grass', 'foliage', 'dryFoliage'] as const)[map]!] = { width: t.w, height: t.h, rgba: px };
+      return;
+    }
+    const layer = layers.get(id)!;
+    const page = m.pageOf[layer]!, slice = m.sliceOf[layer]!;
+    upload(gl, m.pages[page]!, slice, px);
+    m.resources.layerAvg[layer] = averageRGB(px);
+    if (t.anim && t.anim.order.length > 1) {
+      const ends: number[] = [];
+      let end = 0;
+      t.anim.order.forEach((f, i) => { frame(f); ends.push(end += Math.max(1, t.anim!.times[i] ?? 1)); });
+      const levels = m.pages[page]!.levels;
+      const chains: Uint8Array[][] = [];
+      frames.forEach((f, i) => { if (f) chains[i] = mipChain(f, t.w, t.h, levels); });
+      animations.push({
+        page, slice, frames: chains, ends, order: t.anim.order,
+        blend: t.anim.interp ? chains[first]!.map(l => new Uint8Array(l.length)) : null, displayed: -1,
+      });
+    }
+  };
+
+  check();
+  let rgb = new Uint8Array(0), alpha = rgb;
+  if (atlasGroups.size) {
+    if (!json.palette) throw new Error('材质调色板缺失');
+    rgb = base64Bytes(json.palette.rgb);
+    alpha = base64Bytes(json.palette.a);
+    if (rgb.length !== alpha.length * 3) throw new Error('材质调色板长度不一致');
+  }
+  const abort = new AbortController();
+  const bitmaps = [...atlasGroups.keys()].map(async page => {
+    const url = json.atlases?.[page]?.url;
+    if (!url) throw new Error(`材质图集第 ${page} 页缺失`);
+    const res = await fetch(url, { signal: abort.signal });
+    if (!res.ok) throw new HttpError(res.status, `材质图集第 ${page} 页下载失败（HTTP ${res.status}）`);
+    return createImageBitmap(await res.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+  });
+  bitmaps.forEach(p => p.catch(() => {})); // awaited in order below; avoid unhandled rejections meanwhile
+  let next = 0;
+  try {
+    for (const [png, ids] of pngGroups) {
+      check();
+      const b64 = json.pngs[png];
+      if (b64 === undefined) throw new Error(`纹理缺少像素来源：${ids[0]}`);
+      draw(await createImageBitmap(new Blob([base64Bytes(b64)], { type: 'image/png' })));
+      for (const id of ids) {
+        const t = json.textures[id]!;
+        const cols = canvas.width / t.w, rows = canvas.height / t.h;
+        if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) throw new Error(`纹理帧尺寸无效：${id}`);
+        place(id, t, cols * rows, i => new Uint8Array(ctx.getImageData((i % cols) * t.w, Math.floor(i / cols) * t.h, t.w, t.h).data.buffer));
       }
-      const layer = layers.get(id)!;
-      const page = m.pageOf[layer]!, slice = m.sliceOf[layer]!;
-      upload(gl, m.pages[page]!, slice, px);
-      m.resources.layerAvg[layer] = averageRGB(px);
-      if (t.anim && t.anim.order.length > 1) {
-        const ends: number[] = [];
-        let end = 0;
-        t.anim.order.forEach((f, i) => { frame(f); ends.push(end += Math.max(1, t.anim!.times[i] ?? 1)); });
-        const levels = m.pages[page]!.levels;
-        const chains: Uint8Array[][] = [];
-        frames.forEach((f, i) => { if (f) chains[i] = mipChain(f, t.w, t.h, levels); });
-        animations.push({
-          page, slice, frames: chains, ends, order: t.anim.order,
-          blend: t.anim.interp ? chains[first]!.map(l => new Uint8Array(l.length)) : null, displayed: -1,
+    }
+    for (const ids of atlasGroups.values()) {
+      draw(await bitmaps[next++]!);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      const red = new Uint8Array(data.length >> 2); // the index stream is the red channel, row-major
+      for (let i = 0; i < red.length; i++) red[i] = data[i << 2]!;
+      for (const id of ids) {
+        const t = json.textures[id]!;
+        const [, start, count] = t.atlas!;
+        const [offset, colors] = t.pal ?? [0, 0];
+        const n = t.w * t.h;
+        if (!int(t.w, 1) || !int(t.h, 1) || !int(start) || !int(count, 1) || !int(offset) || !int(colors, t.pal ? 1 : 0) || colors > 65536 ||
+          start + (!t.pal ? 4 : colors > 256 ? 2 : 1) * count * n > red.length || offset + colors > alpha.length) throw new Error(`纹理索引数据无效：${id}`);
+        place(id, t, count, i => {
+          const out = new Uint8Array(n * 4);
+          if (!t.pal) {
+            let pos = start + i * 4 * n;
+            for (let c = 0; c < 4; c++) {
+              let value = 0;
+              for (let p = 0; p < n; p++) out[4 * p + c] = value = (value + red[pos++]!) & 255;
+            }
+            return out;
+          }
+          const lo = start + i * n;
+          for (let p = 0; p < n; p++) {
+            const k = red[lo + p]! | (colors > 256 ? red[lo + count * n + p]! << 8 : 0);
+            if (k >= colors) throw new Error(`纹理调色板索引越界：${id}`);
+            const c = offset + k;
+            out[p * 4] = rgb[c * 3]!;
+            out[p * 4 + 1] = rgb[c * 3 + 1]!;
+            out[p * 4 + 2] = rgb[c * 3 + 2]!;
+            out[p * 4 + 3] = alpha[c]!;
+          }
+          return out;
         });
       }
     }
+  } catch (err) {
+    abort.abort();
+    for (const p of bitmaps.slice(next)) p.then(b => b.close(), () => {});
+    throw err;
   }
   // One-time load step for the static layers; animations refresh their own mip chains afterwards.
   for (const p of m.pages) {

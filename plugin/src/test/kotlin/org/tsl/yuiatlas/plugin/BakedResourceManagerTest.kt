@@ -4,7 +4,10 @@ import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import com.google.gson.JsonParser
+import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import javax.imageio.ImageIO
@@ -165,6 +168,8 @@ class BakedResourceManagerTest {
         val reloaded = manager(jar)
         assertEquals(m.current().hash, reloaded.current().hash)
         assertContentEquals(m.current().gzip, reloaded.current().gzip)
+        assertEquals(m.current().atlases.size, reloaded.current().atlases.size)
+        m.current().atlases.indices.forEach { assertContentEquals(m.current().atlases[it], reloaded.current().atlases[it]) }
         val before = reloaded.current()
         reloaded.refresh(setOf("minecraft:stone"))
         assertSame(before, reloaded.current())
@@ -186,6 +191,81 @@ class BakedResourceManagerTest {
             assertEquals(good, again.current().hash)
             assertContentEquals(m.current().gzip, Files.readAllBytes(cache.resolve("baked-resources.json.gz")))
         }
+    }
+
+    private fun sha(b: ByteArray) = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun `atlas pages are hashed into the json and index exact sprite pixels`() {
+        val m = manager(vanillaJar())
+        m.refresh(setOf("minecraft:stone"))
+        val a = m.current()
+        assertEquals(1, a.atlases.size)
+        val root = JsonParser.parseString(text(a.json)).asJsonObject
+        assertEquals(a.atlases.map(::sha), root["atlases"].asJsonArray.map { it.asJsonObject["sha256"].asString })
+        val stone = root["textures"].asJsonObject["minecraft:block/stone"].asJsonObject
+        // 索引页：红通道（栅格值）为调色板下标，颜色取自 JSON 顶层 palette
+        val (page, start, frames) = stone["atlas"].asJsonArray.map { it.asInt }
+        val (off, count) = stone["pal"].asJsonArray.map { it.asInt }
+        assertEquals(listOf(1, 1), listOf(frames, count))
+        val pal = root["palette"].asJsonObject
+        val rgb = java.util.Base64.getDecoder().decode(pal["rgb"].asString)
+        val alpha = java.util.Base64.getDecoder().decode(pal["a"].asString)
+        val img = ImageIO.read(a.atlases[page].inputStream())
+        for (p in start until start + 256) {
+            val k = off + img.raster.getSample(p % img.width, p / img.width, 0)
+            val argb = listOf(alpha[k], rgb[3 * k], rgb[3 * k + 1], rgb[3 * k + 2]).fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF) }
+            assertEquals(0xFF808080.toInt(), argb)
+        }
+    }
+
+    @Test
+    fun `tampered atlas page is rejected and stale pages are removed`() {
+        val jar = vanillaJar()
+        Files.createDirectories(cache)
+        Files.write(cache.resolve("baked-resources.atlas-1.png"), byteArrayOf(1, 2, 3)) // 上次烘焙残留
+        val m = manager(jar)
+        m.refresh(setOf("minecraft:stone"))
+        val good = m.current().hash
+        assertTrue(Files.isRegularFile(cache.resolve("baked-resources.atlas-0.png")))
+        assertTrue(Files.notExists(cache.resolve("baked-resources.atlas-1.png")))
+
+        val page = cache.resolve("baked-resources.atlas-0.png")
+        val bytes = Files.readAllBytes(page)
+        bytes[bytes.size / 2] = (bytes[bytes.size / 2] + 1).toByte()
+        Files.write(page, bytes)
+        assertNotEquals(good, manager(jar).current().hash)
+        Files.delete(page)
+        assertNotEquals(good, manager(jar).current().hash)
+    }
+
+    @Test
+    fun `legacy v1 cache is served then upgraded with atlases on next refresh`() {
+        val jar = vanillaJar()
+        val m = manager(jar)
+        m.refresh(setOf("minecraft:stone"))
+        val good = m.current()
+
+        val legacy = """{"format":"yuiatlas-baked-v1","pngs":[],"textures":{},"quads":[],"blocks":{}}""".toByteArray()
+        val gz = ByteArrayOutputStream().also { bos -> GZIPOutputStream(bos).use { it.write(legacy) } }.toByteArray()
+        Files.write(cache.resolve("baked-resources.json"), legacy)
+        Files.write(cache.resolve("baked-resources.json.gz"), gz)
+        Files.delete(cache.resolve("baked-resources.atlas-0.png"))
+        Files.writeString(
+            cache.resolve("baked-resources.meta.json"),
+            """{"version":1,"fingerprint":"old","jsonSha256":"${sha(legacy)}","jsonSize":${legacy.size},
+               "gzipSha256":"${sha(gz)}","gzipSize":${gz.size},"packs":[],"states":["minecraft:stone"]}""",
+        )
+
+        val up = manager(jar)
+        assertContentEquals(legacy, up.current().json) // 校验通过的旧缓存先照常提供
+        assertTrue(up.current().atlases.isEmpty())
+        up.refresh(emptySet()) // 旧缓存的状态集合被保留，且必定重新烘焙
+        assertEquals(good.hash, up.current().hash)
+        assertEquals(1, up.current().atlases.size)
+        val meta = JsonParser.parseString(Files.readString(cache.resolve("baked-resources.meta.json"))).asJsonObject
+        assertEquals(2, meta["version"].asInt)
+        assertEquals(good.hash, manager(jar).current().hash)
     }
 
     @Test

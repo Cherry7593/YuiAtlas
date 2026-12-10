@@ -1,9 +1,8 @@
-import { Api, type WorldMeta } from './net/api';
+import { Api, HttpError, type WorldMeta } from './net/api';
 import { LiveSocket } from './net/liveSocket';
 import { CancelledError, VmapClient } from './net/vmapClient';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer } from './render/renderer';
-import type { BakedJson } from './resources/baked';
 import { WorldStream } from './stream/worldStream';
 import { MeshWorkerPool } from './worker/pool';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
@@ -126,19 +125,29 @@ async function start() {
     const observed = client, reconcile = observed?.metaReconciler();
     const meta = await api.meta();
     if (stopped) return;
-    if (meta.resourcesHash !== hash) {
-      const baked = await api.baked(meta.resourcesHash);
-      const json = baked.json as BakedJson;
+    // Start the snapshot handshake now. The animation loop (and thus meshing) starts after setResources.
+    if (initial) { worlds = meta.worlds; select(link.world ?? '', true); }
+    for (let attempt = 0; meta.resourcesHash !== hash; attempt++) {
+      const baked = await api.baked(attempt ? '' : meta.resourcesHash);
       if (stopped) return;
+      const json = baked.json;
       const pack = json?.format === 'yuiatlas-baked-v1' && Object.values(json.textures).some(t => t.present) ? json : null;
-      const tables = await renderer.loadResources(pack);
-      if (stopped) return;
-      pool.setResources(tables); hash = baked.hash; havePack = tables.hasResources;
-      stream?.resourcesChanged(); notices();
+      try {
+        const tables = await renderer.loadResources(pack);
+        if (stopped) return;
+        pool.setResources(tables); hash = baked.hash; havePack = tables.hasResources;
+        stream?.resourcesChanged(); notices();
+        break;
+      } catch (e) {
+        if (stopped) return;
+        // The pack changed between its manifest and PNG. Retry only resources, not the map handshake.
+        if (!(e instanceof HttpError && e.status === 412) || attempt >= 2) throw e;
+      }
     }
+    if (initial) return;
     if (client !== observed) { requested = true; return; }
     worlds = meta.worlds;
-    if (initial || !world || !worlds.some(w => w.id === world!.id)) select(initial ? link.world ?? '' : '', initial);
+    if (!world || !worlds.some(w => w.id === world!.id)) select('', false);
     else {
       world = worlds.find(w => w.id === world!.id)!;
       hud.worlds(worlds, world.id);

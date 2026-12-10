@@ -45,7 +45,7 @@ describe('VmapClient.fetchMacro', () => {
       return new Response(f.file.slice(start, end + 1), { status: 206, headers: { ETag: f.etag, 'Content-Range': `bytes ${start}-${end}/${f.file.length}` } });
     };
     const invalidations: number[] = [];
-    const client = new VmapClient(URL, fetchFn, { indexUrl: null, sleep: async () => {} });
+    const client = new VmapClient(URL, fetchFn, { indexUrl: null, frameUrl: null, sleep: async () => {} });
     client.onInvalidate(s => invalidations.push(s));
     return { client, calls, f, invalidations };
   }
@@ -57,7 +57,7 @@ describe('VmapClient.fetchMacro', () => {
     expect(client.macroSupported).toBeNull();
     await client.open();
     const data = await client.fetchMacro(3, -2, 5, 8);
-    expect(calls).toEqual([{ url: '/api/v1/worlds/world/macro?lod=3&mx=-2&mz=5&span=8', match: f.etag }]);
+    expect(calls).toEqual([{ url: '/api/v1/worlds/world/macro?lod=3&mx=-2&mz=5&span=8&v=g2', match: f.etag }]);
     expect(data).toMatchObject({ lod: 3, span: 8, mx: -2, mz: 5, etag: f.etag, snapshot: client.snapshot });
     expect([...new Uint8Array(data!.bytes)]).toEqual([1, 2, 3, 4]);
     expect(client.macroSupported).toBe(true);
@@ -125,7 +125,7 @@ describe('VmapClient.fetchMacro', () => {
         status: 206, headers: { ETag: current.etag, 'Content-Range': `bytes ${start}-${end}/${current.file.length}` },
       });
     };
-    const client = new VmapClient(URL, fetchFn, { indexUrl: null, sleep: async () => {} });
+    const client = new VmapClient(URL, fetchFn, { indexUrl: null, frameUrl: null, sleep: async () => {} });
     await client.open();
     // Three concurrent /macro requests start under f1
     const p1 = client.fetchMacro(2, 0, 0, 8);

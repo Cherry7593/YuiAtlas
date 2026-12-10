@@ -324,6 +324,7 @@ class AtlasHttpServer(
             }
             path == listOf("players") -> sendJson(ex, api.players(), CACHE_NONE, etag = false)
             path == listOf("resources", "baked.json") -> serveBaked(ex)
+            path.size == 3 && path[0] == "resources" && path[1] == "atlas" -> serveAtlas(ex, path[2])
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "markers" -> {
                 val body = api.markers(path[1])
                 if (body == null) sendError(ex, 404) else sendJson(ex, body, CACHE_REVALIDATE, etag = true)
@@ -332,6 +333,7 @@ class AtlasHttpServer(
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && (path[2] == "index" || path[2] == "coords") ->
                 serveIndex(ex, path[1], coords = path[2] == "coords")
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "macro" -> serveMacro(ex, path[1])
+            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "frame" -> serveFrame(ex, path[1])
             else -> sendError(ex, 404)
         }
     }
@@ -375,8 +377,7 @@ class AtlasHttpServer(
         val req = ex.req!!
         val baked = api.baked()
         val gzip = baked.gzip.isNotEmpty() && HttpEncoding.acceptsGzip(req.header("accept-encoding"))
-        val hash = baked.hash.takeIf { h -> h.isNotEmpty() && h.all { it.isLetterOrDigit() && it.code < 128 || it in "-_." } }
-            ?: HttpEncoding.digestTag(baked.json)
+        val hash = bakedHash(baked)
         val tag = "\"" + hash + "\""
         val cache = if (req.query["v"] == hash) CACHE_IMMUTABLE else CACHE_REVALIDATE
         ex.vary += "Accept-Encoding"
@@ -393,9 +394,97 @@ class AtlasHttpServer(
         send(ex, head, if (gzip) baked.gzip else baked.json)
     }
 
+    /** 对外版本号（即 resourcesHash / baked.json ETag 不透明值）：只接受 ASCII 字母数字与 `-_.`，否则用内容摘要 */
+    private fun bakedHash(baked: BakedAsset): String =
+        baked.hash.takeIf { h -> h.isNotEmpty() && h.all { it.isLetterOrDigit() && it.code < 128 || it in "-_." } }
+            ?: HttpEncoding.digestTag(baked.json)
+
+    /**
+     * 烘焙贴图图集 `GET /api/v1/resources/atlas/{i}.png?v=<resourcesHash>`：同一 [BakedAsset] 实例内取 hash 与图集，
+     * `v` 必须等于当前 hash，否则缺省 400、不符 412（`no-store`），绝不把新图集发给旧 baked.json 的 UV。
+     * 命中时 URL 即版本，强缓存 immutable；ETag `"<hash>-atlas-<i>"`，不支持 Range。序号越界或非规范十进制 404。
+     */
+    private fun serveAtlas(ex: Exchange, name: String) {
+        val index = ATLAS_NAME.matchEntire(name)?.groupValues?.get(1)?.toInt() ?: return sendError(ex, 404)
+        val baked = api.baked()
+        val hash = bakedHash(baked)
+        val v = ex.req!!.query["v"] ?: return sendError(ex, 400)
+        if (v != hash) return sendError(ex, 412)
+        val png = baked.atlases.getOrNull(index) ?: return sendError(ex, 404)
+        serveRanged(ex, png.size.toLong(), "\"$hash-atlas-$index\"", "image/png", CACHE_IMMUTABLE, null, ranges = false) { offset, n ->
+            png.copyOfRange(offset.toInt(), offset.toInt() + n)
+        }
+    }
+
     private val indexGzipCache = ConcurrentHashMap<String, Pair<String, ByteArray>>()
     private val coordsCache = ConcurrentHashMap<String, Pair<String, CoordsEntry>>()
-    private val macroIndexCache = ConcurrentHashMap<String, Pair<String, MacroTiles.Index>>()
+    private val frameIndexCache = ConcurrentHashMap<String, Pair<String, MacroTiles.Index>>()
+
+    /** LOD0..4 列式目录（/macro 与 /frame 共用），每个世界单飞构建并按快照 ETag 缓存 */
+    private fun frameIndex(world: String, s: VmapSnapshot): MacroTiles.Index =
+        frameIndexCache.pinned(world, s.etag) {
+            val h = s.header
+            val bytes = s.read(h.indexOffset, VMAP_ENTRY_SIZE * h.indexCount)
+            MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset)
+        }
+
+    /** 从快照按块原样流式输出一帧压缩字节 */
+    private fun writeFrame(ex: Exchange, s: VmapSnapshot, r: MacroTiles.Record) {
+        val out = ex.conn.output
+        var at = 0L
+        while (at < r.compressedSize) {
+            val n = minOf(r.compressedSize - at, limits.chunkSize.toLong()).toInt()
+            val bytes = s.read(r.offset + at, n)
+            if (bytes.size != n) throw EOFException("short frame read")
+            out.write(bytes)
+            at += n
+        }
+    }
+
+    /**
+     * 单帧 `GET /api/v1/worlds/{world}/frame?lod=<0..4>&x=<scX>&z=<scZ>`：免下载目录直接取一帧。
+     * 正文 = `u32 uncompressedSize, u32 crc32`（小端）+ 原 Zstd 帧字节（与 map.vmap 对应区间逐字节相同）。
+     * 快照中无此帧 → 204（带 ETag，无实体）。缓存、条件请求、编码、Range 语义与 /macro 相同。
+     */
+    private fun serveFrame(ex: Exchange, world: String) {
+        val store = api.map(world) ?: return sendError(ex, 404)
+        val req = ex.req!!
+        val q = MacroTiles.parseFrame(req.query) ?: return sendError(ex, 400)
+        store.snapshot { s ->
+            val etag = s.etag
+            val cache = snapshotCache(ex, etag, CACHE_VMAP) ?: return@snapshot
+            fun base(status: Int) = HttpResponseHead(status)
+                .set("Cache-Control", cache).set("ETag", etag)
+                .set("Accept-Ranges", "none").set("Content-Encoding", "identity")
+            req.header("if-match")?.let { im ->
+                if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
+            }
+            req.header("if-none-match")?.let { inm ->
+                if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
+            }
+            val r = frameIndex(world, s).find(q.lod, q.x, q.z) ?: return@snapshot send(ex, base(204), null)
+            commit(ex, base(200).set("Content-Type", "application/octet-stream"), MacroTiles.FRAME_HEADER_SIZE + r.compressedSize.toLong())
+            if (!ex.isHead) {
+                ex.conn.output.write(MacroTiles.frameHeader(r))
+                writeFrame(ex, s, r)
+            }
+            ex.conn.output.flush()
+        }
+    }
+
+    /**
+     * 快照派生路由的缓存策略：URL 带 `v=<去引号 ETag>` 且恰等于**本次实际服务**的快照时，该 URL 的内容永不再变 → immutable；
+     * 否则（缺 v、快照已更新）回落 [fallback]，保证旧 v 的 URL 永远不会把新快照字节当作永久缓存。错误响应由 [sendError] 强制 no-store。
+     */
+    private fun snapshotCache(ex: Exchange, etag: String, fallback: String): String? {
+        val query = ex.req!!.query
+        if (query["v"] == etag.removeSurrounding("\"")) return CACHE_SNAPSHOT
+        if (query["if-match"] != "v") return fallback
+        val head = HttpResponseHead(412).set("ETag", etag).set("Accept-Ranges", "none")
+        if (fallback == CACHE_VMAP) head.set("Content-Encoding", "identity")
+        sendError(ex, 412, head)
+        return null
+    }
 
     /** One representation per world per cache; matching readers never take the build lock. */
     private fun <T> ConcurrentHashMap<String, Pair<String, T>>.pinned(world: String, etag: String, build: () -> T): T =
@@ -413,12 +502,13 @@ class AtlasHttpServer(
         ex.vary += "Accept-Encoding"
         store.snapshot { s ->
             val etag = s.etag
+            val cache = snapshotCache(ex, etag, CACHE_REVALIDATE) ?: return@snapshot
             val h = s.header
             val size = VMAP_ENTRY_SIZE.toLong() * h.indexCount
             val type = "application/octet-stream"
             val gzip = HttpEncoding.acceptsGzip(req.header("accept-encoding"))
             if (!coords && (size == 0L || !gzip)) {
-                serveRanged(ex, size, etag, type, CACHE_REVALIDATE, null, ranges = false) { offset, n ->
+                serveRanged(ex, size, etag, type, cache, null, ranges = false) { offset, n ->
                     val bytes = s.read(h.indexOffset + offset, n)
                     if (bytes.size != n) throw EOFException("short index read")
                     bytes
@@ -426,7 +516,7 @@ class AtlasHttpServer(
                 return@snapshot
             }
             fun base(status: Int) = HttpResponseHead(status)
-                .set("Cache-Control", CACHE_REVALIDATE).set("ETag", etag).set("Accept-Ranges", "none")
+                .set("Cache-Control", cache).set("ETag", etag).set("Accept-Ranges", "none")
             req.header("if-match")?.let { im ->
                 if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
             }
@@ -494,8 +584,9 @@ class AtlasHttpServer(
         val q = MacroTiles.parse(req.query) ?: return sendError(ex, 400)
         store.snapshot { s ->
             val etag = s.etag
+            val cache = snapshotCache(ex, etag, CACHE_VMAP) ?: return@snapshot
             fun base(status: Int) = HttpResponseHead(status)
-                .set("Cache-Control", CACHE_VMAP).set("ETag", etag)
+                .set("Cache-Control", cache).set("ETag", etag)
                 .set("Accept-Ranges", "none").set("Content-Encoding", "identity")
             req.header("if-match")?.let { im ->
                 if (!EntityTags.ifMatch(im, etag)) return@snapshot sendError(ex, 412, base(412))
@@ -503,11 +594,7 @@ class AtlasHttpServer(
             req.header("if-none-match")?.let { inm ->
                 if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
             }
-            val records = macroIndexCache.pinned(world, etag) {
-                val h = s.header
-                val bytes = s.read(h.indexOffset, VMAP_ENTRY_SIZE * h.indexCount)
-                MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset)
-            }.records(q)
+            val records = frameIndex(world, s).records(q)
             val total = MacroTiles.responseSize(records)
             if (total > MacroTiles.MAX_RESPONSE) return@snapshot sendError(ex, 413, base(413))
             commit(ex, base(200).set("Content-Type", "application/octet-stream"), total)
@@ -519,14 +606,7 @@ class AtlasHttpServer(
                     header.clear().put(r.localX.toByte()).put(r.localZ.toByte())
                         .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32)
                     out.write(header.array())
-                    var at = 0L
-                    while (at < r.compressedSize) {
-                        val n = minOf(r.compressedSize - at, limits.chunkSize.toLong()).toInt()
-                        val bytes = s.read(r.offset + at, n)
-                        if (bytes.size != n) throw EOFException("short macro frame read")
-                        out.write(bytes)
-                        at += n
-                    }
+                    writeFrame(ex, s, r)
                 }
             }
             out.flush()
@@ -547,7 +627,8 @@ class AtlasHttpServer(
     }
 
     /**
-     * 内置资源：内容摘要强 ETag + `no-cache`，支持单段 Range。
+     * 内置资源：内容摘要强 ETag，支持单段 Range；文件名带构建 hash（`app-<hash>.js` 等，见
+     * [HttpStaticFiles.isHashedAsset]）时 immutable 强缓存，其余（含 index.html）`no-cache`。
      * 覆盖目录文件：mtime/长度不足以当强校验器，故不发 ETag/Last-Modified，`no-store`，`Accept-Ranges: none`，
      * 忽略 Range，按打开时的句柄与长度流式输出整份文件。
      */
@@ -556,7 +637,8 @@ class AtlasHttpServer(
         val type = HttpStaticFiles.contentType(c.name)
         if (c.bytes != null) {
             val bytes = c.bytes
-            serveRanged(ex, bytes.size.toLong(), c.etag, type, CACHE_REVALIDATE, null) { offset, n ->
+            val cache = if (HttpStaticFiles.isHashedAsset(c.name)) CACHE_IMMUTABLE else CACHE_REVALIDATE
+            serveRanged(ex, bytes.size.toLong(), c.etag, type, cache, null) { offset, n ->
                 bytes.copyOfRange(offset.toInt(), offset.toInt() + n)
             }
             return
@@ -610,6 +692,7 @@ class AtlasHttpServer(
         fun base(status: Int) = HttpResponseHead(status).set("Cache-Control", cache).also { h ->
             if (etag != null) h.set("ETag", etag)
             h.set("Accept-Ranges", if (ranges) "bytes" else "none")
+            if (strictRange) h.set("X-YuiAtlas-If-Match", "v")
             if (lastModified != null) h.set("Last-Modified", lastModified)
             if (contentEncoding != null) h.set("Content-Encoding", contentEncoding)
         }
@@ -761,11 +844,16 @@ class AtlasHttpServer(
 
         const val ALLOW = "GET, HEAD, OPTIONS"
         const val JSON = "application/json; charset=utf-8"
-        const val EXPOSE = "ETag, Content-Range, Accept-Ranges, Content-Length, Content-Encoding, Last-Modified"
+        const val EXPOSE = "X-YuiAtlas-If-Match, ETag, Content-Range, Accept-Ranges, Content-Length, Content-Encoding, Last-Modified"
         const val CACHE_NONE = "no-store"
         const val CACHE_REVALIDATE = "no-cache"
         const val CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
         const val CACHE_VMAP = "no-cache, no-transform"
+        /** URL 已用 `v=<快照 ETag>` 钉死版本的快照派生响应 */
+        const val CACHE_SNAPSHOT = "public, max-age=3600, immutable, no-transform"
+
+        /** 图集序号：规范十进制（无前导零），至多 4 位 */
+        val ATLAS_NAME = Regex("(0|[1-9][0-9]{0,3})\\.png")
 
         fun sha256(s: String): ByteArray = MessageDigest.getInstance("SHA-256").digest(s.toByteArray(UTF_8))
 

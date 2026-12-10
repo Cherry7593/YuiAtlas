@@ -1,7 +1,7 @@
-/** Snapshot-pinned VMAP reader (§5): macros need only coordinates; single-frame reads share a lazy directory. */
+/** Snapshot-pinned VMAP reader (§5): direct packets need only coordinates; Range fallback shares a lazy directory. */
 import { HttpError, type FetchFn } from './api';
 import {
-  HEADER_SIZE, LOD_LEVELS, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
+  HEADER_SIZE, LOD_LEVELS, MAX_BLOCK, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
   type VmapEntry, type VmapHeader, type VmapPalette,
 } from '../vmap/format';
 import { MACRO_MAX_BYTES } from '../vmap/macro';
@@ -55,6 +55,12 @@ export interface VmapClientOptions {
   macroUrl?: string | null;
   /** YCR1 coordinate list route (lazy directory). Default: `…/coords` next to a `…/map.vmap` URL; null disables it. */
   coordsUrl?: string | null;
+  /**
+   * Single-frame route. Default: `…/frame` next to a `…/map.vmap` URL; null disables it.
+   * `GET frame?lod=&x=&z=&v=<etag>` + `If-Match`: 200 = LE u32 rawSize, LE u32 crc32, then the compressed frame;
+   * 204 = no such frame; 404 = old server (falls back to Range reads); 412 = stale snapshot.
+   */
+  frameUrl?: string | null;
   concurrency?: number;
   retries?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -120,6 +126,12 @@ const strongTag = (s: string | null): s is string => s !== null && /^"[\x21\x23-
 const transient = (status: number) => [429, 502, 503, 504].includes(status);
 const checked = (signal: AbortSignal) => { if (signal.aborted) throw new CancelledError(); };
 const coordKey = (x: number, z: number) => `${x}:${z}`;
+/** A different snapshot always has a different URL. */
+function versioned(url: string, etag: string, extra = ''): string {
+  const [path, query] = url.split('?', 2) as [string, string | undefined];
+  const v = `v=${encodeURIComponent(etag.replace(/"/g, ''))}`;
+  return `${path}?${[query, extra, v].filter(Boolean).join('&')}`;
+}
 const NO_COORDS = new Int32Array(0);
 const YCR1 = 0x59435231; // ASCII "YCR1" read big-endian
 
@@ -299,12 +311,22 @@ export class VmapClient {
   readonly indexUrl: string | null;
   readonly macroUrl: string | null;
   readonly coordsUrl: string | null;
+  readonly frameUrl: string | null;
+  /** `/frame` availability: null = not tried yet, false after a 404 or an unusable answer (old server). */
+  frameSupported: boolean | null = null;
+  private urlPin = false;
+  // Chromium bypasses its HTTP cache for literal If-Match. Use the equivalent URL precondition
+  // only when the pinned header response advertises it; older servers still get the standard header.
+  private pinnedFetch(url: string, etag: string, signal: AbortSignal) {
+    return this.urlPin ? this.fetchFn(url + '&if-match=v', { signal }) :
+      this.fetchFn(url, { headers: { 'If-Match': etag }, cache: 'force-cache', signal });
+  }
   private readonly disabled = new Set<'coords' | 'index'>();
   private readonly rejected: Partial<Record<'coords' | 'index', string>> = {};
   /** `/macro` availability: null = not tried yet, false after a 404 or an unusable answer (static hosting). */
   macroSupported: boolean | null = null;
-  /** Snapshot+ETag whose `/macro` answered 412: only a second 412 on a *rebuilt* snapshot carrying the same ETag disables `/macro`. */
-  private macroRejected: { etag: string; snapshot: number } | null = null;
+  // Only a second 412 on a *rebuilt* snapshot with the same ETag disables that packet route.
+  private readonly packetRejected: Partial<Record<'macro' | 'frame', { etag: string; snapshot: number }>> = {};
 
   constructor(readonly url: string, private readonly fetchFn: FetchFn, opts: VmapClientOptions = {}) {
     this.concurrency = opts.concurrency ?? 6;
@@ -316,7 +338,9 @@ export class VmapClient {
     this.indexUrl = opts.indexUrl !== undefined ? opts.indexUrl : sibling('index');
     this.macroUrl = opts.macroUrl !== undefined ? opts.macroUrl : sibling('macro');
     this.coordsUrl = opts.coordsUrl !== undefined ? opts.coordsUrl : sibling('coords');
+    this.frameUrl = opts.frameUrl !== undefined ? opts.frameUrl : sibling('frame');
     if (!this.macroUrl) this.macroSupported = false;
+    if (!this.frameUrl) this.frameSupported = false;
   }
 
   /** Fires after a new snapshot is pinned (never for a failed refresh). */
@@ -517,18 +541,34 @@ export class VmapClient {
       this.rejectedRanges.clear();
     }
     const count = header.indexCount / LOD_LEVELS;
-    const bytes = size && this.macroSupported !== false && Number.isInteger(count)
-      ? await this.routeBytes('coords', etag, 8 + 8 * count, signal) : null;
-    checked(signal);
-    const list = bytes && decodeCoords(bytes, count);
-    if (bytes && !list) this.disabled.add('coords');
-    const directory = list ? null : await this.fetchDirectory(etag, length, header, signal);
-    const coords = list ?? lod0Coords(directory!);
-    this.stats.palette++;
-    const pal = await this.range(header.paletteOffset, header.paletteSize, etag, length, signal);
-    checked(signal);
-    const palette = decodePalette(unpack(pal.bytes, header.paletteCrc32, header.paletteRawSize));
-    return { etag, length, header, directory, coords, palette };
+    // The palette depends only on the header: fetch it concurrently with /coords or /index (or the Range directory).
+    const work = new AbortController();
+    const link = () => work.abort();
+    signal.addEventListener('abort', link, { once: true });
+    const ws = work.signal;
+    try {
+      const meta = async () => {
+        const bytes = size && this.macroSupported !== false && Number.isInteger(count)
+          ? await this.routeBytes('coords', etag, 8 + 8 * count, ws) : null;
+        checked(ws);
+        const list = bytes && decodeCoords(bytes, count);
+        if (bytes && !list) this.disabled.add('coords');
+        const directory = list ? null : await this.fetchDirectory(etag, length, header, ws);
+        return { directory, coords: list ?? lod0Coords(directory!) };
+      };
+      this.stats.palette++;
+      const [{ directory, coords }, pal] = await Promise.all([
+        meta(), this.range(header.paletteOffset, header.paletteSize, etag, length, ws),
+      ]);
+      checked(signal);
+      const palette = decodePalette(unpack(pal.bytes, header.paletteCrc32, header.paletteRawSize));
+      return { etag, length, header, directory, coords, palette };
+    } catch (e) {
+      work.abort(); // one failed half must not leave the other in flight
+      throw e;
+    } finally {
+      signal.removeEventListener('abort', link);
+    }
   }
 
   private async fetchDirectory(etag: string, length: bigint, header: VmapHeader, signal: AbortSignal): Promise<VmapEntry[]> {
@@ -590,7 +630,7 @@ export class VmapClient {
     this.stats[route]++;
     let r: Response | undefined;
     try {
-      r = await this.fetchFn(url, { headers: { 'If-Match': etag }, cache: 'no-store', signal });
+      r = await this.pinnedFetch(versioned(url, etag), etag, signal);
       checked(signal);
       if (r.status === 412) {
         this.rejected[route] = etag;
@@ -644,6 +684,7 @@ export class VmapClient {
         if (cl !== null && (!/^\d+$/.test(cl) || BigInt(cl) !== BigInt(len))) throw new HttpError(206, 'unexpected Content-Length');
         const bytes = await exactBody(r, len, signal);
         checked(signal);
+        if (etag === null) this.urlPin = r.headers.get('X-YuiAtlas-If-Match') === 'v';
         return { bytes, etag: tag, length };
       } catch (e) {
         if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
@@ -691,70 +732,73 @@ export class VmapClient {
         mx < -(2 ** 31) || mx >= 2 ** 31 || mz < -(2 ** 31) || mz >= 2 ** 31) throw new RangeError('invalid macro tile');
     if (this.state !== 'ready' || !this.etag) throw new StaleSnapshotError('snapshot not ready');
     const etag = this.etag, snapshot = this.snapshot;
-    const sig = signal ?? new AbortController().signal;
-    const [path, query] = this.macroUrl.split('?', 2) as [string, string | undefined];
-    const url = `${path}?${query ? `${query}&` : ''}lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`;
+    const url = versioned(this.macroUrl, etag, `lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`);
+    const body = await this.packet('macro', url, etag, snapshot, signal ?? new AbortController().signal);
+    return body ? { lod, span, mx, mz, bytes: body.buffer, etag, snapshot } : null;
+  }
+
+  /** Both optional packet routes share retry, version checks and capability detection.
+   * null = no frame (204); undefined = unsupported, use the directory/Range path. */
+  private async packet(route: 'frame' | 'macro', url: string, etag: string, snapshot: number, signal: AbortSignal) {
+    const flag = route === 'macro' ? 'macroSupported' : 'frameSupported';
+    const max = route === 'macro' ? MACRO_MAX_BYTES : MAX_BLOCK + 8;
+    const current = () => !this.disposed && this.snapshot === snapshot && this.etag === etag;
     for (let attempt = 0; ; attempt++) {
-      checked(sig);
-      this.stats.macro++;
+      checked(signal);
+      if (route === 'macro') this.stats.macro++;
       let r: Response | undefined;
       let delay = Math.min(8000, 400 * 2 ** (attempt + 1));
       try {
-        try {
-          r = await this.fetchFn(url, { headers: { 'If-Match': etag }, cache: 'no-store', signal: sig });
-        } catch (e) {
-          checked(sig);
-          throw new HttpError(503, `macro fetch failed: ${(e as Error)?.message ?? e}`);
-        }
-        checked(sig);
-        if (r.status === 404 || r.status === 400 || r.status === 405 || r.status === 501) {
-          this.macroSupported = false;
-          return null;
-        }
+        try { r = await this.pinnedFetch(url, etag, signal); }
+        catch (e) { throw new HttpError(503, `${route} fetch failed: ${e}`); }
+        checked(signal);
+        if (!current()) throw new StaleSnapshotError();
         if (r.status === 412) {
-          this.stats.stale++;
-          // If the client already moved on (WS map_updated or another concurrent 412 started a reload),
-          // a 412 for this older ETag is expected and must never disable `/macro`.
-          if (this.disposed || this.snapshot !== snapshot || this.etag !== etag) {
-            throw new StaleSnapshotError();
-          }
-          if (this.macroRejected && this.macroRejected.etag === etag && this.macroRejected.snapshot !== snapshot) {
-            // The rebuilt snapshot still carries this ETag (map.vmap's own If-Match accepts it): a host whose
-            // /macro never matches must not wipe the map forever. Use per-superchunk Range reads instead.
-            this.macroSupported = false;
-            return null;
-          }
-          this.macroRejected = { etag, snapshot };
-          // Same as a frame 412 (§5.3 step 5): rebuild once.
-          void this.open('reset').catch(() => {});
-          throw new StaleSnapshotError();
+          const prev = this.packetRejected[route];
+          if (prev?.etag === etag && prev.snapshot !== snapshot) { this[flag] = false; return undefined; }
+          this.packetRejected[route] = { etag, snapshot };
+          if (route === 'macro') { this.stats.stale++; void this.open('reset').catch(() => {}); }
+          throw new StaleSnapshotError(); // queued /frame requests are re-pinned by start()
         }
+        const absent = route === 'frame' && r.status === 204;
+        if ([400, 404, 405, 501].includes(r.status) || ((absent || r.status === 200) && r.headers.get('ETag') !== etag)) {
+          this[flag] = false;
+          return undefined;
+        }
+        if (absent) { this[flag] = true; return null; }
         if (r.status !== 200) {
           const retry = Number(r.headers.get('Retry-After'));
-          if (Number.isFinite(retry) && retry > 0) delay = Math.min(10, retry) * 1000;
-          throw new HttpError(r.status, `macro: expected 200, got ${r.status}`);
+          if (retry > 0) delay = Math.min(10, retry) * 1000;
+          throw new HttpError(r.status, `${route}: expected 200, got ${r.status}`);
         }
-        if (r.headers.get('ETag') !== etag) {
-          // A 200 for another representation means If-Match was ignored: not a usable macro route.
-          this.macroSupported = false;
-          return null;
-        }
-        const cl = r.headers.get('Content-Length');
-        if (cl !== null && (!/^\d+$/.test(cl) || Number(cl) > MACRO_MAX_BYTES)) throw new HttpError(413, 'macro response too large');
-        const coding = r.headers.get('Content-Encoding');
+        const cl = r.headers.get('Content-Length'), coding = r.headers.get('Content-Encoding');
+        if (cl !== null && (!/^\d+$/.test(cl) || Number(cl) > max)) throw new HttpError(413, `${route} response too large`);
         const bytes = cl !== null && (!coding || coding === 'identity')
-          ? await exactBody(r, Number(cl), sig) : await boundedBody(r, MACRO_MAX_BYTES, sig);
-        checked(sig);
-        this.macroSupported = true;
-        return { lod, span, mx, mz, bytes: bytes.buffer, etag, snapshot };
+          ? await exactBody(r, Number(cl), signal) : await boundedBody(r, max, signal);
+        checked(signal);
+        if (!current()) throw new StaleSnapshotError();
+        this[flag] = true;
+        return bytes;
       } catch (e) {
-        checked(sig);
-        if (e instanceof StaleSnapshotError || !(e instanceof HttpError) || !transient(e.status) || attempt >= this.retries) throw e;
+        checked(signal);
+        if (!(e instanceof HttpError) || !transient(e.status) || attempt >= this.retries) throw e;
       } finally {
         if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
       }
-      await this.backoff(delay, sig);
+      await this.backoff(delay, signal);
     }
+  }
+
+  private async fetchFrame(q: QueuedRequest, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null | undefined> {
+    const url = versioned(this.frameUrl!, etag, `lod=${q.lod}&x=${q.scX}&z=${q.scZ}`);
+    const body = await this.packet('frame', url, etag, snapshot, signal);
+    if (!body) return body;
+    if (body.length <= 8) throw new HttpError(200, 'short frame body');
+    const v = new DataView(body.buffer, body.byteOffset, 8);
+    const uncompressedSize = v.getUint32(0, true), crc32 = v.getUint32(4, true);
+    if (!uncompressedSize || uncompressedSize > MAX_BLOCK) throw new HttpError(200, 'invalid frame rawSize');
+    const entry = { scX: q.scX, scZ: q.scZ, lod: q.lod, dataOffset: 0n, compressedSize: body.length - 8, uncompressedSize, crc32, updatedAtSec: 0n };
+    return { entry, bytes: body.slice(8).buffer, etag, snapshot };
   }
 
   setPriority(lod: number, scX: number, scZ: number, priority: number): void {
@@ -789,7 +833,8 @@ export class VmapClient {
 
   private pump(): void {
     if (this.dirLoad) return;
-    if (this.state === 'ready' && !this.directoryLoaded) {
+    const direct = this.frameUrl !== null && this.frameSupported !== false;
+    if (this.state === 'ready' && !this.directoryLoaded && !direct) {
       // Lazy snapshot: absent frames resolve from the coordinate list; the rest wait for one shared load.
       let waiting = false;
       for (const q of this.queue.values()) {
@@ -807,15 +852,16 @@ export class VmapClient {
       let best: QueuedRequest | null = null;
       for (const q of this.queue.values()) if (!q.abort && (!best || q.priority < best.priority)) best = q;
       if (!best) return;
+      // Direct frames need no directory: the coordinate list already says whether a frame exists.
       const entry = this.find(best.lod, best.scX, best.scZ);
-      if (!entry) {
+      if (direct ? !this.hasFrame(best.lod, best.scX, best.scZ) : !entry) {
         this.queue.delete(best.key);
         best.result.resolve(null);
-      } else void this.start(best, entry);
+      } else void this.start(best, direct ? undefined : entry);
     }
   }
 
-  private async start(q: QueuedRequest, entry: VmapEntry): Promise<void> {
+  private async start(q: QueuedRequest, entry: VmapEntry | undefined): Promise<void> {
     const controller = q.abort = new AbortController();
     const signal = controller.signal;
     const etag = this.etag!;
@@ -823,14 +869,21 @@ export class VmapClient {
     this.active++;
     this.stats.frames++;
     try {
-      const { bytes } = await this.range(entry.dataOffset, entry.compressedSize, etag, this.length, signal);
+      let frame: FrameData | null | undefined;
+      if (entry) {
+        const { bytes } = await this.range(entry.dataOffset, entry.compressedSize, etag, this.length, signal);
+        frame = { entry, bytes: bytes.buffer, etag, snapshot };
+      } else frame = await this.fetchFrame(q, etag, snapshot, signal);
       checked(signal);
+      if (frame === undefined) { q.abort = null; return; } // no /frame route: pump() requeues it on the Range path
       this.queue.delete(q.key);
-      q.result.resolve({ entry, bytes: bytes.buffer, etag, snapshot });
+      q.result.resolve(frame);
     } catch (e) {
       if (signal.aborted) return;
       const err = e instanceof Error ? e : new Error(String(e));
       if (err instanceof StaleSnapshotError || err instanceof RangeRejected) {
+        // A concurrent refresh already retired this snapshot: its rebuild serves the request; never reset the new one.
+        if (this.snapshot !== snapshot || this.etag !== etag) { q.abort = null; return; }
         this.stats.stale++;
         if (++q.reloads > 8) {
           this.queue.delete(q.key);

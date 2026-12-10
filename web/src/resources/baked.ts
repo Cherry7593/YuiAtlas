@@ -57,11 +57,30 @@ export enum Fluid {
 
 export const TRACK_NAMES = ['air', 'cube', 'custom', 'fluid', 'invisible'] as const;
 
+/**
+ * One sprite (see `BakedResourcesJson.kt`). Indexed: `atlas` = [page, start, frames] into an index page's red
+ * channel. `pal` = [offset, count] for indexed colour, or absent for channel deltas. Without `atlas`,
+ * use the legacy `png` sheet (row-major frame grid).
+ */
+export interface BakedTextureJson {
+  png?: number;
+  atlas?: [page: number, start: number, frames: number];
+  pal?: [offset: number, count: number];
+  w: number;
+  h: number;
+  present: boolean;
+  anim?: { order: number[]; times: number[]; interp: boolean };
+}
+
 /** Raw JSON shape. */
 export interface BakedJson {
   format: string;
   pngs: string[];
-  textures: Record<string, { png: number; w: number; h: number; present: boolean; anim?: { order: number[]; times: number[]; interp: boolean } }>;
+  /** Index pages; `url` is attached by the client (api.ts), never sent by the server. */
+  atlases?: { sha256: string; url?: string }[];
+  /** All sprite palettes concatenated: base64 R,G,B per colour and base64 straight alpha per colour. */
+  palette?: { rgb: string; a: string };
+  textures: Record<string, BakedTextureJson>;
   quads: (number | string)[][];
   blocks: Record<string, BakedBlockJson>;
 }

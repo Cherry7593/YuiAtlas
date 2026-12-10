@@ -11,6 +11,9 @@ import java.util.zip.CRC32
  * YMCR v1（全小端）：18 字节头 `"YMCR" u8 version=1, u8 lod, u8 span, u8 0, i32 mx, i32 mz, u16 count`，
  * 随后 count 条 `u8 localScX, u8 localScZ, u32 compressedSize, u32 uncompressedSize, u32 crc32, bytes[compressedSize]`。
  * 帧字节是 VMAP 文件中的原 Zstd 帧，服务端不解压也不重压。
+ *
+ * 同一索引也服务 `GET /api/v1/worlds/{world}/frame?lod=&x=&z=`（单帧，LOD0..4）：
+ * 正文为 8 字节头 `u32 uncompressedSize, u32 crc32`（小端），随后 `compressedSize` 字节原帧；快照中不存在该帧时 204。
  */
 internal object MacroTiles {
     const val MAGIC = "YMCR"
@@ -24,6 +27,12 @@ internal object MacroTiles {
     private const val VMAP_HEADER = 128L
     val LODS = setOf(2, 3, 4)
     val SPANS = setOf(8, 16)
+    /** 单帧响应头：`u32 uncompressedSize, u32 crc32`（小端） */
+    const val FRAME_HEADER_SIZE = 8
+    val FRAME_LODS = 0..4
+
+    /** 单帧查询：(lod, scX, scZ) */
+    data class FrameQuery(val lod: Int, val x: Int, val z: Int)
 
     data class Query(val lod: Int, val mx: Int, val mz: Int, val span: Int) {
         val minScX: Long get() = mx.toLong() * span
@@ -32,21 +41,30 @@ internal object MacroTiles {
 
     private val INT = Regex("-?(0|[1-9][0-9]{0,9})")
 
+    private fun Map<String, String>.int(name: String): Int? = this[name]?.takeIf(INT::matches)?.toLongOrNull()
+        ?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
+
+    /** `/frame` 严格解析：`lod` 0..4，`x`/`z` 为 i32 十进制；否则 null（→ 400） */
+    fun parseFrame(query: Map<String, String>): FrameQuery? {
+        val lod = query.int("lod")?.takeIf { it in FRAME_LODS } ?: return null
+        val x = query.int("x") ?: return null
+        val z = query.int("z") ?: return null
+        return FrameQuery(lod, x, z)
+    }
+
     /** 严格解析；任一参数缺失、非十进制、越界或不在白名单内时返回 null（→ 400） */
     fun parse(query: Map<String, String>): Query? {
-        fun int(name: String): Int? = query[name]?.takeIf(INT::matches)?.toLongOrNull()
-            ?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
-        val lod = int("lod")?.takeIf { it in LODS } ?: return null
-        val span = int("span")?.takeIf { it in SPANS } ?: return null
-        val mx = int("mx") ?: return null
-        val mz = int("mz") ?: return null
+        val lod = query.int("lod")?.takeIf { it in LODS } ?: return null
+        val span = query.int("span")?.takeIf { it in SPANS } ?: return null
+        val mx = query.int("mx") ?: return null
+        val mz = query.int("mz") ?: return null
         return Query(lod, mx, mz, span)
     }
 
     /** 一条将要输出的子帧（文件内原字节区间） */
     class Record(val localX: Int, val localZ: Int, val offset: Long, val compressedSize: Int, val uncompressedSize: Int, val crc32: Int)
 
-    /** 快照目录里 LOD2..4 条目的列式副本，(scX, scZ) 升序；按大块范围二分查询 */
+    /** 快照目录里 LOD0..4 条目的列式副本，每级 (scX, scZ) 升序；按大块范围或单帧坐标二分查询 */
     class Index private constructor(private val levels: Array<Level?>) {
         private class Level(
             val x: IntArray, val z: IntArray, val offset: LongArray,
@@ -63,6 +81,14 @@ internal object MacroTiles {
                 }
                 return lo
             }
+        }
+
+        /** 单帧精确查找；不存在时 null。返回记录的 localX/localZ 恒为 0 */
+        fun find(lod: Int, x: Int, z: Int): Record? {
+            val level = levels.getOrNull(lod) ?: return null
+            val i = level.lowerBound(x, z)
+            if (i >= level.size || level.x[i] != x || level.z[i] != z) return null
+            return Record(0, 0, level.offset[i], level.csize[i], level.usize[i], level.crc[i])
         }
 
         /** 大块内实际存在的子超区块，按 (scX, scZ) 升序 */
@@ -102,7 +128,7 @@ internal object MacroTiles {
                     counts[lod]++
                 }
                 val levels = arrayOfNulls<Level>(5)
-                for (lod in 2..4) if (counts[lod] > 0) {
+                for (lod in 0..4) if (counts[lod] > 0) {
                     val n = counts[lod]
                     levels[lod] = Level(IntArray(n), IntArray(n), LongArray(n), IntArray(n), IntArray(n), IntArray(n))
                 }
@@ -133,6 +159,11 @@ internal object MacroTiles {
     /** 整个响应的字节数（头 + 全部记录） */
     fun responseSize(records: List<Record>): Long =
         HEADER_SIZE + records.sumOf { RECORD_HEADER_SIZE.toLong() + it.compressedSize }
+
+    /** 单帧响应头 */
+    fun frameHeader(r: Record): ByteArray =
+        ByteBuffer.allocate(FRAME_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(r.uncompressedSize).putInt(r.crc32).array()
 
     fun header(q: Query, count: Int): ByteArray {
         require(count in 0..q.span * q.span)

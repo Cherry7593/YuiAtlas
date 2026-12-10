@@ -16,8 +16,11 @@ import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
-/** 烘焙产物：原始 JSON、gzip 压缩副本，以及 JSON 内容的 SHA-256（十六进制，可作 ETag）。 */
-class BakedAsset(val json: ByteArray, val gzip: ByteArray, val hash: String)
+/**
+ * 烘焙产物：原始 JSON、gzip 压缩副本，以及 JSON 内容的 SHA-256（十六进制，可作 ETag）。
+ * [atlases] 为 JSON `atlases[i]` 对应的图集 PNG；JSON 内含各图集哈希，故 [hash] 也覆盖图集内容。
+ */
+class BakedAsset(val json: ByteArray, val gzip: ByteArray, val hash: String, val atlases: List<ByteArray> = emptyList())
 
 /**
  * 管理烘焙资源（方块模型、贴图）的生成与缓存。
@@ -27,8 +30,10 @@ class BakedAsset(val json: ByteArray, val gzip: ByteArray, val hash: String)
  * - 状态集合只增不减：每次 [refresh] 与此前见过的状态取并集，保证产物稳定。
  * - 输入（状态集合、原版 jar、资源包的名称/大小/修改时间）未变化时不会重新烘焙。
  * - 原版 jar 缺失或烘焙失败时降级：保留旧产物，若无旧产物则输出不含模型的空产物。
- * - 缓存写入 `data/cache/baked-resources.json`、`.json.gz` 与 `.meta.json`（元数据含指纹、状态集合、包名及两个文件的 SHA-256/大小，最后写入）；
+ * - 缓存写入 `data/cache/baked-resources.json`、`.json.gz`、`baked-resources.atlas-<i>.png` 与 `.meta.json`
+ *   （元数据含指纹、状态集合、包名及各文件的 SHA-256/大小，最后写入）；
  *   加载时重新校验磁盘文件哈希，任一不符（截断、损坏、半更新）即丢弃并重新烘焙。
+ * - 旧版（version 1，无图集）缓存校验通过后先照常提供，但首次 [refresh] 必定重新烘焙以生成图集。
  * - 日志与 [packNames] 只含文件名，不暴露服务器绝对路径。
  */
 class BakedResourceManager(
@@ -167,19 +172,21 @@ class BakedResourceManager(
     // ------------------------------------------------------------ encode / persist
 
     private fun encode(res: BakedResources): BakedAsset {
-        val json = BakedResourcesJson.toJson(res).toByteArray(StandardCharsets.UTF_8)
+        val enc = BakedResourcesJson.encode(res)
+        val json = enc.json.toString().toByteArray(StandardCharsets.UTF_8)
         val bos = ByteArrayOutputStream()
-        GZIPOutputStream(bos).use { it.write(json) }
-        return BakedAsset(json, bos.toByteArray(), sha256(json))
+        object : GZIPOutputStream(bos) { init { def.setLevel(9) } }.use { it.write(json) }
+        return BakedAsset(json, bos.toByteArray(), sha256(json), enc.atlases)
     }
 
     private fun persist(a: BakedAsset, fp: String, names: List<String>, states: List<String>) {
         try {
             Files.createDirectories(dir)
+            a.atlases.forEachIndexed { i, png -> atomicWrite(dir.resolve(atlasName(i)), png) }
             atomicWrite(dir.resolve(JSON_NAME), a.json)
             atomicWrite(dir.resolve(GZ_NAME), a.gzip)
             val meta = JsonObject().apply {
-                addProperty("version", 1)
+                addProperty("version", VERSION)
                 addProperty("fingerprint", fp)
                 addProperty("jsonSha256", a.hash)
                 addProperty("jsonSize", a.json.size)
@@ -190,12 +197,16 @@ class BakedResourceManager(
             }
             // 元数据最后写入：它是缓存有效的唯一凭证
             atomicWrite(dir.resolve(META_NAME), GSON.toJson(meta).toByteArray(StandardCharsets.UTF_8))
+            // 清理上次烘焙多出的图集页
+            var i = a.atlases.size
+            while (Files.deleteIfExists(dir.resolve(atlasName(i)))) i++
         } catch (e: Exception) {
             warnOnce("persist", "烘焙产物写入磁盘失败，仅保留在内存: ${e.javaClass.simpleName}")
         }
     }
 
-    private class Persisted(val asset: BakedAsset, val fingerprint: String, val packs: List<String>, val states: List<String>)
+    /** [fingerprint] 为 null 表示旧版缓存：可先提供，但下次 [refresh] 必须重新烘焙。 */
+    private class Persisted(val asset: BakedAsset, val fingerprint: String?, val packs: List<String>, val states: List<String>)
 
     private fun loadPersisted(): Persisted? {
         val jsonFile = dir.resolve(JSON_NAME)
@@ -203,7 +214,8 @@ class BakedResourceManager(
         val metaFile = dir.resolve(META_NAME)
         if (!Files.isRegularFile(jsonFile) || !Files.isRegularFile(gzFile) || !Files.isRegularFile(metaFile)) return null
         val meta = JsonParser.parseString(String(Files.readAllBytes(metaFile), StandardCharsets.UTF_8)).asJsonObject
-        if (meta.get("version").asInt != 1) return null
+        val version = meta.get("version").asInt
+        if (version != 1 && version != VERSION) return null
         val fp = meta.get("fingerprint").asString.takeIf { it.isNotEmpty() } ?: return null
         val json = Files.readAllBytes(jsonFile)
         val gzip = Files.readAllBytes(gzFile)
@@ -212,9 +224,15 @@ class BakedResourceManager(
         if (jsonHash != meta.get("jsonSha256").asString || sha256(gzip) != meta.get("gzipSha256").asString) return null
         // gzip 必须能解出与 JSON 完全一致的内容
         if (!GZIPInputStream(gzip.inputStream()).use { it.readBytes() }.contentEquals(json)) return null
+        val pages = if (version == 1) null else JsonParser.parseString(String(json, StandardCharsets.UTF_8)).asJsonObject.getAsJsonArray("atlases")
+        val atlases = pages?.mapIndexed { i, e ->
+            val png = Files.readAllBytes(dir.resolve(atlasName(i)))
+            if (sha256(png) != e.asJsonObject.get("sha256").asString) return null
+            png
+        }.orEmpty()
         val packs = meta.getAsJsonArray("packs").map { it.asString }
         val states = meta.getAsJsonArray("states").map { it.asString }
-        return Persisted(BakedAsset(json, gzip, jsonHash), fp, packs, states)
+        return Persisted(BakedAsset(json, gzip, jsonHash, atlases), fp.takeIf { version == VERSION }, packs, states)
     }
 
     private fun warnOnce(key: String, message: String) {
@@ -225,10 +243,13 @@ class BakedResourceManager(
         const val JSON_NAME = "baked-resources.json"
         const val GZ_NAME = "baked-resources.json.gz"
         const val META_NAME = "baked-resources.meta.json"
+        /** 2：新增图集页（`atlases`）；1：仅 `pngs` 的旧格式。 */
+        const val VERSION = 2
         val GSON = GsonBuilder().disableHtmlEscaping().create()
 
-        fun sha256(bytes: ByteArray): String =
-            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        fun atlasName(i: Int) = "baked-resources.atlas-$i.png"
+
+        fun sha256(bytes: ByteArray): String = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
     }
 }
 

@@ -61,7 +61,7 @@ class AtlasServiceTest {
         assertTrue(root.header("content-type").contains("text/html"), root.header("content-type"))
         assertTrue(root.text().contains("YuiAtlas"))
 
-        val js = http.exchange("GET", "/assets/app.js")
+        val js = http.exchange("GET", appPath(root.text()))
         assertEquals(200, js.statusCode())
         assertTrue(js.header("content-type").contains("javascript"), js.header("content-type"))
         assertTrue(js.text().contains("api/v1/meta"))
@@ -353,6 +353,8 @@ internal class Probe(private val port: Int) {
         return client.send(b.build(), HttpResponse.BodyHandlers.ofByteArray())
     }
 }
+
+internal fun appPath(html: String): String = Regex("""/assets/app-[\w-]+\.js""").find(html)!!.value
 
 internal fun HttpResponse<ByteArray>.header(name: String): String =
     headers().firstValue(name).orElse("")
