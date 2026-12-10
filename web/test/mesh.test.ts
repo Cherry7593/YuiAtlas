@@ -285,11 +285,11 @@ describe('LOD1–4 grid mesh', () => {
     expect(readQuads(m.translucent)).toEqual([]);
   });
 
-  it('caps far-field neighbour skirts so high-altitude builds do not extrude pillars to ground', () => {
+  it('extends far-field neighbour skirts all the way to ground so tall towers never float mid-air', () => {
     const { pal, res } = resources();
-    const g = grid(4, [{ x: 0, z: 0, state: STONE, y: 500 }, { x: 1, z: 0, state: WATER, y: 62 }]);
+    const g = grid(4, [{ x: 0, z: 0, state: STONE, y: 200 }, { x: 1, z: 0, state: WATER, y: 62 }]);
     const m = meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 });
     const wall = atDir(readQuads(m.solid), Dir.EAST).find((q) => span(q, 0)[0] === 16)!;
-    expect(span(wall, 1)).toEqual([501 - 48, 501]);
+    expect(span(wall, 1)).toEqual([62.875, 201]);
   });
 });
