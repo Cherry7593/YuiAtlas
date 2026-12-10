@@ -11,12 +11,15 @@ const STONE = 1;
 const PLANT = 2;
 const WATER = 3;
 const LAVA = 4;
+const ICE = 5;
 const air = 'minecraft:air';
 const stone = 'minecraft:stone';
 const plant = 'fixture:plant';
-const names = [air, stone, plant, 'minecraft:water[level=0]', 'minecraft:lava[level=4]'];
+const ice = 'minecraft:ice';
+const names = [air, stone, plant, 'minecraft:water[level=0]', 'minecraft:lava[level=4]', ice];
 const stoneTexture = 'fixture:stone';
 const plantTexture = 'fixture:plant';
+const iceTexture = 'minecraft:block/ice';
 const waterTint = 0x123456;
 const grassTint = 0x4080ff;
 const partPos = [0.125, 0.25, 0.5, 0.125, 0.75, 0.5, 0.875, 0.75, 0.5, 0.875, 0.25, 0.5];
@@ -26,7 +29,7 @@ function resources() {
   const json: BakedJson = {
     format: 'yuiatlas-baked-v1', pngs: [], textures: {}, quads: [], blocks: {},
   };
-  for (const id of [stoneTexture, plantTexture, 'minecraft:block/water_still', 'minecraft:block/water_flow',
+  for (const id of [stoneTexture, plantTexture, iceTexture, 'minecraft:block/water_still', 'minecraft:block/water_flow',
     'minecraft:block/lava_still', 'minecraft:block/lava_flow']) {
     json.textures[id] = { png: 0, w: 16, h: 16, present: true };
   }
@@ -34,20 +37,26 @@ function resources() {
     const { pos, uv } = unitFace(dir);
     return json.quads.push([...pos, ...uv, stoneTexture, dir, dir, 0, TintKind.GRASS, 0, Layer.SOLID, dir, 0, 1]) - 1;
   });
+  const iceCube = Array.from({ length: 6 }, (_, dir) => {
+    const { pos, uv } = unitFace(dir);
+    return json.quads.push([...pos, ...uv, iceTexture, dir, dir, -1, TintKind.NONE, 0, Layer.TRANSLUCENT, dir, 0, 1]) - 1;
+  });
   const north = unitFace(Dir.NORTH);
   const culled = json.quads.push([...north.pos, ...north.uv, plantTexture, Dir.NORTH, Dir.NORTH, 0, TintKind.GRASS, 0, Layer.CUTOUT, Dir.NORTH, 0, 1]) - 1;
   const direct = json.quads.push([...partPos, ...partUv, plantTexture, Dir.NORTH, -1, 0, TintKind.GRASS, 0, Layer.CUTOUT, Dir.NORTH, 5, 1]) - 1;
   json.blocks[air] = { state: air, t: 'air' };
   json.blocks[stone] = { state: stone, t: 'cube', o: 1, a: [[1, cube]] };
   json.blocks[plant] = { state: plant, t: 'custom', m: [[[1, [culled]]], [[1, [direct]]]] };
+  json.blocks[ice] = { state: ice, t: 'cube', o: 0, a: [[1, iceCube]] };
   const compiled = compileResources(json);
   const stoneLayer = compiled.layerIds.indexOf(stoneTexture);
   const plantLayer = compiled.layerIds.indexOf(plantTexture);
+  const iceLayer = compiled.layerIds.indexOf(iceTexture);
   compiled.layerAvg[plantLayer] = 0x804020;
   const res = meshResources(compiled);
   const pal = mapPalette(res, names, ['minecraft:plains']);
   pal.biomes[0] = { ...pal.biomes[0]!, water: waterTint, grass: grassTint };
-  return { pal, res, stoneLayer, plantLayer };
+  return { pal, res, stoneLayer, plantLayer, iceLayer };
 }
 
 type Voxel = [x: number, y: number, z: number, state: number, light?: number];
@@ -171,6 +180,27 @@ describe('LOD0 mesh render tracks', () => {
     expect(span(lavaTop!, 1)).toEqual([1.4375, 1.4375]);
     expect(lava.flat().every((v) => v.block === 255 && v.emission === 255 && (v.flags & FLAG_EMISSIVE) !== 0)).toBe(true);
     expect(lavaTop![0]!.tex).toBe(res.fluids.lavaStill);
+  });
+
+  it('culls water top face directly under ice and bounds translucent greedy quads to <= 4x4', () => {
+    const { pal, res, iceLayer } = resources();
+    const voxels: Voxel[] = [];
+    for (let x = 0; x < 10; x++) {
+      for (let z = 0; z < 10; z++) {
+        voxels.push([x, 1, z, WATER], [x, 2, z, ICE]);
+      }
+    }
+    const m = meshLod0(0, 0, [section(voxels)], pal, res, { skyDefault: 15 });
+    const trans = readQuads(m.translucent);
+    const waterTops = atDir(trans, Dir.UP).filter(q => (q[0]!.flags & FLAG_WATER) !== 0);
+    const iceTops = atDir(trans, Dir.UP).filter(q => q[0]!.tex === iceLayer);
+    expect(waterTops).toEqual([]);
+    expect(iceTops.length).toBeGreaterThanOrEqual(9); // 10x10 capped to <= 4x4 quads
+    for (const q of iceTops) {
+      const [x0, x1] = span(q, 0), [z0, z1] = span(q, 2);
+      expect(x1 - x0).toBeLessThanOrEqual(4);
+      expect(z1 - z0).toBeLessThanOrEqual(4);
+    }
   });
 });
 

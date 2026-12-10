@@ -197,7 +197,9 @@ export function meshLod0(
   const occludes = (x: number, y: number, z: number): number => blockAt(x, y, z)?.opaque ? 1 : 0;
   const fluidAt = (x: number, y: number, z: number): number => {
     const b = blockAt(x, y, z);
-    return b?.opaque ? -1 : b?.fluid ?? Fluid.NONE;
+    // Full solid-shape translucent cubes (ice, glass, ...) sit flush against water: cap and cull the
+    // adjacent water face so frozen lakes and aquariums never overdraw water on top of ice/glass.
+    return b && (b.opaque || (b.track === Track.CUBE && b.selfCull)) ? -1 : b?.fluid ?? Fluid.NONE;
   };
 
   /** Use recorded light verbatim; only estimate unrecorded samples. */
@@ -489,10 +491,13 @@ export function meshLod0(
         if (f < 0) continue;
         let w = 1;
         let hgt = 1;
+        // Keep translucent quads bounded (≤ 4×4) so centroid back-to-front sorting never inverts
+        // long ice/glass strips behind smaller water patches at shallow viewing angles.
+        const maxSpan = faces.layer[f] === 2 ? 4 : WIDTH;
         if (faces.uniform[f] === 1) {
-          while (s + w <= sMax && same(f, mask[r * WIDTH + s + w]!)) w++;
+          while (w < maxSpan && s + w <= sMax && same(f, mask[r * WIDTH + s + w]!)) w++;
           if (faces.height[f]! < 200) {
-            outer: while (r + hgt < rows) {
+            outer: while (hgt < maxSpan && r + hgt < rows) {
               for (let c = 0; c < w; c++) if (!same(f, mask[(r + hgt) * WIDTH + s + c]!)) break outer;
               hgt++;
             }

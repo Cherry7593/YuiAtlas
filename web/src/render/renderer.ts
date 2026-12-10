@@ -308,18 +308,32 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
         gl.disable(gl.POLYGON_OFFSET_FILL);
         gl.uniform1f(main.u('uMacro'), 0);
       }
-      transparent.length = 0;
-      for (const list of [viewed, macros]) for (const c of list) {
-        if (!c.layers[2]) continue;
-        transparent.push(c);
-        const half = c.extent / 2;
-        c.sortDepth = ((c.x - e[0] + half) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + half) * f[2]);
-      }
-      transparent.sort((a, b) => b.sortDepth - a.sortDepth);
+      const sortBackToFront = (list: readonly ChunkBuffer[]) => {
+        transparent.length = 0;
+        for (const c of list) {
+          if (!c.layers[2]) continue;
+          transparent.push(c);
+          const half = c.extent / 2;
+          c.sortDepth = ((c.x - e[0] + half) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + half) * f[2]);
+        }
+        transparent.sort((a, b) => b.sortDepth - a.sortDepth);
+      };
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      pass(main, transparent, 2, e[0], e[1], e[2], f, true, false);
+      if (macros.length) {
+        sortBackToFront(macros);
+        if (transparent.length) {
+          gl.uniform1f(main.u('uMacro'), 1);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(MACRO_POLYGON_OFFSET[0], MACRO_POLYGON_OFFSET[1]);
+          pass(main, transparent, 2, e[0], e[1], e[2], f, true, false);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          gl.uniform1f(main.u('uMacro'), 0);
+        }
+      }
+      sortBackToFront(viewed);
+      if (transparent.length) pass(main, transparent, 2, e[0], e[1], e[2], f, true, false);
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       gl.bindVertexArray(null);
