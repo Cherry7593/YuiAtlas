@@ -228,6 +228,7 @@ export function meshMacroLodN(
   const scX = mx * span, scZ = mz * span;
   const styles: CellStyle[] = new Array(W * W).fill(EMPTY_STYLE);
   const lights = new Uint8Array(W * W);
+  const scMaxY = new Int16Array(span * span).fill(-32768);
   let any = false, voxels = 0;
   for (let lz = 0; lz < span; lz++) {
     for (let lx = 0; lx < span; lx++) {
@@ -235,6 +236,7 @@ export function meshMacroLodN(
       if (!g) continue;
       if (g.lod !== lod || g.width !== w) throw new RangeError('macro grid LOD mismatch');
       voxels += w * w;
+      let localMax = -32768;
       for (let z = 0; z < w; z++) {
         const row = (lz * w + z) * W + lx * w;
         for (let x = 0; x < w; x++) {
@@ -242,9 +244,14 @@ export function meshMacroLodN(
           const st = cellStyle(g.states[i]!, g.biomes[i]!, g.heights[i]!, pal, res);
           styles[row + x] = st;
           lights[row + x] = g.lights[i]!;
-          if (!st.empty) any = true;
+          if (!st.empty) {
+            any = true;
+            const top = Math.ceil(st.top);
+            if (top > localMax) localMax = top;
+          }
         }
       }
+      if (localMax > -32768) scMaxY[lz * span + lx] = Math.max(-32767, Math.min(32767, localMax));
     }
   }
   if (!any) {
@@ -252,5 +259,7 @@ export function meshMacroLodN(
     empty.unitScale = span;
     return empty;
   }
-  return meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels);
+  const mesh = meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels);
+  mesh.scMaxY = scMaxY;
+  return mesh;
 }

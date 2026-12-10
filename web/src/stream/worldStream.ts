@@ -369,6 +369,9 @@ export class WorldStream {
   private readonly macroSince = new Map<string, number>();
   /** Macro keys currently in `visible`. */
   private readonly macroShown = new Set<string>();
+  /** Known top Y per superchunk (learned from loaded macro & detail meshes) so tall/high builds switch to LOD0 near their roofs. */
+  private readonly topHeights = new Map<string, number>();
+  private maxTopY = -Infinity;
 
   constructor(
     private readonly client: VmapClient,
@@ -687,6 +690,8 @@ export class WorldStream {
     for (const c of [...this.residents.keys()]) this.drop(c);
     this.clearMacro();
     this.visible.clear();
+    this.topHeights.clear();
+    this.maxTopY = -Infinity;
   }
 
   /** Cancels macro work and forgets its queues, wants and backoffs; resident tiles stay. */
@@ -717,8 +722,8 @@ export class WorldStream {
     // or just ahead of the lens in fly mode) rather than directly beneath the eye behind the view.
     const dcx = isFly ? eye[0] + (fl > 1e-6 ? (fwd[0] / fl) * Math.min(height, 128) : 0) : cx;
     const dcz = isFly ? eye[2] + (fl > 1e-6 ? (fwd[2] / fl) * Math.min(height, 128) : 0) : cz;
-    const focusDist = isFly ? height : Math.hypot(eye[0] - cx, height, eye[2] - cz);
-    const detailBase = isFly ? height : Math.max(height, focusDist * 0.55);
+    const peakY = Math.max(refY, this.maxTopY);
+    const minTopH = Math.max(0, eye[1] - peakY);
     const prev = this.wants;
     const wants = new Map<string, Want>();
     /** Distance discounted for squares straight ahead of the camera. */
@@ -731,14 +736,16 @@ export class WorldStream {
     };
     const macro = this.macroActive;
     // Lazy shards first: synchronous shard changes (e.g. evictions) then land in the indexes read below.
-    if (this.client.sharded) this.requestShards(dcx, dcz, cx, cz, height, detailBase, macro, now);
+    if (this.client.sharded) this.requestShards(dcx, dcz, cx, cz, height, minTopH, macro, now);
     if (macro) {
       // Detail centred on the viewed focus: LOD0 / LOD1 superchunks, capped, centre-outward first.
+      // Vertical distance is measured to each superchunk's real roof height (not fixed ground Y),
+      // so 300–640-block towers and sky builds switch to LOD0 as soon as the lens approaches their top.
       const bands = this.detailRanges.length;
       const reach = this.detailRanges[bands - 1]! * (1 + LOD_HYSTERESIS);
       const near: Want[] = [];
-      if (detailBase < reach) {
-        const hr = Math.sqrt(reach * reach - detailBase * detailBase);
+      if (minTopH < reach) {
+        const hr = Math.sqrt(reach * reach - minTopH * minTopH);
         const fx = fl > 0.2 ? fwd[0] / fl : 0, fz = fl > 0.2 ? fwd[2] / fl : 0;
         this.index!.forEach(
           Math.floor((dcx - hr) / SUPER_CHUNK), Math.floor((dcx + hr) / SUPER_CHUNK),
@@ -752,7 +759,10 @@ export class WorldStream {
             const coord = coordKey(scX, scZ);
             const was = prev.get(coord);
             const resident = this.residents.get(coord);
-            const d = superChunkDistance(dcx, dcz, detailBase, scX, scZ);
+            const topY = Math.max(refY, this.topHeights.get(coord) ?? refY);
+            const topH = Math.max(0, eye[1] - topY);
+            const focusD = superChunkDistance(dcx, dcz, topH, scX, scZ);
+            const d = isFly ? focusD : Math.max(focusD, superChunkDistance(eye[0], eye[2], topH, scX, scZ) * 0.55);
             const lod = pickLod(d, was?.lod ?? (resident && resident.lod < bands ? resident.lod : undefined), this.detailRanges);
             if (lod >= bands) return;
             near.push({ coord, scX, scZ, lod, priority: d });
@@ -1033,6 +1043,24 @@ export class WorldStream {
     this.macroBytes += bytes - (prev?.bytes ?? 0);
     this.macroResidents.set(task.key, { lod: task.lod, bytes, used: this.now, snapshot });
     this.macroFailures.delete(task.key);
+    if (mesh.scMaxY) {
+      let raised = false;
+      const span = task.span, baseX = task.mx * span, baseZ = task.mz * span;
+      for (let lz = 0; lz < span; lz++) {
+        for (let lx = 0; lx < span; lx++) {
+          const y = mesh.scMaxY[lz * span + lx]!;
+          if (y === -32768) continue;
+          const c = coordKey(baseX + lx, baseZ + lz);
+          const prevY = this.topHeights.get(c);
+          if (prevY !== y) {
+            this.topHeights.set(c, y);
+            if (y > this.maxTopY) { this.maxTopY = y; raised = true; }
+            else if (prevY === undefined || y > prevY) raised = true;
+          }
+        }
+      }
+      if (raised) this.dirty = true;
+    }
     this.showMacro();
     this.evictMacro();
   }
@@ -1203,6 +1231,13 @@ export class WorldStream {
     const prev = this.residents.get(task.coord);
     this.bytes += bytes - (prev?.bytes ?? 0);
     this.residents.set(task.coord, { lod: task.lod, bytes, used: this.now, snapshot });
+    if (Number.isFinite(mesh.maxY) && mesh.solid.quads + mesh.cutout.quads + mesh.translucent.quads > 0) {
+      const prevY = this.topHeights.get(task.coord);
+      if (prevY === undefined || mesh.maxY > prevY) {
+        this.topHeights.set(task.coord, mesh.maxY);
+        if (mesh.maxY > this.maxTopY) this.maxTopY = mesh.maxY;
+      }
+    }
     this.failures.delete(task.coord);
     if (this.wants.has(task.coord)) this.visible.add(key);
     this.evict();

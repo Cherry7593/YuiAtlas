@@ -241,6 +241,8 @@ export interface MeshResult {
   translucent: LayerMesh;
   minY: number;
   maxY: number;
+  /** Per-superchunk top Y (`span×span`, row-major lz*span+lx; -32768 = empty) for height-aware LOD on tall builds. */
+  scMaxY?: Int16Array;
   /** Rough work stats for tests / HUD. */
   stats: { voxels: number; faces: number; mergedQuads: number };
 }

@@ -570,7 +570,7 @@ describe('dual-layer WorldStream', () => {
     camera.pitch = -Math.asin(300 / 522);
     await settle(s, camera, 0);
     // Focus superchunk (2, -1) must receive LOD0 detail instead of losing the cap to chunks near/behind the eye.
-    const detailMeshes = [...s.renderer.meshes.entries()].filter(([k]) => !k.startsWith('m:')).map(([, m]) => m);
+    const detailMeshes = [...s.renderer.meshes.values()].filter(m => !m.unitScale);
     const focusMesh = detailMeshes.find(m => m.scX === 2 && m.scZ === -1);
     expect(focusMesh).toBeDefined();
     expect(focusMesh!.lod).toBe(0);
@@ -579,5 +579,30 @@ describe('dual-layer WorldStream', () => {
     const behindScX = Math.floor((eye[0] - fwd[0] * 250) / 64);
     const behindScZ = Math.floor((eye[2] - fwd[2] * 250) / 64);
     expect(detailMeshes.some(m => m.scX === behindScX && m.scZ === behindScZ)).toBe(false);
+  });
+
+  it('switches a 600-block tower to LOD0 near its roof even when the camera is far above ground Y=64', async () => {
+    const s = setup(world(-8, 8));
+    // Give superchunk (0, 0) a 600-block tower roof inside its macro height summary while neighbours stay at Y=64.
+    const origMacro = s.pool.macro.bind(s.pool);
+    s.pool.macro = (job) => origMacro(job).then(mesh => {
+      if (job.mx === 0 && job.mz === 0) {
+        const scMaxY = new Int16Array(job.span * job.span).fill(64);
+        scMaxY[0] = 600;
+        mesh.scMaxY = scMaxY;
+      }
+      return mesh;
+    });
+    const camera = new Camera();
+    // Eye at Y ≈ 750 (686 blocks above ground Y=64, but only 150 blocks above the Y=600 tower roof).
+    camera.jumpTo([32, 64, 32], 710);
+    camera.pitch = -Math.asin(686 / 710);
+    await settle(s, camera, 0);
+    const detailMeshes = [...s.renderer.meshes.values()].filter(m => !m.unitScale);
+    const tower = detailMeshes.find(m => m.scX === 0 && m.scZ === 0);
+    expect(tower).toBeDefined();
+    expect(tower!.lod).toBe(0);
+    // Flat neighbour 3 superchunks away at Y=64 stays on macro (eye is 686 blocks above it).
+    expect(detailMeshes.some(m => m.scX === 3 && m.scZ === 0)).toBe(false);
   });
 });
