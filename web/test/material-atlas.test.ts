@@ -1,5 +1,6 @@
+import { deflateSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { allocateMaterials, decodeMaterials } from '../src/render/webgl2/materials';
+import { allocateMaterials, decodeMaterials, decodePngRedChannel } from '../src/render/webgl2/materials';
 import type { BakedJson } from '../src/resources/baked';
 import { fakeGl } from './fakeGl';
 
@@ -211,5 +212,86 @@ describe('cancellation', () => {
     expect(e.signals.every(s => s.aborted)).toBe(true);
     expect(e.entries('close').sort()).toEqual(['close:/a0', 'close:/a1', 'close:A']);
     expect(fake.count('generateMipmap')).toBe(0);
+  });
+});
+
+function buildGrayscalePng(width: number, height: number, pixels: Uint8Array, filters: number[]): Uint8Array {
+  const chunk = (type: string, data: Uint8Array) => {
+    const out = new Uint8Array(12 + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, data.length);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    return out;
+  };
+  const ihdr = new Uint8Array(13);
+  const idv = new DataView(ihdr.buffer);
+  idv.setUint32(0, width); idv.setUint32(4, height);
+  ihdr[8] = 8; ihdr[9] = 0; // 8-bit grayscale
+  const raw = new Uint8Array(height * (width + 1));
+  for (let y = 0; y < height; y++) {
+    const f = filters[y] ?? 0;
+    raw[y * (width + 1)] = f;
+    for (let x = 0; x < width; x++) {
+      const v = pixels[y * width + x]!;
+      const a = x > 0 ? pixels[y * width + x - 1]! : 0;
+      const b = y > 0 ? pixels[(y - 1) * width + x]! : 0;
+      const c = x > 0 && y > 0 ? pixels[(y - 1) * width + x - 1]! : 0;
+      let pred = 0;
+      if (f === 1) pred = a;
+      else if (f === 2) pred = b;
+      else if (f === 3) pred = (a + b) >> 1;
+      else if (f === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      raw[y * (width + 1) + 1 + x] = (v - pred) & 255;
+    }
+  }
+  const parts = [
+    Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', new Uint8Array(deflateSync(raw))),
+    chunk('IEND', new Uint8Array(0)),
+  ];
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+describe('lossless PNG index decoding (bypasses canvas fingerprinting)', () => {
+  it('decodes all five PNG scanline filters bit-exactly without touching createImageBitmap or getImageData', async () => {
+    const values = Uint8Array.from([
+      0, 1, 11, 0, // row 0 (None)
+      11, 2, 10, 3, // row 1 (Sub)
+      5, 11, 0, 9, // row 2 (Up)
+      7, 4, 11, 1, // row 3 (Average)
+      11, 8, 6, 11, // row 4 (Paeth)
+    ]);
+    const png = buildGrayscalePng(4, 5, values, [0, 1, 2, 3, 4]);
+    expect(await decodePngRedChannel(png)).toEqual(values);
+
+    const js = Array.from({ length: 12 }, (_, j) => pal(j));
+    const json: BakedJson = {
+      format: 'yuiatlas-baked-v1', blocks: {}, quads: [], pngs: [],
+      atlases: [{ sha256: '0', url: '/real.png' }],
+      palette: { rgb: b64(js.flatMap(c => c.slice(0, 3))), a: b64(js.map(c => c[3]!)) },
+      textures: {
+        'minecraft:block/acacia_door_bottom': { atlas: [0, 0, 1], pal: [0, 12], w: 4, h: 5, present: true },
+      },
+    };
+    const getImageData = vi.fn(() => { throw new Error('canvas should not be touched for real PNG'); });
+    const createBitmap = vi.fn(() => { throw new Error('createImageBitmap should not be touched for real PNG'); });
+    vi.stubGlobal('document', { createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage: vi.fn(), getImageData }) }) });
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob([png.buffer as ArrayBuffer], { type: 'image/png' }) })));
+    vi.stubGlobal('createImageBitmap', createBitmap);
+    const fake = fakeGl();
+    const m = allocateMaterials(fake.gl, json);
+    await decodeMaterials(fake.gl, json, m, () => true);
+    expect(createBitmap).not.toHaveBeenCalled();
+    expect(getImageData).not.toHaveBeenCalled();
   });
 });

@@ -184,6 +184,86 @@ export function animator(gl: WebGL2RenderingContext, pages: readonly Page[], ani
 
 const base64Bytes = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const int = (v: unknown, min = 0): v is number => Number.isInteger(v) && (v as number) >= min;
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function isPng(bytes: Uint8Array): boolean {
+  if (bytes.length < 33) return false;
+  for (let i = 0; i < 8; i++) if (bytes[i] !== PNG_SIG[i]) return false;
+  return true;
+}
+
+/**
+ * Losslessly decodes the red channel of an 8-bit non-interlaced PNG directly from its compressed IDAT
+ * stream without touching Canvas 2D / getImageData (immune to browser canvas fingerprinting noise and
+ * colour-space conversion on grayscale index atlases). Returns null for unsupported PNG variants.
+ */
+export async function decodePngRedChannel(bytes: Uint8Array): Promise<Uint8Array | null> {
+  if (!isPng(bytes) || typeof DecompressionStream === 'undefined') return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 8, width = 0, height = 0, bpp = 0;
+  const idats: Uint8Array[] = [];
+  let idatLen = 0;
+  while (pos + 12 <= bytes.length) {
+    const len = view.getUint32(pos);
+    const type = view.getUint32(pos + 4);
+    const start = pos + 8;
+    const end = start + len;
+    if (end + 4 > bytes.length) return null;
+    if (type === 0x49484452) { // IHDR
+      if (len < 13) return null;
+      width = view.getUint32(start);
+      height = view.getUint32(start + 4);
+      const bitDepth = bytes[start + 8]!, colorType = bytes[start + 9]!;
+      const comp = bytes[start + 10]!, filt = bytes[start + 11]!, interlace = bytes[start + 12]!;
+      if (!width || !height || bitDepth !== 8 || comp !== 0 || filt !== 0 || interlace !== 0) return null;
+      bpp = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 6 ? 4 : 0;
+      if (!bpp) return null;
+    } else if (type === 0x49444154) { // IDAT
+      const chunk = bytes.subarray(start, end);
+      idats.push(chunk);
+      idatLen += chunk.length;
+    } else if (type === 0x49454e44) { // IEND
+      break;
+    }
+    pos = end + 4;
+  }
+  if (!width || !height || !bpp || !idatLen) return null;
+  const compressed = new Uint8Array(idatLen);
+  let offset = 0;
+  for (const chunk of idats) { compressed.set(chunk, offset); offset += chunk.length; }
+  const raw = new Uint8Array(await new Response(
+    new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate')),
+  ).arrayBuffer());
+  const stride = width * bpp;
+  if (raw.length !== height * (stride + 1)) return null;
+  const out = new Uint8Array(width * height);
+  let prev = new Uint8Array(stride);
+  let curr = new Uint8Array(stride);
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (stride + 1);
+    const f = raw[rowOff]!;
+    if (f > 4) return null;
+    for (let i = 0; i < stride; i++) {
+      const x = raw[rowOff + 1 + i]!;
+      const a = i >= bpp ? curr[i - bpp]! : 0;
+      const b = prev[i]!;
+      if (f === 0) curr[i] = x;
+      else if (f === 1) curr[i] = (x + a) & 255;
+      else if (f === 2) curr[i] = (x + b) & 255;
+      else if (f === 3) curr[i] = (x + ((a + b) >> 1)) & 255;
+      else {
+        const c = i >= bpp ? prev[i - bpp]! : 0;
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        curr[i] = (x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+      }
+    }
+    if (bpp === 1) out.set(curr, y * width);
+    else for (let x = 0; x < width; x++) out[y * width + x] = curr[x * bpp]!;
+    const tmp = prev; prev = curr; curr = tmp;
+  }
+  return out;
+}
 
 /**
  * Index pages are all fetched + decoded in parallel (raw pixels), then read back one at a time with a single
@@ -253,14 +333,20 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
     if (rgb.length !== alpha.length * 3) throw new Error('材质调色板长度不一致');
   }
   const abort = new AbortController();
-  const bitmaps = [...atlasGroups.keys()].map(async page => {
+  type AtlasPage = { red: Uint8Array } | { bitmap: ImageBitmap };
+  const pages = [...atlasGroups.keys()].map(async (page): Promise<AtlasPage> => {
     const url = json.atlases?.[page]?.url;
     if (!url) throw new Error(`材质图集第 ${page} 页缺失`);
     const res = await fetch(url, { signal: abort.signal });
     if (!res.ok) throw new HttpError(res.status, `材质图集第 ${page} 页下载失败（HTTP ${res.status}）`);
-    return createImageBitmap(await res.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+    const blob = await res.blob();
+    if (typeof blob.arrayBuffer === 'function' && blob.size >= 33) {
+      const red = await decodePngRedChannel(new Uint8Array(await blob.arrayBuffer()));
+      if (red) return { red };
+    }
+    return { bitmap: await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }) };
   });
-  bitmaps.forEach(p => p.catch(() => {})); // awaited in order below; avoid unhandled rejections meanwhile
+  pages.forEach(p => p.catch(() => {})); // awaited in order below; avoid unhandled rejections meanwhile
   let next = 0;
   try {
     for (const [png, ids] of pngGroups) {
@@ -276,10 +362,17 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
       }
     }
     for (const ids of atlasGroups.values()) {
-      draw(await bitmaps[next++]!);
-      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-      const red = new Uint8Array(data.length >> 2); // the index stream is the red channel, row-major
-      for (let i = 0; i < red.length; i++) red[i] = data[i << 2]!;
+      const decoded = await pages[next++]!;
+      let red: Uint8Array;
+      if ('red' in decoded) {
+        check();
+        red = decoded.red;
+      } else {
+        draw(decoded.bitmap);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        red = new Uint8Array(data.length >> 2); // the index stream is the red channel, row-major
+        for (let i = 0; i < red.length; i++) red[i] = data[i << 2]!;
+      }
       for (const id of ids) {
         const t = json.textures[id]!;
         const [, start, count] = t.atlas!;
@@ -313,7 +406,7 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
     }
   } catch (err) {
     abort.abort();
-    for (const p of bitmaps.slice(next)) p.then(b => b.close(), () => {});
+    for (const p of pages.slice(next)) p.then(d => { if ('bitmap' in d) d.bitmap.close(); }, () => {});
     throw err;
   }
   // One-time load step for the static layers; animations refresh their own mip chains afterwards.
