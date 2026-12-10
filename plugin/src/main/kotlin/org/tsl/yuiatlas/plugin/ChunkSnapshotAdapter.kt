@@ -49,7 +49,6 @@ class ChunkSnapshotAdapter(
     @Volatile
     private var closed = false
 
-    /** Result futures not completed yet; [close] fails them so nobody waits on a closed adapter. */
     private val pending: MutableSet<CompletableFuture<ChunkData?>> = ConcurrentHashMap.newKeySet()
 
     fun capture(worldId: String, chunkX: Int, chunkZ: Int): CompletableFuture<ChunkData?> {
@@ -57,21 +56,25 @@ class ChunkSnapshotAdapter(
         if (!plugin.isEnabled) return CompletableFuture.completedFuture(null)
         val world = resolveWorld(worldId) ?: return CompletableFuture.completedFuture(null)
         val result = CompletableFuture<ChunkData?>()
-        // Register before re-checking `closed`: either close() sees this future or we see `closed`.
+        val snapshot = CompletableFuture<(() -> ChunkData)?>()
         pending += result
-        result.whenComplete { _, _ -> pending.remove(result) }
+        result.whenComplete { _, _ ->
+            snapshot.cancel(false) // unlink the JVM-wide orTimeout task even if the region never ticks again
+            pending.remove(result)
+        }
         if (closed) {
             result.completeExceptionally(CaptureClosedException())
             return result
         }
-        val snapshot = CompletableFuture<ChunkSnapshot?>()
         try {
             plugin.server.regionScheduler.execute(plugin, world, chunkX, chunkZ) {
                 try {
-                    snapshot.complete(
-                        if (closed || !world.isChunkLoaded(chunkX, chunkZ)) null
-                        else world.getChunkAt(chunkX, chunkZ).getChunkSnapshot(false, true, false),
-                    )
+                    if (closed || !world.isChunkLoaded(chunkX, chunkZ)) snapshot.complete(null)
+                    else {
+                        val snap = world.getChunkAt(chunkX, chunkZ).getChunkSnapshot(false, true, false)
+                        val minY = world.minHeight; val maxY = world.maxHeight; val sky = world.hasSkyLight()
+                        snapshot.complete { SnapshotConverter.convert(snap, minY, maxY, sky) }
+                    }
                 } catch (t: Throwable) {
                     snapshot.completeExceptionally(t)
                 }
@@ -81,18 +84,11 @@ class ChunkSnapshotAdapter(
             result.complete(null)
             return result
         }
-        val minY = world.minHeight
-        val maxY = world.maxHeight
-        val sky = world.hasSkyLight()
         // This callback runs on whichever thread completed the snapshot (region thread, timeout thread);
         // it only hands off to the conversion pool and never converts inline.
-        snapshot.orTimeout(timeoutSeconds, TimeUnit.SECONDS).whenComplete { snap, error ->
+        snapshot.orTimeout(timeoutSeconds, TimeUnit.SECONDS).whenComplete { convert, error ->
             dispatch(result) {
-                when {
-                    error != null -> result.completeExceptionally(error)
-                    snap == null -> result.complete(null)
-                    else -> result.complete(SnapshotConverter.convert(snap, minY, maxY, sky))
-                }
+                if (error != null) result.completeExceptionally(error) else result.complete(convert?.invoke())
             }
         }
         return result
@@ -117,7 +113,10 @@ class ChunkSnapshotAdapter(
         }
     }
 
-    /** Idempotent. Fails every pending capture immediately, then stops the conversion pool. */
+    /**
+     * Idempotent. Fails every pending capture (and its snapshot, which cancels its JVM-wide timeout task)
+     * immediately, then stops the conversion pool.
+     */
     override fun close() {
         closed = true
         for (f in pending.toList()) f.completeExceptionally(CaptureClosedException())

@@ -4,31 +4,11 @@
  * show background. Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
  * use the texture's average colour; biome tint and recorded lighting are preserved.
  */
-import { AFFINE_TOP, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
+import { AFFINE_TOP, DIR_AXIS, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
 import type { LodGrid } from '../vmap/format';
-import { tintColor } from './lod0';
+import { RECT_ORDER, tintColor } from './lod0';
 import type { MeshResources, PaletteMapping } from './palette';
 import { FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, VertexWriter, emptyMesh, yBaseFor, type MeshResult } from './vertex';
-
-/** Rect corners 0=(s0,t0) 1=(s1,t0) 2=(s1,t1) 3=(s0,t1) in CCW-from-outside order per direction. */
-const ORDER: number[][] = [];
-for (let d = 0; d < 6; d++) {
-  const [sa, ta] = tangentAxes(d);
-  const at = (c: number) => {
-    const p = [0, 0, 0];
-    p[sa] = c === 1 || c === 2 ? 1 : 0;
-    p[ta] = c === 2 || c === 3 ? 1 : 0;
-    return p;
-  };
-  const a = at(0);
-  const b = at(1);
-  const c = at(2);
-  const u = [b[0]! - a[0]!, b[1]! - a[1]!, b[2]! - a[2]!];
-  const v = [c[0]! - a[0]!, c[1]! - a[1]!, c[2]! - a[2]!];
-  const nrm = [u[1]! * v[2]! - u[2]! * v[1]!, u[2]! * v[0]! - u[0]! * v[2]!, u[0]! * v[1]! - u[1]! * v[0]!];
-  const dv = DIR_VEC[d]!;
-  ORDER.push(nrm[0]! * dv[0] + nrm[1]! * dv[1] + nrm[2]! * dv[2] > 0 ? [0, 1, 2, 3] : [0, 3, 2, 1]);
-}
 
 const LAVA_RGB = 0xd96415;
 
@@ -136,7 +116,7 @@ function meshCells(
   writer.yBase = yBaseFor(hLo - skirt, hHi);
   let minY = Infinity;
   let maxY = -Infinity;
-  const inv = 1 / scale;
+  const inv = 1 / scale, p = [0, 0, 0];
 
   const rect = (
     wr: VertexWriter,
@@ -154,16 +134,13 @@ function meshCells(
     blk: number,
     emission: number,
   ): void => {
-    const [sa, ta] = tangentAxes(dir);
-    const axis = dir < 2 ? 1 : dir < 4 ? 2 : 0;
-    const v = wr.beginQuad();
-    const ord = ORDER[dir]!;
-    const p = [0, 0, 0];
+    const [sa, ta] = tangentAxes(dir), axis = DIR_AXIS[dir]!;
+    const v = wr.beginQuad(), ord = RECT_ORDER[dir]!;
+    p[axis] = plane;
     for (let k = 0; k < 4; k++) {
       const c = ord[k]!;
       const s = c === 1 || c === 2 ? s1 : s0;
       const t = c === 2 || c === 3 ? t1 : t0;
-      p[axis] = plane;
       p[sa] = s;
       p[ta] = t;
       // Flat-colour quads sample the white layer: their uv does not matter. Tiles repeat per world block.
@@ -185,7 +162,7 @@ function meshCells(
       rect(writer, 1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17);
       if (top > maxY) maxY = top;
       // skirts: N(-z) S(+z) W(-x) E(+x)
-      for (const dir of [2, 3, 4, 5]) {
+      for (let dir = 2; dir < 6; dir++) {
         const dv = DIR_VEC[dir]!;
         const nx = gx + dv[0];
         const nz = gz + dv[2];
@@ -198,8 +175,7 @@ function meshCells(
         }
         if (bottom < minY) minY = bottom;
         const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
-        const [sa] = tangentAxes(dir);
-        const s0 = sa === 0 ? x0 : z0;
+        const s0 = dir < 4 ? x0 : z0;
         rect(writer, dir, plane, s0, s0 + step, bottom, top, WHITE_LAYER, st.sideRgb, -1, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 17), blk, st.emission * 17);
       }
       if (top < minY) minY = top;

@@ -48,6 +48,22 @@ export function directoryBytes(entries: readonly VmapEntry[]): Uint8Array<ArrayB
   return bytes;
 }
 
+/** YCR1 coordinate list: ASCII magic, LE u32 count, LE i32 (dx, dz) pairs relative to the previous coordinate. */
+export function coordsBytes(chunks: readonly (readonly [number, number])[]): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(8 + 8 * chunks.length);
+  const v = new DataView(bytes.buffer);
+  bytes.set([0x59, 0x43, 0x52, 0x31]);
+  v.setUint32(4, chunks.length, true);
+  let px = 0, pz = 0;
+  chunks.forEach(([x, z], i) => {
+    v.setInt32(8 + 8 * i, (x - px) | 0, true);
+    v.setInt32(12 + 8 * i, (z - pz) | 0, true);
+    px = x;
+    pz = z;
+  });
+  return bytes;
+}
+
 export function sealSlot(header: Uint8Array, slot: number): void {
   const start = slot * 64;
   new DataView(header.buffer, header.byteOffset, header.byteLength)
@@ -95,7 +111,10 @@ export function snapshot(generation = 0n, padding = 0, chunks: readonly (readonl
   const file = join(header, new Uint8Array(padding), ...frames, packedPalette, directory);
   const paletteRange = `bytes=${offset}-${offset + packedPalette.length - 1}`;
   const directoryRange = `bytes=${offset + packedPalette.length}-${file.length - 1}`;
-  return { file, header, directory, entries, frames, palette, paletteRange, directoryRange, etag: `"g${generation}"` };
+  return {
+    file, header, directory, entries, frames, palette, paletteRange, directoryRange, coords: coordsBytes(chunks),
+    etag: `"g${generation}"`,
+  };
 }
 
 export function frameRange(e: VmapEntry): string {

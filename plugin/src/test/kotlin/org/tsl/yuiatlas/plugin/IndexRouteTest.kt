@@ -149,6 +149,91 @@ class IndexRouteTest {
         assertEquals(404, p.exchange("HEAD", "/api/v1/worlds/nowhere/index").statusCode())
     }
 
+    private val coords = "/api/v1/worlds/world/coords"
+
+    private fun lod0Keys(store: VmapStore): List<Pair<Int, Int>> {
+        val b = java.nio.ByteBuffer.wrap(expectedIndex(store)).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        return (0 until b.limit() / VMAP_ENTRY_SIZE).filter { b.get(it * VMAP_ENTRY_SIZE + 8).toInt() == 0 }
+            .map { b.getInt(it * VMAP_ENTRY_SIZE) to b.getInt(it * VMAP_ENTRY_SIZE + 4) }
+    }
+
+    /** Independent decoder of YCR1: magic, LE count, cumulative wrapping deltas. */
+    private fun decodeCoords(body: ByteArray): List<Pair<Int, Int>> {
+        assertEquals("YCR1", String(body, 0, 4, Charsets.US_ASCII))
+        val b = java.nio.ByteBuffer.wrap(body).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val n = b.getInt(4)
+        assertEquals(8 + 8 * n, body.size)
+        var x = 0
+        var z = 0
+        return (0 until n).map { i -> x += b.getInt(8 + 8 * i); z += b.getInt(12 + 8 * i); x to z }
+    }
+
+    private fun synthetic(keys: List<Pair<Int, Int>>): VmapStore {
+        val lods = (1..4).map { lod ->
+            val n = 4096 shr (2 * lod)
+            org.tsl.yuiatlas.core.extract.LodGrid(IntArray(n), List(n) { "minecraft:stone" }, List(n) { "minecraft:plains" }, ByteArray(n))
+        }
+        val store = VmapStore(temp.resolve("synthetic.vmap"), Dimension.OVERWORLD)
+        store.putAll(keys.map { (x, z) -> org.tsl.yuiatlas.core.extract.SuperChunkData(x, z, emptyList(), lods) }, 1)
+        return store
+    }
+
+    @Test fun `coords decode to the lod0 directory keys in order and share the index etag`() {
+        val store = filledStore()
+        val p = serve(store)
+        val r = p.exchange("GET", coords)
+        assertEquals(200, r.statusCode())
+        assertEquals(p.exchange("GET", idx).header("etag"), r.header("etag"))
+        assertEquals("application/octet-stream", r.header("content-type"))
+        assertEquals("no-cache", r.header("cache-control"))
+        assertEquals("none", r.header("accept-ranges"))
+        assertEquals("", r.header("content-encoding"))
+        assertTrue(r.header("vary").contains("Accept-Encoding"))
+        val keys = lod0Keys(store)
+        assertTrue(keys.isNotEmpty())
+        assertEquals(keys, decodeCoords(r.body()))
+        val gz = p.exchange("GET", coords, mapOf("Accept-Encoding" to "gzip"))
+        assertEquals("gzip", gz.header("content-encoding"))
+        assertContentEquals(r.body(), gunzip(gz.body()))
+        assertEquals(200, p.exchange("GET", coords, mapOf("If-Match" to r.header("etag"))).statusCode())
+        assertEquals(412, p.exchange("GET", coords, mapOf("If-Match" to "\"nope\"")).statusCode())
+        val nm = p.exchange("GET", coords, mapOf("If-None-Match" to r.header("etag")))
+        assertEquals(304, nm.statusCode())
+        assertEquals(0, nm.body().size)
+        val head = p.exchange("HEAD", coords)
+        assertEquals(r.body().size.toString(), head.header("content-length"))
+        assertEquals(0, head.body().size)
+        assertEquals(404, p.exchange("GET", "/api/v1/worlds/nowhere/coords").statusCode())
+    }
+
+    @Test fun `coords deltas wrap modulo 2^32 at int extremes`() {
+        val keys = listOf(Int.MIN_VALUE to Int.MAX_VALUE, -1 to 0, 0 to Int.MIN_VALUE, Int.MAX_VALUE to -1)
+        val store = synthetic(keys)
+        val p = serve(store)
+        val first = p.exchange("GET", coords)
+        assertEquals(keys, decodeCoords(first.body()))
+        store.put(store.readSuperChunk(-1, 0)!!.copy(scX = 1))
+        assertEquals(412, p.exchange("GET", coords, mapOf("If-Match" to first.header("etag"))).statusCode())
+        assertEquals(lod0Keys(store), decodeCoords(p.exchange("GET", coords).body()))
+    }
+
+    @Test fun `24560 coords compact body is far smaller than the index and the full directory`() {
+        val random = kotlin.random.Random(42)
+        val keys = (0 until 32_000).asSequence().filter { random.nextInt(5) != 0 }.take(24_560)
+            .map { i -> (i / 200 - 80) to (i % 200 - 100) }.toList()
+        val store = synthetic(keys)
+        val p = serve(store)
+        val body = p.exchange("GET", coords).body()
+        val gz = p.exchange("GET", coords, mapOf("Accept-Encoding" to "gzip")).body()
+        val index = p.exchange("GET", idx).body()
+        val indexGzip = p.exchange("GET", idx, mapOf("Accept-Encoding" to "gzip")).body()
+        println("coords-size n=24560 ycr1=${body.size} ycr1gzip=${gz.size} fullIndex=${index.size} indexGzip=${indexGzip.size}")
+        assertEquals(8 + 8 * 24560, body.size)
+        assertEquals(keys, decodeCoords(body))
+        assertEquals(5 * 24560 * VMAP_ENTRY_SIZE, index.size)
+        assertTrue(gz.size < 50_000 && 40L * gz.size < indexGzip.size)
+    }
+
     @Test fun `real fixture directory over http equals the map vmap range`() {
         val mca = listOf(Path.of(".local-fixtures", "r.0.0.mca"), Path.of("..", ".local-fixtures", "r.0.0.mca"))
             .map { it.toAbsolutePath().normalize() }.firstOrNull { Files.isRegularFile(it) }

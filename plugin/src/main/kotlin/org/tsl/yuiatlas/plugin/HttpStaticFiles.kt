@@ -71,7 +71,10 @@ internal class HttpStaticFiles(
         return try {
             val url = loader.getResource(name) ?: return null
             if (url.protocol == "file" && Files.isDirectory(Path.of(url.toURI()))) return null
-            url.openStream().use { it.readAllBytes() }
+            // A hot-reloaded jar must not stay open in the JVM-wide JarFileFactory cache.
+            val conn = url.openConnection()
+            conn.useCaches = false
+            conn.getInputStream().use { it.readAllBytes() }
         } catch (_: IOException) {
             null
         } catch (_: java.net.URISyntaxException) {

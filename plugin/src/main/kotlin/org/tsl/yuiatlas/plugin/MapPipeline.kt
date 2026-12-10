@@ -152,21 +152,35 @@ class MapPipeline(
      * Stops the periodic flush and scans without starting new IO: write transactions already running are
      * allowed to finish (never interrupted), still-queued dirty marks are dropped with a warning (the next
      * scan repairs them). Idempotent; blocks for a bounded time.
+     *
+     * Every pool is always shut down, even when the waits are interrupted: an idle fixed-pool thread never
+     * exits on its own and would pin the plugin class loader after an unload. An interrupted wait stops
+     * waiting (the flag is restored); running tasks still finish in the background.
      */
     override fun close() {
         if (!closing.compareAndSet(false, true)) return
         ticker?.cancel(false)
         maintenance.shutdown()
         scanners.shutdown()
-        if (!maintenance.awaitTermination(15, TimeUnit.SECONDS)) warn("YuiAtlas map: a flush/compaction is still running at shutdown; not interrupting it")
-        if (!scanners.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: a scan is still running at shutdown; it stops after its current region")
-        val left = queue.size
-        if (left > 0) warn("YuiAtlas map: $left dirty superchunks were not rendered before shutdown; the next scan will repair them")
-        workers.shutdown()
-        if (!workers.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: worker threads are still finishing; not interrupting them")
+        try {
+            if (!maintenance.awaitTermination(15, TimeUnit.SECONDS)) warn("YuiAtlas map: a flush/compaction is still running at shutdown; not interrupting it")
+            if (!scanners.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: a scan is still running at shutdown; it stops after its current region")
+            val left = queue.size
+            if (left > 0) warn("YuiAtlas map: $left dirty superchunks were not rendered before shutdown; the next scan will repair them")
+            workers.shutdown()
+            if (!workers.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: worker threads are still finishing; not interrupting them")
+        } catch (_: InterruptedException) {
+            warn("YuiAtlas map: shutdown wait was interrupted; running tasks finish in the background")
+            Thread.currentThread().interrupt()
+        } finally {
+            workers.shutdown()
+        }
     }
 
     // ---- test hooks (same module) -----------------------------------------------------------------
+
+    /** `true` once every pool stopped accepting work, i.e. its idle threads exit. */
+    internal val poolsShutdown: Boolean get() = workers.isShutdown && maintenance.isShutdown && scanners.isShutdown
 
     /** Runs one flush on the maintenance thread and waits for it. */
     internal fun flushNow() {

@@ -9,6 +9,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.nio.ByteOrder.LITTLE_ENDIAN
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Path
@@ -328,7 +329,8 @@ class AtlasHttpServer(
                 if (body == null) sendError(ex, 404) else sendJson(ex, body, CACHE_REVALIDATE, etag = true)
             }
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "map.vmap" -> serveMap(ex, path[1])
-            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "index" -> serveIndex(ex, path[1])
+            path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && (path[2] == "index" || path[2] == "coords") ->
+                serveIndex(ex, path[1], coords = path[2] == "coords")
             path.size == 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "macro" -> serveMacro(ex, path[1])
             else -> sendError(ex, 404)
         }
@@ -392,13 +394,20 @@ class AtlasHttpServer(
     }
 
     private val indexGzipCache = ConcurrentHashMap<String, Pair<String, ByteArray>>()
-    private val indexGzipLocks = ConcurrentHashMap<String, Any>()
+    private val coordsCache = ConcurrentHashMap<String, Pair<String, CoordsEntry>>()
+    private val macroIndexCache = ConcurrentHashMap<String, Pair<String, MacroTiles.Index>>()
+
+    /** One representation per world per cache; matching readers never take the build lock. */
+    private fun <T> ConcurrentHashMap<String, Pair<String, T>>.pinned(world: String, etag: String, build: () -> T): T =
+        get(world)?.takeIf { it.first == etag }?.second ?: compute(world) { _, old ->
+            old?.takeIf { it.first == etag } ?: (etag to build())
+        }!!.second
 
     /**
      * 目录区间原字节（同一快照）：强 ETag 同 map.vmap，可 gzip，不支持 Range；If-Match 不符 412，If-None-Match 命中 304。
      * identity 按块流式输出（HEAD 不读盘）；gzip 每个世界单飞生成并按 ETag 缓存，并发请求不会重复读盘、重复压缩。
      */
-    private fun serveIndex(ex: Exchange, world: String) {
+    private fun serveIndex(ex: Exchange, world: String, coords: Boolean) {
         val store = api.map(world) ?: return sendError(ex, 404)
         val req = ex.req!!
         ex.vary += "Accept-Encoding"
@@ -407,7 +416,8 @@ class AtlasHttpServer(
             val h = s.header
             val size = VMAP_ENTRY_SIZE.toLong() * h.indexCount
             val type = "application/octet-stream"
-            if (size == 0L || !HttpEncoding.acceptsGzip(req.header("accept-encoding"))) {
+            val gzip = HttpEncoding.acceptsGzip(req.header("accept-encoding"))
+            if (!coords && (size == 0L || !gzip)) {
                 serveRanged(ex, size, etag, type, CACHE_REVALIDATE, null, ranges = false) { offset, n ->
                     val bytes = s.read(h.indexOffset + offset, n)
                     if (bytes.size != n) throw EOFException("short index read")
@@ -423,13 +433,39 @@ class AtlasHttpServer(
             req.header("if-none-match")?.let { inm ->
                 if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
             }
-            val body = indexGzipCache[world]?.takeIf { it.first == etag }?.second
-                ?: synchronized(indexGzipLocks.computeIfAbsent(world) { Any() }) {
-                    indexGzipCache[world]?.takeIf { it.first == etag }?.second
-                        ?: gzipRange(s::read, h.indexOffset, size).also { indexGzipCache[world] = etag to it }
-                }
-            send(ex, base(200).set("Content-Type", type).set("Content-Encoding", "gzip"), body)
+            val head = base(200).set("Content-Type", type)
+            if (gzip) head.set("Content-Encoding", "gzip")
+            val body = if (coords) {
+                val entry = coordsCache.pinned(world, etag) { CoordsEntry(buildCoords(s)) }
+                if (gzip) entry.gzip else entry.raw
+            } else indexGzipCache.pinned(world, etag) { gzipRange(s::read, h.indexOffset, size) }
+            send(ex, head, body)
         }
+    }
+
+    private class CoordsEntry(val raw: ByteArray) {
+        val gzip by lazy { HttpEncoding.gzip(raw) }
+    }
+
+    /** VMAP v1 has five complete LOD sets; only the sorted LOD0 prefix is needed for YCR1. */
+    private fun buildCoords(s: VmapSnapshot): ByteArray {
+        val count = s.header.indexCount / 5
+        val out = ByteBuffer.allocate(8 + 8 * count).order(LITTLE_ENDIAN)
+        out.putInt(0x31524359).putInt(count) // ASCII YCR1
+        val perRead = maxOf(1, limits.chunkSize / VMAP_ENTRY_SIZE)
+        var x = 0
+        var z = 0
+        for (i in 0 until count step perRead) {
+            val size = minOf(perRead, count - i) * VMAP_ENTRY_SIZE
+            val b = ByteBuffer.wrap(s.read(s.header.indexOffset + i.toLong() * VMAP_ENTRY_SIZE, size)).order(LITTLE_ENDIAN)
+            for (at in 0 until size step VMAP_ENTRY_SIZE) {
+                val nx = b.getInt(at)
+                val nz = b.getInt(at + 4)
+                out.putInt(nx - x).putInt(nz - z)
+                x = nx; z = nz
+            }
+        }
+        return out.array()
     }
 
     /** 分块读取并压缩，不在堆上同时保留整段原始目录 */
@@ -447,9 +483,6 @@ class AtlasHttpServer(
         }
         return out.toByteArray()
     }
-
-    private val macroIndexCache = ConcurrentHashMap<String, Pair<String, MacroTiles.Index>>()
-    private val macroIndexLocks = ConcurrentHashMap<String, Any>()
 
     /**
      * 大块低清聚合（YMCR v1，见 [MacroTiles]）：同一快照强 ETag，If-Match 不符 412，If-None-Match 命中 304；
@@ -470,15 +503,22 @@ class AtlasHttpServer(
             req.header("if-none-match")?.let { inm ->
                 if (EntityTags.ifNoneMatch(inm, etag)) return@snapshot send(ex, base(304), null)
             }
-            val records = macroIndex(world, s).records(q)
+            val records = macroIndexCache.pinned(world, etag) {
+                val h = s.header
+                val bytes = s.read(h.indexOffset, VMAP_ENTRY_SIZE * h.indexCount)
+                MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset)
+            }.records(q)
             val total = MacroTiles.responseSize(records)
             if (total > MacroTiles.MAX_RESPONSE) return@snapshot sendError(ex, 413, base(413))
             commit(ex, base(200).set("Content-Type", "application/octet-stream"), total)
             val out = ex.conn.output
             if (!ex.isHead) {
                 out.write(MacroTiles.header(q, records.size))
+                val header = ByteBuffer.allocate(MacroTiles.RECORD_HEADER_SIZE).order(LITTLE_ENDIAN)
                 for (r in records) {
-                    out.write(MacroTiles.recordHeader(r))
+                    header.clear().put(r.localX.toByte()).put(r.localZ.toByte())
+                        .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32)
+                    out.write(header.array())
                     var at = 0L
                     while (at < r.compressedSize) {
                         val n = minOf(r.compressedSize - at, limits.chunkSize.toLong()).toInt()
@@ -490,20 +530,6 @@ class AtlasHttpServer(
                 }
             }
             out.flush()
-        }
-    }
-
-    private fun macroIndex(world: String, s: VmapSnapshot): MacroTiles.Index {
-        val etag = s.etag
-        macroIndexCache[world]?.takeIf { it.first == etag }?.let { return it.second }
-        return synchronized(macroIndexLocks.computeIfAbsent(world) { Any() }) {
-            macroIndexCache[world]?.takeIf { it.first == etag }?.second ?: run {
-                val h = s.header
-                val size = VMAP_ENTRY_SIZE * h.indexCount
-                val bytes = if (size == 0) ByteArray(0) else s.read(h.indexOffset, size)
-                if (bytes.size != size) throw EOFException("short index read")
-                MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset).also { macroIndexCache[world] = etag to it }
-            }
         }
     }
 

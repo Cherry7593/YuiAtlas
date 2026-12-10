@@ -438,6 +438,48 @@ describe('dual-layer WorldStream', () => {
     expect(coveredOnce(s.shownTiles(), coords)).toBe(true);
   });
 
+  it('a sparse group swaps its coarse tile for exactly the children that exist', async () => {
+    const coords = [...world(0, 7), ...world(8, 15)]; // group 16:0:0 holds only 8:0:0 and 8:1:1
+    const s = setup(coords);
+    const camera = new Camera();
+    camera.jumpTo([512, 64, 512], 6000);
+    let t = await settle(s, camera, 1);
+    expect(s.shownTiles()).toEqual(['16:0:0']);
+    camera.jumpTo([512, 64, 512], 860);
+    s.stream.update(camera, t);
+    expect([...s.client.macros.keys()].sort()).toEqual(['8:0:0', '8:1:1']);
+    s.client.resolveMacro('8:0:0');
+    await flush();
+    s.pool.finishAll();
+    await flush();
+    s.stream.update(camera, (t += 200));
+    expect(s.shownTiles()).toEqual(['16:0:0']); // 1 of 2 ready: still the parent alone
+    await settle(s, camera, t);
+    expect(s.shownTiles()).toEqual(['8:0:0', '8:1:1']);
+    expect(coveredOnce(s.shownTiles(), coords)).toBe(true);
+  });
+
+  it('a view change drops queued macro uploads it no longer wants before uploading anything', async () => {
+    const s = setup(world(0, 15), { uploadsPerFrame: 1 });
+    const camera = new Camera();
+    camera.jumpTo([512, 64, 512], 860);
+    s.stream.update(camera, 0);
+    const kids = [...s.client.macros.keys()].sort();
+    expect(kids).toEqual(['8:0:0', '8:0:1', '8:1:0', '8:1:1']);
+    for (const k of kids) s.client.resolveMacro(k);
+    await flush();
+    s.pool.finishAll();
+    await flush();
+    expect(s.renderer.puts).toHaveLength(1); // one upload this frame, three queued
+    camera.jumpTo([512, 64, 512], 6000);
+    s.stream.update(camera, 200);
+    expect(s.renderer.puts).toHaveLength(1); // the coarse view discards the queued children unuploaded
+    expect((s.stream as unknown as { macroFinished: Map<string, unknown> }).macroFinished.size).toBe(0);
+    expect([...s.client.macros.keys()]).toEqual(['16:0:0']);
+    await settle(s, camera, 300);
+    expect(s.shownTiles()).toEqual(['16:0:0']);
+  });
+
   it('never brings back a cached tile invalidated by map_updated while an up-to-date cover exists', async () => {
     const coords = world(0, 15);
     const s = setup(coords);

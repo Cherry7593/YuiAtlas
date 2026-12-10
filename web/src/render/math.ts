@@ -9,8 +9,11 @@ export function mat4(): Mat4 {
   return m;
 }
 
+// Synchronous helpers: scratch keeps aliased inputs safe without allocating per draw.
+const scratch = new Float64Array(16);
+
 export function multiply(out: Mat4, a: ArrayLike<number>, b: ArrayLike<number>): Mat4 {
-  const r = new Float64Array(16);
+  const r = scratch;
   for (let c = 0; c < 4; c++) {
     for (let rr = 0; rr < 4; rr++) {
       let s = 0;
@@ -67,8 +70,7 @@ export function viewRotation(out: Mat4, forward: Vec3, up: Vec3 = [0, 1, 0]): Ma
 }
 
 export function invert(out: Mat4, m: ArrayLike<number>): Mat4 | null {
-  const a = Array.from(m);
-  const inv = new Float64Array(16);
+  const a = m, inv = scratch;
   inv[0] = a[5]! * a[10]! * a[15]! - a[5]! * a[11]! * a[14]! - a[9]! * a[6]! * a[15]! + a[9]! * a[7]! * a[14]! + a[13]! * a[6]! * a[11]! - a[13]! * a[7]! * a[10]!;
   inv[4] = -a[4]! * a[10]! * a[15]! + a[4]! * a[11]! * a[14]! + a[8]! * a[6]! * a[15]! - a[8]! * a[7]! * a[14]! - a[12]! * a[6]! * a[11]! + a[12]! * a[7]! * a[10]!;
   inv[8] = a[4]! * a[9]! * a[15]! - a[4]! * a[11]! * a[13]! - a[8]! * a[5]! * a[15]! + a[8]! * a[7]! * a[13]! + a[12]! * a[5]! * a[11]! - a[12]! * a[7]! * a[9]!;

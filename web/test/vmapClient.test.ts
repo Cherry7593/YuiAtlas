@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { Api, type FetchFn } from '../src/net/api';
-import { CancelledError, VmapClient, type SnapshotChange, type VmapClientOptions } from '../src/net/vmapClient';
+import { CancelledError, VmapClient, decodeCoords, type SnapshotChange, type VmapClientOptions } from '../src/net/vmapClient';
 import { unpack } from '../src/vmap/format';
-import { frameRange, snapshot } from './vmapFixture';
+import { coordsBytes, frameRange, snapshot } from './vmapFixture';
 
 const URL = '/api/v1/worlds/world/map.vmap';
 const HEADER = 'bytes=0-127';
@@ -41,8 +41,8 @@ function setup(f: Fixture, options: VmapClientOptions = {}) {
     calls.push(call);
     return server.respond?.(call, server.file) ?? rangeResponse(call, server.file);
   };
-  // These Range-protocol tests pin the map.vmap directory path; the /index route has its own tests.
-  const client = new VmapClient(URL, fetchFn, { indexUrl: null, sleep: async (ms) => { sleeps.push(ms); }, ...options });
+  // These Range-protocol tests pin the map.vmap directory path; /index and /coords have their own tests.
+  const client = new VmapClient(URL, fetchFn, { indexUrl: null, coordsUrl: null, sleep: async (ms) => { sleeps.push(ms); }, ...options });
   client.onChange((c) => changes.push(c));
   client.onInvalidate((s) => invalidations.push(s));
   const ranges = () => calls.map(({ range, match }) => [range, match]);
@@ -442,5 +442,237 @@ describe('compressed directory route (/index)', () => {
     expect(client.etag).toBe(after.etag);
     expect(client.stats.stale).toBe(1);
     expect(invalidations).toHaveLength(1); // the stale open escalated to one full invalidation
+  });
+});
+
+describe('YCR1 coordinate list and lazy directory (/coords)', () => {
+  const COORDS = '/api/v1/worlds/world/coords';
+  const CHUNKS: [number, number][] = [[-2, 3], [-2, 4], [5, -1]];
+
+  function ycr(call: RangeCall, f: Fixture): Response | undefined {
+    if (call.url !== COORDS) return undefined;
+    return call.match === f.etag
+      ? new Response(f.coords, { status: 200, headers: { ETag: f.etag } })
+      : new Response(null, { status: 412 });
+  }
+
+  /** `hooks.extra` answers first; `/coords` serves the current fixture; everything else is a plain Range. */
+  function lazySetup(f: Fixture, options: VmapClientOptions = {}) {
+    const s = setup(f, { coordsUrl: COORDS, ...options });
+    const hooks: { extra?: Respond } = {};
+    s.server.respond = (call, file) => hooks.extra?.(call, file) ?? ycr(call, file);
+    return { ...s, hooks };
+  }
+
+  function lazyRanges(f: Fixture) {
+    return [[HEADER, null], [null, f.etag], [f.paletteRange, f.etag]];
+  }
+
+  it('decodes YCR1 with i32 wrap-around and rejects malformed lists', () => {
+    const wrap: [number, number][] = [[-(2 ** 31), 2 ** 31 - 1], [2 ** 31 - 1, -(2 ** 31)]];
+    expect([...decodeCoords(coordsBytes(wrap), 2)!]).toEqual(wrap.flat());
+    expect(decodeCoords(coordsBytes([]), 0)).toEqual(new Int32Array(0));
+    const badMagic = coordsBytes(CHUNKS);
+    badMagic[3] = 0x32;
+    expect(decodeCoords(badMagic, 3)).toBeNull();
+    expect(decodeCoords(coordsBytes(CHUNKS), 2)).toBeNull(); // count differs from the header
+    expect(decodeCoords(coordsBytes([[5, -1], [-2, 3]]), 2)).toBeNull(); // not in LOD0 directory order
+    expect(decodeCoords(coordsBytes([[1, 1], [1, 1]]), 2)).toBeNull(); // duplicate
+    expect(decodeCoords(coordsBytes(CHUNKS).subarray(0, 20), 3)).toBeNull();
+  });
+
+  it('opens from the coordinate list and loads the directory once, on demand', async () => {
+    const f = snapshot(4n, 0, CHUNKS);
+    const { client, calls, ranges, changes, hooks } = lazySetup(f, { indexUrl: undefined });
+    hooks.extra = (call) => call.url === client.indexUrl || call.url.startsWith(client.macroUrl + '?')
+      ? new Response(call.url === client.indexUrl ? f.directory : new Uint8Array(18), { headers: { ETag: f.etag } }) : undefined;
+    expect(client.coordsUrl).toBe(COORDS);
+    await client.open();
+    expect(client.state).toBe('ready');
+    expect(client.directoryLoaded).toBe(false);
+    expect(client.directory).toEqual([]);
+    expect(client.superChunks()).toEqual(CHUNKS);
+    expect(client.superChunkCount).toBe(3);
+    expect(changes).toEqual([{ kind: 'open', superChunks: [], snapshot: 1, etag: f.etag }]);
+    expect(ranges()).toEqual(lazyRanges(f));
+    expect(calls[1]).toMatchObject({ url: COORDS, cache: 'no-store' });
+    // Absent frames are answered from the coordinate list without loading the directory.
+    await expect(client.request(0, 0, 0, 0)).resolves.toBeNull();
+    await expect(client.request(7, -2, 3, 0)).resolves.toBeNull();
+    expect(client.stats.directory).toBe(0);
+    await client.fetchMacro(4, 0, 0, 16);
+    expect(client.stats.index).toBe(0);
+    // Concurrent requests share a single directory load.
+    const [a, b, dup] = await Promise.all([client.request(0, -2, 3, 0), client.request(4, 5, -1, 1), client.request(0, -2, 3, 0)]);
+    expect(a).toMatchObject({ entry: f.entries[0], etag: f.etag, snapshot: 1 });
+    expect(b).toMatchObject({ entry: f.entries[14], etag: f.etag, snapshot: 1 });
+    expect(dup).toBe(a);
+    expect(client.directoryLoaded).toBe(true);
+    expect(client.stats).toMatchObject({ coords: 1, macro: 1, index: 1, directory: 0 });
+    expect(calls[4]).toMatchObject({ url: client.indexUrl, match: f.etag });
+  });
+
+  it('serves frames at the i32 coordinate extremes', async () => {
+    const wrap: [number, number][] = [[-(2 ** 31), 2 ** 31 - 1], [2 ** 31 - 1, -(2 ** 31)]];
+    const f = snapshot(0n, 0, wrap);
+    const { client } = lazySetup(f);
+    await client.open();
+    expect(client.superChunks()).toEqual(wrap);
+    await expect(client.request(2, 2 ** 31 - 1, -(2 ** 31), 0)).resolves.toMatchObject({ entry: f.entries[5] });
+  });
+
+  it.each([
+    { name: '404', answer: (_f: Fixture) => new Response(null, { status: 404 }) },
+    { name: 'a malformed body', answer: (f: Fixture) => new Response(new Uint8Array(f.coords.length), { status: 200, headers: { ETag: f.etag } }) },
+    { name: 'a 200 for another ETag', answer: (_f: Fixture) => new Response(new Uint8Array(32), { status: 200, headers: { ETag: '"spa"' } }) },
+  ])('falls back to the full directory on $name and stops asking', async ({ answer }) => {
+    const f = snapshot(3n, 0, CHUNKS);
+    const { client, hooks, ranges } = lazySetup(f);
+    hooks.extra = (call, file) => call.url === COORDS ? answer(file) : undefined;
+    await client.open();
+    expect(client.directoryLoaded).toBe(true);
+    expect(client.superChunks()).toEqual(CHUNKS);
+    expect(ranges()).toEqual([[HEADER, null], [null, f.etag], [f.directoryRange, f.etag], [f.paletteRange, f.etag]]);
+    await client.open('reset');
+    expect(client.stats).toMatchObject({ coords: 1, directory: 2 });
+  });
+
+  it('restarts the handshake when /coords answers 412', async () => {
+    const before = snapshot(1n, 0, CHUNKS), after = snapshot(2n, 0, CHUNKS);
+    const { client, server, hooks, invalidations } = lazySetup(before);
+    hooks.extra = (call) => {
+      if (call.url !== COORDS || server.file !== before) return undefined;
+      server.file = after;
+      return new Response(null, { status: 412 });
+    };
+    await client.open();
+    expect(client.etag).toBe(after.etag);
+    expect(client.directoryLoaded).toBe(false);
+    expect(client.stats).toMatchObject({ stale: 1, coords: 2, directory: 0 });
+    expect(invalidations).toHaveLength(1);
+  });
+
+  it('a lazy directory 412 rebuilds the snapshot and serves the queued request from the new one', async () => {
+    const before = snapshot(0n, 0, CHUNKS), after = snapshot(1n, 512, CHUNKS);
+    const { client, server, hooks, invalidations, ranges } = lazySetup(before);
+    await client.open();
+    hooks.extra = (call) => {
+      if (call.range !== before.directoryRange || call.match !== before.etag) return undefined;
+      server.file = after;
+      return new Response(null, { status: 412 });
+    };
+    await expect(client.request(0, -2, 3, 0)).resolves.toMatchObject({ entry: after.entries[0], etag: after.etag, snapshot: 2 });
+    expect(invalidations).toEqual([2]);
+    expect(client.stats.stale).toBe(1);
+    expect(ranges()).toEqual([
+      ...lazyRanges(before), [before.directoryRange, before.etag],
+      ...lazyRanges(after), [after.directoryRange, after.etag], [frameRange(after.entries[0]!), after.etag],
+    ]);
+  });
+
+  it('a lazy directory 404 marks the world missing and fails every request', async () => {
+    const f = snapshot(0n, 0, CHUNKS);
+    const { client, hooks } = lazySetup(f);
+    await client.open();
+    hooks.extra = (call) => call.range === f.directoryRange ? new Response(null, { status: 404 }) : undefined;
+    const a = client.request(0, -2, 3, 0), b = client.request(1, 5, -1, 1);
+    await expect(a).rejects.toMatchObject({ status: 404 });
+    await expect(b).rejects.toMatchObject({ status: 404 });
+    expect(client.state).toBe('missing');
+    expect(client.snapshot).toBe(2);
+    expect(client.etag).toBeNull();
+    expect(client.superChunks()).toEqual([]);
+    await expect(client.request(0, -2, 3, 0)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('a refresh aborts the in-flight lazy directory and never installs it', async () => {
+    const before = snapshot(0n, 0, CHUNKS), after = snapshot(1n, 256, CHUNKS);
+    const { client, server, hooks, calls, changes, invalidations } = lazySetup(before);
+    await client.open();
+    const gate = deferred<Response>();
+    hooks.extra = (call) => {
+      if (call.range !== before.directoryRange) return undefined;
+      call.signal?.addEventListener('abort', () => gate.reject(new Error('fetch aborted')), { once: true });
+      return gate.promise;
+    };
+    const pending = client.request(0, -2, 3, 0);
+    await until(() => calls.some(c => c.range === before.directoryRange));
+    const signal = calls.find(c => c.range === before.directoryRange)!.signal!;
+    server.file = after;
+    await client.mapUpdated(after.etag, [[-2, 4]]);
+    expect(signal.aborted).toBe(true);
+    expect(invalidations).toEqual([]);
+    expect(changes.at(-1)).toMatchObject({ kind: 'reset', snapshot: 2, etag: after.etag });
+    await expect(pending).resolves.toMatchObject({ entry: after.entries[0], etag: after.etag, snapshot: 2 });
+    expect(client.stats.directory).toBe(2);
+  });
+
+  it('cancelling one waiting request does not abort the shared directory load', async () => {
+    const f = snapshot(0n, 0, CHUNKS);
+    const { client, hooks, calls, ranges } = lazySetup(f);
+    await client.open();
+    const gate = deferred<Response>();
+    hooks.extra = (call) => call.range === f.directoryRange ? gate.promise : undefined;
+    const a = client.request(0, -2, 3, 0), b = client.request(0, -2, 4, 1);
+    await until(() => calls.some(c => c.range === f.directoryRange));
+    const dirCall = calls.find(c => c.range === f.directoryRange)!;
+    client.cancel(0, -2, 3);
+    await expect(a).rejects.toBeInstanceOf(CancelledError);
+    expect(dirCall.signal?.aborted).toBe(false);
+    gate.resolve(rangeResponse(dirCall, f));
+    await expect(b).resolves.toMatchObject({ entry: f.entries[1], snapshot: 1 });
+    expect(ranges().slice(3)).toEqual([[f.directoryRange, f.etag], [frameRange(f.entries[1]!), f.etag]]);
+  });
+
+  it('dispose aborts the lazy directory and rejects waiting requests', async () => {
+    const f = snapshot(0n, 0, CHUNKS);
+    const { client, hooks, calls } = lazySetup(f);
+    await client.open();
+    hooks.extra = (call) => call.range === f.directoryRange ? new Promise<Response>(() => {}) : undefined;
+    const a = client.request(0, -2, 3, 0);
+    await until(() => calls.some(c => c.range === f.directoryRange));
+    client.dispose();
+    await expect(a).rejects.toBeInstanceOf(CancelledError);
+    expect(calls.find(c => c.range === f.directoryRange)!.signal?.aborted).toBe(true);
+  });
+
+  it('a failed lazy directory rejects the waiting requests and a later request retries it', async () => {
+    const f = snapshot(0n, 0, CHUNKS);
+    const { client, hooks } = lazySetup(f, { retries: 0 });
+    await client.open();
+    hooks.extra = (call) => call.range === f.directoryRange ? new Response(null, { status: 503 }) : undefined;
+    await expect(client.request(0, -2, 3, 0)).rejects.toMatchObject({ status: 503 });
+    expect(client.state).toBe('ready');
+    expect(client.directoryLoaded).toBe(false);
+    hooks.extra = undefined;
+    await expect(client.request(0, -2, 3, 0)).resolves.toMatchObject({ entry: f.entries[0], snapshot: 1 });
+    expect(client.stats.directory).toBe(2);
+  });
+
+  it('a directory disagreeing with /coords disables the route and rebuilds from the directory', async () => {
+    const f = snapshot(0n, 0, [[-2, 3]]);
+    const { client, hooks, invalidations } = lazySetup(f);
+    hooks.extra = (call, file) => call.url === COORDS
+      ? new Response(coordsBytes([[-2, 4]]), { status: 200, headers: { ETag: file.etag } }) : undefined;
+    await client.open();
+    expect(client.superChunks()).toEqual([[-2, 4]]);
+    await expect(client.request(0, -2, 4, 0)).resolves.toBeNull();
+    expect(invalidations).toEqual([2]);
+    expect(client.directoryLoaded).toBe(true);
+    expect(client.superChunks()).toEqual([[-2, 3]]);
+    expect(client.stats.coords).toBe(1);
+  });
+
+  it('merged append publications after a detail read stay lazy and keep unlisted meshes', async () => {
+    const before = snapshot(0n, 0, CHUNKS), after = snapshot(2n, before.file.length, CHUNKS);
+    const { client, server, changes, ranges } = lazySetup(before);
+    await client.open();
+    await client.request(0, -2, 3, 0);
+    const seen = ranges().length;
+    server.file = after;
+    await client.mapUpdated(after.etag, [[-2, 3]], ['"g1"', after.etag]);
+    expect(ranges().slice(seen)).toEqual(lazyRanges(after));
+    expect(client.directoryLoaded).toBe(false);
+    expect(changes.at(-1)).toMatchObject({ kind: 'partial', superChunks: [[-2, 3]], snapshot: 2 });
   });
 });

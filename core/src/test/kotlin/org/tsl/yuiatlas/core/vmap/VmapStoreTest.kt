@@ -141,6 +141,26 @@ class VmapStoreTest {
         assertChunk(b, store.readSuperChunk(5, -1))
     }
 
+    @Test fun `codecs do not pin an isolated loader on a surviving caller thread`() {
+        // Run on this thread, not a disposable worker that would clear its ThreadLocalMap on exit.
+        fun roundTrip(): java.lang.ref.WeakReference<ClassLoader> {
+            val urls = listOf(VmapReader::class.java, io.airlift.compress.zstd.ZstdCompressor::class.java, Unit::class.java)
+                .map { it.protectionDomain.codeSource.location }.toTypedArray()
+            java.net.URLClassLoader(urls, ClassLoader.getPlatformClassLoader()).use { loader ->
+                val codec = loader.loadClass("org.tsl.yuiatlas.core.vmap.VmapReaderKt")
+                val raw = byteArrayOf(1, 2, 3)
+                val bytes = codec.getMethod("pack", ByteArray::class.java).invoke(null, raw)
+                val unpack = codec.getDeclaredMethod("unpack", ByteArray::class.java, Int::class.javaPrimitiveType)
+                unpack.isAccessible = true
+                assertContentEquals(raw, unpack.invoke(null, bytes, raw.size) as ByteArray)
+                return java.lang.ref.WeakReference(loader)
+            }
+        }
+        val loader = roundTrip()
+        repeat(50) { System.gc(); if (loader.refersTo(null)) return; Thread.sleep(20) }
+        fail("VMAP codec retained its defining class loader")
+    }
+
     @Test fun `concurrent Zstd pack and VMAP reads across threads are thread-safe`() = withMap { path ->
         val store = VmapStore(path)
         val sample = chunk(0, "minecraft:stone")

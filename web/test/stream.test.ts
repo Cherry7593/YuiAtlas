@@ -580,6 +580,21 @@ describe('WorldStream M3 defaults', () => {
     expect(stream.loaded).toBe(6);
   });
 
+  it('a view change replans before uploading: queued meshes go nearest-first, unwanted ones are dropped', async () => {
+    const { client, pool, renderer, stream } = setup([[-2, 0], [0, 0], [2, 0]], { uploadsPerFrame: 1 }, true);
+    stream.update(topCamera(32, 32), 0);
+    expect(client.requested().sort()).toEqual(['0:-2:0', '0:0:0', '0:2:0']);
+    for (const x of [-2, 0, 2]) client.resolve(0, x, 0);
+    await flush();
+    for (const x of [0, 2, -2]) { pool.finish(x, 0); await flush(); }
+    expect(renderer.puts()).toEqual(['0:0@0']); // 2:0, then -2:0 wait in completion order
+    stream.update(topCamera(-40, 32), 100); // -2:0 is now the nearest
+    expect(renderer.puts()).toEqual(['0:0@0', '-2:0@0']);
+    stream.update(topCamera(2 ** 38, 2 ** 38), 200); // 2:0 left the view: dropped, never uploaded
+    expect(renderer.puts()).toEqual(['0:0@0', '-2:0@0']);
+    expect((stream as unknown as { finished: Map<string, unknown> }).finished.size).toBe(0);
+  });
+
   it('a queued upload that throws backs off that superchunk without breaking later frames', async () => {
     const { client, pool, renderer, stream, errors } = setup(grid(1), { uploadsPerFrame: 1 }, true);
     const cam = topCamera(32, 32);

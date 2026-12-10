@@ -118,11 +118,10 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
     let eye: Vec3 | null = null;
     // Per-frame scratch, reused to keep the render loop free of garbage.
     const proj = mat4(), view = mat4(), vp = mat4(), inv = mat4(), shift = mat4(), mainShadow = mat4();
-    let light = mat4();
+    let light = mat4(), cachedLight = light;
     const frustum = new Float64Array(24), lightFrustum = new Float64Array(24);
     const viewed: ChunkBuffer[] = [], macros: ChunkBuffer[] = [], casters: ChunkBuffer[] = [], transparent: ChunkBuffer[] = [];
     const mask = new Uint32Array(MASK);
-    const depthOf = new Map<ChunkBuffer, number>();
     let cssW = 0, cssH = 0;
     const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0 };
     /** What the cached shadow map was rendered for. */
@@ -244,15 +243,14 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
           gl.uniform1i(caster.u('uAffine'), 2);
           pass(caster, casters, 0, anchor[0], anchor[1], anchor[2], null, false, true);
           pass(caster, casters, 1, anchor[0], anchor[1], anchor[2], null, true, true);
+          cachedLight = light;
           stats.shadowPasses++;
           Object.assign(k, { valid: true, ax: anchor[0], ay: anchor[1], az: anchor[2], count, sum, mix });
           k.sun[0] = sun[0]; k.sun[1] = sun[1]; k.sun[2] = sun[2];
-        } else {
-          light = shadowMatrix(anchor, anchor, k.sun);
         }
         // Main pass vertices are eye-relative: shift them back into the anchor frame of the shadow map.
         shift[12] = e[0] - anchor[0]; shift[13] = e[1] - anchor[1]; shift[14] = e[2] - anchor[2];
-        multiply(mainShadow, light, shift);
+        multiply(mainShadow, cachedLight, shift);
       } else shadowKey.valid = false;
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
@@ -311,14 +309,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
         gl.uniform1f(main.u('uMacro'), 0);
       }
       transparent.length = 0;
-      depthOf.clear();
       for (const list of [viewed, macros]) for (const c of list) {
         if (!c.layers[2]) continue;
         transparent.push(c);
         const half = c.extent / 2;
-        depthOf.set(c, (c.x - e[0] + half) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + half) * f[2]);
+        c.sortDepth = ((c.x - e[0] + half) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + half) * f[2]);
       }
-      transparent.sort((a, b) => depthOf.get(b)! - depthOf.get(a)!);
+      transparent.sort((a, b) => b.sortDepth - a.sortDepth);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);

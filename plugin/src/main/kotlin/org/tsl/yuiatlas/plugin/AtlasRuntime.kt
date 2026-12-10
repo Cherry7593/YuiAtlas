@@ -90,10 +90,22 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         "worlds" to worlds.keys.associateWith { weather[it] ?: Weather(0, false, false) },
         "markers" to worlds.keys.associateWith(markerStore::list)))
 
+    /** Bounded; every executor is shut down even if an earlier step throws or the wait is interrupted. */
     override fun close() {
-        http?.close(); http = null
-        packWatch.shutdown()
-        pipeline.close()
-        packWatch.awaitTermination(10, TimeUnit.SECONDS)
+        try {
+            http?.close()
+        } finally {
+            http = null
+            packWatch.shutdown()
+            try {
+                pipeline.close()
+            } finally {
+                try {
+                    if (!packWatch.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas resources: a refresh is still running at shutdown")
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
     }
 }

@@ -206,7 +206,7 @@ export class Hud {
   update(
     dt: number,
     fps: number,
-    loaded: { macro: number; detail: number; detailWanted?: number; detailLod?: number | null; macroLod?: number | null },
+    readStats: () => { macro: number; detail: number; detailWanted?: number; detailLod?: number | null; macroLod?: number | null },
     project: (p: Vec3) => [number, number] | null,
   ): void {
     this.syncMode(); this.input.update(dt);
@@ -221,6 +221,7 @@ export class Hud {
       const distance = this.camera.mode === 'fly' ? null : this.camera.distance;
       const [x, y, z] = (this.camera.mode === 'fly' ? this.camera.flyPos : focus).map(Math.floor);
       const coords = `X ${x}  Y ${y}  Z ${z} · 镜头高 ${height}`;
+      const loaded = readStats();
       const stats = statsText(fps, loaded.macro, loaded.detail, {
         detailWanted: loaded.detailWanted, detailLod: loaded.detailLod, macroLod: loaded.macroLod, distance,
       });

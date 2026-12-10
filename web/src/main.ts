@@ -37,7 +37,7 @@ async function start() {
   let stream: WorldStream | undefined;
   let worlds: WorldMeta[] = [], havePack = false, hash: string | null = null;
   let stopped = false, frame = 0, message = '';
-  const notices = () => hud.notice('map', [message, client?.state === 'ready' && !client.directory.length ? EMPTY : '', !havePack && hash !== null ? NO_PACK : ''].filter(Boolean).join(' · '));
+  const notices = () => hud.notice('map', [message, client?.state === 'ready' && !client.superChunkCount ? EMPTY : '', !havePack && hash !== null ? NO_PACK : ''].filter(Boolean).join(' · '));
   const report = (err: unknown) => {
     if (stopped || err instanceof CancelledError) return;
     console.warn('YuiAtlas', err); message = '地图加载失败，请刷新重试'; notices();
@@ -47,7 +47,7 @@ async function start() {
     spawn: () => { if (world) camera.flyTo(world.spawn, 140); },
     copy: () => copyLink(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
   });
-  let pendingUpdate: { worldId: string; etag: string; coords: Map<string, [number, number]>; reset: boolean } | null = null;
+  let pendingUpdate: { worldId: string; etag: string; tags: Set<string>; coords: Map<string, [number, number]>; reset: boolean } | null = null;
   let lastMapReload = 0;
   let mapReloadTimer: number | undefined;
   const clearPendingUpdate = () => {
@@ -70,17 +70,18 @@ async function start() {
     const u = pendingUpdate;
     pendingUpdate = null;
     lastMapReload = performance.now();
-    client.mapUpdated(u.etag, u.reset ? [] : [...u.coords.values()]).catch(report);
+    client.mapUpdated(u.etag, u.reset ? [] : [...u.coords.values()], u.tags).catch(report);
     void scheduleMeta();
   };
   const queueMapUpdate = (id: string, etag: string, coords: [number, number][]) => {
     if (world?.id !== id) return;
     if (!pendingUpdate || pendingUpdate.worldId !== id) {
-      pendingUpdate = { worldId: id, etag, coords: new Map(), reset: coords.length === 0 };
+      pendingUpdate = { worldId: id, etag, tags: new Set(), coords: new Map(), reset: coords.length === 0 };
     } else {
       pendingUpdate.etag = etag;
       if (!coords.length) { pendingUpdate.reset = true; pendingUpdate.coords.clear(); }
     }
+    pendingUpdate.tags.add(etag);
     if (!pendingUpdate.reset) for (const [x, z] of coords) pendingUpdate.coords.set(`${x}:${z}`, [x, z]);
     flushMapUpdate();
   };
@@ -171,6 +172,7 @@ async function start() {
   timer = window.setInterval(scheduleMeta, 30_000);
   let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0;
   const empty = new Set<string>();
+  const hudStats = () => stream?.hudStats ?? { macro: 0, detail: 0 };
   const tick = (now: number) => {
     if (stopped) return;
     const dt = Math.max(0.001, (now - last) / 1000); last = now;
@@ -186,7 +188,7 @@ async function start() {
       canvas.dataset.shadowPasses = String(s.shadowPasses); canvas.dataset.chunks = String(s.chunks);
       canvas.dataset.macroChunks = String(s.macroChunks);
     }
-    hud.update(dt, fps, stream?.hudStats ?? { macro: 0, detail: 0 }, p => renderer.project(p));
+    hud.update(dt, fps, hudStats, renderer.project);
     if (world && now - lastLink > 750) {
       lastLink = now;
       const url = buildDeepLink(base, world.id, ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()));

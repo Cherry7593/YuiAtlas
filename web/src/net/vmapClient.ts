@@ -1,12 +1,7 @@
-/**
- * Snapshot-pinned HTTP Range reader (docs/http-api-v1.md §5). The directory is fetched from the
- * gzip-capable `/index` route of the same snapshot when available (§5.4), else by Range from map.vmap.
- * Far-field macro tiles (YMCR, §5.5) come from `/macro` pinned to the same ETag; a 404 there disables
- * them (`macroSupported = false`) and the stream falls back to per-superchunk Range reads.
- */
+/** Snapshot-pinned VMAP reader (§5): macros need only coordinates; single-frame reads share a lazy directory. */
 import { HttpError, type FetchFn } from './api';
 import {
-  HEADER_SIZE, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
+  HEADER_SIZE, LOD_LEVELS, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
   type VmapEntry, type VmapHeader, type VmapPalette,
 } from '../vmap/format';
 import { MACRO_MAX_BYTES } from '../vmap/macro';
@@ -58,6 +53,8 @@ export interface VmapClientOptions {
   indexUrl?: string | null;
   /** Macro tile route (§5.5). Default: `…/macro` next to a `…/map.vmap` URL; null disables it. */
   macroUrl?: string | null;
+  /** YCR1 coordinate list route (lazy directory). Default: `…/coords` next to a `…/map.vmap` URL; null disables it. */
+  coordsUrl?: string | null;
   concurrency?: number;
   retries?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -85,7 +82,10 @@ interface Snapshot {
   etag: string;
   length: bigint;
   header: VmapHeader;
-  directory: VmapEntry[];
+  /** null: not loaded (lazy snapshot pinned by its YCR1 coordinate list). */
+  directory: VmapEntry[] | null;
+  /** LOD0 coordinates in directory order, interleaved `x0, z0, x1, z1, …`. */
+  coords: Int32Array;
   palette: VmapPalette;
 }
 
@@ -120,6 +120,47 @@ const strongTag = (s: string | null): s is string => s !== null && /^"[\x21\x23-
 const transient = (status: number) => [429, 502, 503, 504].includes(status);
 const checked = (signal: AbortSignal) => { if (signal.aborted) throw new CancelledError(); };
 const coordKey = (x: number, z: number) => `${x}:${z}`;
+const NO_COORDS = new Int32Array(0);
+const YCR1 = 0x59435231; // ASCII "YCR1" read big-endian
+
+/**
+ * YCR1: ASCII `YCR1`, LE u32 count, then `count` pairs of LE i32 (deltaX, deltaZ), each relative to the
+ * previous coordinate (initially 0,0) with i32 wrap-around; same order as the LOD0 directory entries.
+ * Returns null for anything else (wrong magic/count/length, unsorted or duplicate coordinates).
+ */
+export function decodeCoords(bytes: Uint8Array, count: number): Int32Array | null {
+  if (bytes.length !== 8 + 8 * count) return null;
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (v.getUint32(0, false) !== YCR1 || v.getUint32(4, true) !== count) return null;
+  const out = new Int32Array(2 * count);
+  let x = 0, z = 0;
+  for (let i = 0; i < count; i++) {
+    x = (x + v.getInt32(8 + 8 * i, true)) | 0;
+    z = (z + v.getInt32(12 + 8 * i, true)) | 0;
+    if (i > 0 && compareKey(0, out[2 * i - 2]!, out[2 * i - 1]!, 0, x, z) >= 0) return null;
+    out[2 * i] = x;
+    out[2 * i + 1] = z;
+  }
+  return out;
+}
+
+function lod0Coords(directory: VmapEntry[]): Int32Array {
+  const n = directory.length / LOD_LEVELS;
+  const out = new Int32Array(2 * n);
+  for (let i = 0; i < n; i++) {
+    out[2 * i] = directory[i]!.scX;
+    out[2 * i + 1] = directory[i]!.scZ;
+  }
+  return out;
+}
+
+function sameCoords(directory: VmapEntry[], coords: Int32Array): boolean {
+  if (directory.length !== (coords.length / 2) * LOD_LEVELS) return false;
+  for (let i = 0; i < coords.length / 2; i++) {
+    if (directory[i]!.scX !== coords[2 * i] || directory[i]!.scZ !== coords[2 * i + 1]) return false;
+  }
+  return true;
+}
 
 /** Append-only palette extensions leave all old IDs intact. Compare the freshly pinned
  * directory too: event coordinates alone are not proof that an old mesh is still correct. */
@@ -133,11 +174,24 @@ function classify(batch: Refresh, next: Snapshot): Pick<SnapshotChange, 'kind' |
       !prefix(prev.palette.blockStates, next.palette.blockStates) || !prefix(prev.palette.biomes, next.palette.biomes)) {
     return { kind: 'reset', superChunks: [] };
   }
+  if (!prev.directory || !next.directory) {
+    // VMAP append publications preserve unlisted frames. Only trust a complete, pinned WS batch:
+    // compact/replacement can't be inferred from a coordinate list and must soft-rebuild instead.
+    if (prev.etag !== next.etag && (!batch.target || next.header.paletteOffset < prev.length)) return { kind: 'reset', superChunks: [] };
+    let i = 0;
+    const a = prev.coords, b = next.coords;
+    for (let j = 0; j < b.length; j += 2) {
+      if (a[i] === b[j] && a[i + 1] === b[j + 1]) i += 2;
+      else if (!batch.chunks.has(coordKey(b[j]!, b[j + 1]!))) return { kind: 'reset', superChunks: [] };
+    }
+    return i === a.length ? { kind: 'partial', superChunks: [...batch.chunks.values()] } : { kind: 'reset', superChunks: [] };
+  }
+  const prevDir = prev.directory, nextDir = next.directory;
   // Both directories are sorted. Compare in linear time; new, removed and replaced entries
   // invalidate every displayed LOD at the affected coordinates.
   let i = 0, j = 0;
-  while (i < prev.directory.length || j < next.directory.length) {
-    const a = prev.directory[i], b = next.directory[j];
+  while (i < prevDir.length || j < nextDir.length) {
+    const a = prevDir[i], b = nextDir[j];
     const cmp = !a ? 1 : !b ? -1 : compareKey(a.lod, a.scX, a.scZ, b.lod, b.scX, b.scZ);
     const entry = cmp <= 0 ? a! : b!;
     if (cmp !== 0 || a!.dataOffset !== b!.dataOffset || a!.crc32 !== b!.crc32 || a!.compressedSize !== b!.compressedSize ||
@@ -217,7 +271,9 @@ export class VmapClient {
   etag: string | null = null;
   length = 0n;
   header: VmapHeader | null = null;
+  /** Full directory of the pinned snapshot; empty until `directoryLoaded` (lazy snapshots load it on demand). */
   directory: VmapEntry[] = [];
+  get directoryLoaded(): boolean { return this.directory.length === this.header?.indexCount; }
   palette: VmapPalette | null = null;
   /** Reserve the next epoch as soon as offsets are retired, not when replacement IO finishes.
    * A worker finishing during 'opening' must already see its FrameData.snapshot as obsolete. */
@@ -226,6 +282,9 @@ export class VmapClient {
 
   private refresh: Refresh | null = null;
   private disposed = false;
+  private coords: Int32Array = NO_COORDS;
+  /** The single in-flight lazy directory load of the pinned snapshot; aborted when the snapshot is retired. */
+  private dirLoad: AbortController | null = null;
   private readonly queue = new Map<string, QueuedRequest>();
   private active = 0;
   private readonly listeners: ((c: SnapshotChange) => void)[] = [];
@@ -236,17 +295,16 @@ export class VmapClient {
   // Do not send a rejected offset/size again under the same ETag, even after rereading the header.
   private rejectedTag: string | null = null;
   private readonly rejectedRanges = new Set<string>();
-  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0 };
+  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0, coords: 0 };
   readonly indexUrl: string | null;
   readonly macroUrl: string | null;
+  readonly coordsUrl: string | null;
+  private readonly disabled = new Set<'coords' | 'index'>();
+  private readonly rejected: Partial<Record<'coords' | 'index', string>> = {};
   /** `/macro` availability: null = not tried yet, false after a 404 or an unusable answer (static hosting). */
   macroSupported: boolean | null = null;
   /** Snapshot+ETag whose `/macro` answered 412: only a second 412 on a *rebuilt* snapshot carrying the same ETag disables `/macro`. */
   private macroRejected: { etag: string; snapshot: number } | null = null;
-  /** Unknown until the first attempt; false after a 404 or an unusable answer (static hosting). */
-  private indexRoute: boolean | null = null;
-  /** Header ETag whose /index answered 412: if the header still carries it, read the directory by Range. */
-  private indexRejected: string | null = null;
 
   constructor(readonly url: string, private readonly fetchFn: FetchFn, opts: VmapClientOptions = {}) {
     this.concurrency = opts.concurrency ?? 6;
@@ -257,6 +315,7 @@ export class VmapClient {
     const sibling = (name: string) => /\/map\.vmap(?=$|[?#])/.test(url) ? url.replace(/\/map\.vmap(?=$|[?#])/, `/${name}`) : null;
     this.indexUrl = opts.indexUrl !== undefined ? opts.indexUrl : sibling('index');
     this.macroUrl = opts.macroUrl !== undefined ? opts.macroUrl : sibling('macro');
+    this.coordsUrl = opts.coordsUrl !== undefined ? opts.coordsUrl : sibling('coords');
     if (!this.macroUrl) this.macroSupported = false;
   }
 
@@ -275,12 +334,37 @@ export class VmapClient {
     return subscribe(this.invalidListeners, cb);
   }
 
+  /** Superchunk coordinates of the pinned snapshot (LOD0 directory order); available without the directory. */
   superChunks(): [number, number][] {
-    return this.directory.slice(0, this.directory.length / 5).map(e => [e.scX, e.scZ]);
+    const c = this.coords;
+    const out: [number, number][] = new Array(c.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = [c[2 * i]!, c[2 * i + 1]!];
+    return out;
   }
 
+  /** Number of superchunks in the pinned snapshot (0 while not ready). */
+  get superChunkCount(): number {
+    return this.coords.length / 2;
+  }
+
+  /** Directory entry, or undefined when absent or while a lazy directory is not loaded yet. */
   find(lod: number, scX: number, scZ: number): VmapEntry | undefined {
     return findEntry(this.directory, lod, scX, scZ);
+  }
+
+  /** Whether the pinned snapshot has `(lod, scX, scZ)`, answered from the coordinate list. */
+  private hasFrame(lod: number, scX: number, scZ: number): boolean {
+    if (!Number.isInteger(lod) || lod < 0 || lod >= LOD_LEVELS) return false;
+    const c = this.coords;
+    let lo = 0, hi = c.length / 2 - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const cmp = compareKey(0, c[2 * mid]!, c[2 * mid + 1]!, 0, scX, scZ);
+      if (cmp === 0) return true;
+      if (cmp < 0) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return false;
   }
 
   open(kind: SnapshotChange['kind'] = 'open', superChunks: [number, number][] = []): Promise<void> {
@@ -297,16 +381,17 @@ export class VmapClient {
     };
   }
 
-  mapUpdated(etag: string, superChunks: [number, number][]): Promise<void> {
-    return this.reload(superChunks.length ? 'partial' : 'reset', superChunks, etag);
+  mapUpdated(etag: string, superChunks: [number, number][], publications?: Iterable<string>): Promise<void> {
+    return this.reload(superChunks.length ? 'partial' : 'reset', superChunks, etag, false, publications);
   }
 
-  private reload(kind: SnapshotChange['kind'], chunks: [number, number][], target: string | null, recheck = false): Promise<void> {
+  private reload(kind: SnapshotChange['kind'], chunks: [number, number][], target: string | null, recheck = false, publications?: Iterable<string>): Promise<void> {
     if (this.disposed) return Promise.reject(new CancelledError());
     let batch = this.refresh;
     if (!batch) {
       const previous = this.etag && this.header && this.palette ? {
-        etag: this.etag, length: this.length, header: this.header, palette: this.palette, directory: this.directory,
+        etag: this.etag, length: this.length, header: this.header, palette: this.palette,
+        directory: this.directoryLoaded ? this.directory : null, coords: this.coords,
       } : null;
       ++this.snapshot;
       batch = this.refresh = {
@@ -329,6 +414,7 @@ export class VmapClient {
       for (const [x, z] of chunks) batch.chunks.set(coordKey(x, z), [x, z]);
     }
     if (target !== null) batch.tags.add(target);
+    if (publications) for (const tag of publications) batch.tags.add(tag);
     this.dropSnapshot();
     this.state = 'opening';
     // Retain the callers' promises and priorities, not the old frame attempts/offsets.
@@ -374,7 +460,12 @@ export class VmapClient {
         }
       }
       const change = classify(batch, next);
-      Object.assign(this, next);
+      this.etag = next.etag;
+      this.length = next.length;
+      this.header = next.header;
+      this.palette = next.palette;
+      this.coords = next.coords;
+      this.directory = next.directory ?? [];
       this.state = 'ready';
       this.lastError = null;
       this.refresh = null;
@@ -396,10 +487,14 @@ export class VmapClient {
     }
   }
 
+  /** Retires the pinned snapshot, including its in-flight lazy directory load. */
   private dropSnapshot(): void {
+    this.dirLoad?.abort();
+    this.dirLoad = null;
     this.etag = null;
     this.header = null;
     this.directory = [];
+    this.coords = NO_COORDS;
     this.palette = null;
     this.length = 0n;
   }
@@ -421,68 +516,96 @@ export class VmapClient {
       this.rejectedTag = etag;
       this.rejectedRanges.clear();
     }
-    let dirBytes: Uint8Array = new Uint8Array(0);
-    let directory: VmapEntry[] | null = null;
-    if (size) {
-      const compact = await this.indexBytes(etag, size, signal);
-      checked(signal);
-      if (compact) {
-        try { directory = decodeDirectory(compact, header); } catch { this.indexRoute = false; }
-      }
-      if (!directory) {
-        this.stats.directory++;
-        dirBytes = (await this.range(offset, size, etag, length, signal)).bytes;
-      }
-    }
+    const count = header.indexCount / LOD_LEVELS;
+    const bytes = size && this.macroSupported !== false && Number.isInteger(count)
+      ? await this.routeBytes('coords', etag, 8 + 8 * count, signal) : null;
     checked(signal);
-    directory ??= decodeDirectory(dirBytes, header); // empty indexes still have a required CRC
+    const list = bytes && decodeCoords(bytes, count);
+    if (bytes && !list) this.disabled.add('coords');
+    const directory = list ? null : await this.fetchDirectory(etag, length, header, signal);
+    const coords = list ?? lod0Coords(directory!);
     this.stats.palette++;
     const pal = await this.range(header.paletteOffset, header.paletteSize, etag, length, signal);
     checked(signal);
     const palette = decodePalette(unpack(pal.bytes, header.paletteCrc32, header.paletteRawSize));
-    return { etag, length, header, directory, palette };
+    return { etag, length, header, directory, coords, palette };
   }
 
-  /**
-   * The directory bytes of snapshot `etag` from the `/index` route (gzip on the wire), or null to fall back
-   * to a Range read: route missing (404 / static hosting), a transient failure, or any unexpected answer.
-   * 412 means the snapshot changed, exactly like a Range 412.
-   */
-  private async indexBytes(etag: string, size: number, signal: AbortSignal): Promise<Uint8Array | null> {
-    if (!this.indexUrl || this.indexRoute === false || this.indexRejected === etag) return null;
-    this.stats.index++;
-    let r: Response;
-    try {
-      r = await this.fetchFn(this.indexUrl, { headers: { 'If-Match': etag }, cache: 'no-store', signal });
-    } catch {
-      checked(signal);
-      return null;
-    }
-    const discard = () => { if (r.body && !r.bodyUsed) void r.body.cancel().catch(() => {}); };
+  private async fetchDirectory(etag: string, length: bigint, header: VmapHeader, signal: AbortSignal): Promise<VmapEntry[]> {
+    const [offset, size] = indexRange(header);
+    if (!size) return decodeDirectory(new Uint8Array(0), header);
+    const compact = await this.routeBytes('index', etag, size, signal);
     checked(signal);
-    if (r.status === 412) {
-      // Normally a newer snapshot; a host whose /index never matches must not stall the map, so the
-      // same header ETag is next read through the map.vmap Range path (its own If-Match decides).
-      discard();
-      this.indexRejected = etag;
-      throw new StaleSnapshotError();
+    if (compact) {
+      try { return decodeDirectory(compact, header); } catch { this.disabled.add('index'); }
     }
-    if (r.status !== 200 || r.headers.get('ETag') !== etag) {
-      discard();
-      if (r.status !== 503 && r.status !== 429 && !(r.status >= 500 && r.status < 600)) this.indexRoute = false;
-      return null;
-    }
-    let bytes: Uint8Array;
+    this.stats.directory++;
+    const { bytes } = await this.range(offset, size, etag, length, signal);
+    checked(signal);
+    return decodeDirectory(bytes, header);
+  }
+
+  private async loadDirectory(): Promise<void> {
+    const { signal } = this.dirLoad = new AbortController();
+    const etag = this.etag!;
     try {
-      // Bounded read: an oversized (decoded) body is cancelled at once instead of buffered.
-      bytes = await exactBody(r, size, signal);
+      const dir = await this.fetchDirectory(etag, this.length, this.header!, signal);
+      checked(signal);
+      if (!sameCoords(dir, this.coords)) {
+        this.disabled.add('coords');
+        throw new StaleSnapshotError('directory disagrees with /coords');
+      }
+      this.directory = dir;
+    } catch (e) {
+      if (signal.aborted) return;
+      const err = e instanceof Error ? e : new Error(String(e));
+      if (err instanceof StaleSnapshotError || err instanceof RangeRejected) {
+        this.stats.stale++;
+        for (const q of this.queue.values()) if (++q.reloads > 8) {
+          this.queue.delete(q.key);
+          q.result.reject(err);
+        }
+        const retry = err instanceof RangeRejected ? this.reload('partial', [], etag, true) : this.open('reset');
+        void retry.catch(() => {});
+      } else if (err instanceof HttpError && err.status === 404) this.missing(err);
+      else this.failQueue(err);
+    } finally {
+      if (!signal.aborted) { this.dirLoad = null; this.pump(); }
+    }
+  }
+
+  /** The world vanished (404): retire the snapshot and fail every request. */
+  private missing(err: Error): void {
+    ++this.snapshot;
+    this.state = 'missing';
+    this.lastError = err;
+    this.dropSnapshot();
+    this.failQueue(err);
+  }
+
+  /** Optional metadata routes fall back independently on static hosts. Re-handshake once on a 412. */
+  private async routeBytes(route: 'coords' | 'index', etag: string, size: number, signal: AbortSignal): Promise<Uint8Array | null> {
+    const url = route === 'coords' ? this.coordsUrl : this.indexUrl;
+    if (!url || this.disabled.has(route) || this.rejected[route] === etag) return null;
+    this.stats[route]++;
+    let r: Response | undefined;
+    try {
+      r = await this.fetchFn(url, { headers: { 'If-Match': etag }, cache: 'no-store', signal });
+      checked(signal);
+      if (r.status === 412) {
+        this.rejected[route] = etag;
+        throw new StaleSnapshotError();
+      }
+      if (r.status === 200 && r.headers.get('ETag') === etag) return await exactBody(r, size, signal);
+      if (r.status !== 429 && r.status < 500) this.disabled.add(route);
     } catch (e) {
       checked(signal);
-      if (e instanceof HttpError && /body/.test(e.message)) this.indexRoute = false;
-      return null;
+      if (e instanceof StaleSnapshotError) throw e;
+      if (e instanceof HttpError) this.disabled.add(route);
+    } finally {
+      if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
     }
-    this.indexRoute = true;
-    return bytes;
+    return null;
   }
 
   private async range(start: bigint, len: number, etag: string | null, total: bigint | null, signal: AbortSignal) {
@@ -618,16 +741,19 @@ export class VmapClient {
         }
         const cl = r.headers.get('Content-Length');
         if (cl !== null && (!/^\d+$/.test(cl) || Number(cl) > MACRO_MAX_BYTES)) throw new HttpError(413, 'macro response too large');
-        const bytes = await boundedBody(r, MACRO_MAX_BYTES, sig);
+        const coding = r.headers.get('Content-Encoding');
+        const bytes = cl !== null && (!coding || coding === 'identity')
+          ? await exactBody(r, Number(cl), sig) : await boundedBody(r, MACRO_MAX_BYTES, sig);
         checked(sig);
         this.macroSupported = true;
         return { lod, span, mx, mz, bytes: bytes.buffer, etag, snapshot };
       } catch (e) {
-        if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
         checked(sig);
         if (e instanceof StaleSnapshotError || !(e instanceof HttpError) || !transient(e.status) || attempt >= this.retries) throw e;
-        await this.backoff(delay, sig);
+      } finally {
+        if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
       }
+      await this.backoff(delay, sig);
     }
   }
 
@@ -662,6 +788,21 @@ export class VmapClient {
   }
 
   private pump(): void {
+    if (this.dirLoad) return;
+    if (this.state === 'ready' && !this.directoryLoaded) {
+      // Lazy snapshot: absent frames resolve from the coordinate list; the rest wait for one shared load.
+      let waiting = false;
+      for (const q of this.queue.values()) {
+        if (q.abort) continue;
+        if (this.hasFrame(q.lod, q.scX, q.scZ)) waiting = true;
+        else {
+          this.queue.delete(q.key);
+          q.result.resolve(null);
+        }
+      }
+      if (waiting) void this.loadDirectory();
+      return;
+    }
     while (this.state === 'ready' && this.active < this.concurrency) {
       let best: QueuedRequest | null = null;
       for (const q of this.queue.values()) if (!q.abort && (!best || q.priority < best.priority)) best = q;
@@ -700,11 +841,7 @@ export class VmapClient {
         const recheck = err instanceof RangeRejected ? this.reload('partial', [], etag, true) : this.open('reset');
         void recheck.catch(() => {});
       } else if (err instanceof HttpError && err.status === 404) {
-        ++this.snapshot;
-        this.state = 'missing';
-        this.lastError = err;
-        this.dropSnapshot();
-        this.failQueue(err);
+        this.missing(err);
       } else {
         this.queue.delete(q.key);
         q.result.reject(err);

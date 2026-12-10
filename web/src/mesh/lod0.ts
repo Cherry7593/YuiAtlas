@@ -48,30 +48,9 @@ const AO_CURVE = [107, 158, 209, 255];
 const WIDTH = 64;
 const AREA = WIDTH * WIDTH;
 
-/** Per-direction vertex order over rect corners (0=(s0,t0) 1=(s1,t0) 2=(s1,t1) 3=(s0,t1)) that is CCW from outside. */
-const RECT_ORDER: number[][] = (() => {
-  const out: number[][] = [];
-  for (let d = 0; d < 6; d++) {
-    const [sa, ta] = tangentAxes(d);
-    const corner = (c: number): number[] => {
-      const p = [0, 0, 0];
-      p[sa] = c === 1 || c === 2 ? 1 : 0;
-      p[ta] = c === 2 || c === 3 ? 1 : 0;
-      return p;
-    };
-    const a = corner(0);
-    const b = corner(1);
-    const c = corner(2);
-    const u = [b[0]! - a[0]!, b[1]! - a[1]!, b[2]! - a[2]!];
-    const v = [c[0]! - a[0]!, c[1]! - a[1]!, c[2]! - a[2]!];
-    const n = [u[1]! * v[2]! - u[2]! * v[1]!, u[2]! * v[0]! - u[0]! * v[2]!, u[0]! * v[1]! - u[1]! * v[0]!];
-    const dv = DIR_VEC[d]!;
-    const dot = n[0]! * dv[0] + n[1]! * dv[1] + n[2]! * dv[2];
-    out.push(dot > 0 ? [0, 1, 2, 3] : [0, 3, 2, 1]);
-  }
-  return out;
-})();
-
+// Tangents (x,z), (x,y), (z,y): outward-facing winding for down/up, north/south, west/east.
+const CCW = [0, 1, 2, 3], CW = [0, 3, 2, 1];
+export const RECT_ORDER = [CCW, CW, CW, CCW, CCW, CW];
 
 /** Growable struct-of-arrays face list for greedy meshing. */
 class Faces {

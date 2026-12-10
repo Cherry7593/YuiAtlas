@@ -14,6 +14,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -350,6 +352,30 @@ class MapPipelineTest {
         assertTrue(System.nanoTime() - t0 < 10_000_000_000L, "close is bounded")
         assertEquals(1, p.queueSize)
         assertTrue(warnings.any { "not rendered" in it }, warnings.joinToString())
+    }
+
+    @Test fun `interrupted close still stops every pool and keeps the interrupt flag`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val w = world(inner4)
+        val p = pipeline(w, flushSeconds = 1) { _, _, _ ->
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS) // keeps the periodic flush busy on the maintenance thread
+            CompletableFuture.completedFuture<ChunkData?>(null)
+        }
+        p.start()
+        p.dirty("world", 0, 0)
+        try {
+            assertTrue(entered.await(15, TimeUnit.SECONDS), "periodic flush did not start")
+            Thread.currentThread().interrupt()
+            p.close() // the flush is still running, so the first wait is interrupted at once
+            assertTrue(Thread.interrupted(), "interrupt flag must be restored")
+            assertTrue(p.poolsShutdown, "idle pool threads must not outlive close()")
+            assertTrue(warnings.any { "interrupted" in it }, warnings.joinToString())
+        } finally {
+            Thread.interrupted()
+            release.countDown()
+        }
     }
 
     @Test fun `auto compaction measures live bytes instead of trusting a stale estimate`() {

@@ -27,6 +27,8 @@ export interface ChunkBuffer {
   yBase: number;
   minY: number;
   maxY: number;
+  /** Per-frame scratch: view depth used to order translucent chunks (no Map lookups in the sort). */
+  sortDepth: number;
   layers: (LayerBuffer | null)[];
 }
 
@@ -87,11 +89,13 @@ export class Geometry {
     const layerIds = new Uint16Array(mesh.vertices);
     const pages = new Uint16Array(n);
     const counts = new Map<number, number>();
+    let remap = false;
     for (let i = 0; i < n; i++) {
       const global = layerIds[(i * QUAD_BYTES + LAYER_OFFSET) / 2]!;
       if (global >= m.pageOf.length) throw new Error('网格与材质版本不匹配');
       const page = m.pageOf[global]!;
       pages[i] = page;
+      if (m.sliceOf[global] !== global) remap = true;
       counts.set(page, (counts.get(page) ?? 0) + 1);
     }
     const runs: Run[] = [];
@@ -103,14 +107,18 @@ export class Geometry {
       at += count;
     }
     // Pack opaque batches together once. Translucent vertices keep their original quad ids for depth sorting.
-    const src = new Uint8Array(mesh.vertices);
-    const data = new Uint8Array(src.length);
+    const direct = blended || counts.size === 1;
+    const data = new Uint8Array(direct && !remap ? mesh.vertices : new ArrayBuffer(n * QUAD_BYTES));
+    const src32 = new Uint32Array(mesh.vertices), dst32 = new Uint32Array(data.buffer);
+    if (direct && remap) data.set(new Uint8Array(mesh.vertices));
     const local = new Uint16Array(data.buffer);
-    for (let i = 0; i < n; i++) {
-      const page = pages[i]!;
-      const dst = blended || counts.size === 1 ? i : cursors.get(page)!;
-      if (!blended && counts.size > 1) cursors.set(page, dst + 1);
-      data.set(src.subarray(i * QUAD_BYTES, (i + 1) * QUAD_BYTES), dst * QUAD_BYTES);
+    const W = QUAD_BYTES / 4;
+    for (let i = 0; (!direct || remap) && i < n; i++) {
+      const dst = direct ? i : cursors.get(pages[i]!)!;
+      if (!direct) {
+        cursors.set(pages[i]!, dst + 1);
+        for (let w = 0; w < W; w++) dst32[dst * W + w] = src32[i * W + w]!;
+      }
       const slice = m.sliceOf[layerIds[(i * QUAD_BYTES + LAYER_OFFSET) / 2]!]!;
       for (let k = 0; k < 4; k++) local[(dst * QUAD_BYTES + k * VERTEX_BYTES + LAYER_OFFSET) / 2] = slice;
     }
@@ -137,7 +145,7 @@ export class Geometry {
     if (!(unitScale >= 1 && unitScale <= 64 && Number.isInteger(unitScale))) throw new Error('无效的网格单位缩放');
     const c: ChunkBuffer = {
       id: nextChunkId++, x: mesh.scX * 64, z: mesh.scZ * 64, lod: mesh.lod, unitScale, extent: 64 * unitScale,
-      yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, layers: [],
+      yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, sortDepth: 0, layers: [],
     };
     try {
       for (const [i, layer] of [mesh.solid, mesh.cutout, mesh.translucent].entries()) c.layers.push(this.layer(layer, m, i === 2));
@@ -185,14 +193,10 @@ export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array
   const centers = quadCenters(data, n);
   const depths = new Float32Array(n);
   const order = new Uint32Array(n), elements = new Uint32Array(n * 6);
-  const distinct = [...new Set(pages)].sort((a, b) => a - b);
-  const counts = new Map(distinct.map(p => [p, 0]));
-  for (const p of pages) counts.set(p, counts.get(p)! + 1);
-  const starts = new Map<number, number>();
-  let at = 0;
-  for (const p of distinct) { starts.set(p, at); at += counts.get(p)!; }
-  const cursor = new Uint32Array(distinct.length);
-  const slot = new Map(distinct.map((p, i) => [p, i]));
+  runs.sort((a, b) => a.page - b.page);
+  const cursor = new Uint32Array(runs[runs.length - 1]!.page + 1);
+  let first = 0;
+  for (const run of runs) { run.first = first; first += run.count; }
   for (let i = 0; i < n; i++) order[i] = i;
   let direction = -1;
   return (f) => {
@@ -202,10 +206,9 @@ export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array
     direction = key;
     for (let i = 0; i < n; i++) depths[i] = centers[i * 3]! * f[0] + centers[i * 3 + 1]! * f[1] + centers[i * 3 + 2]! * f[2];
     order.sort((a, b) => depths[b]! - depths[a]! || a - b);
-    runs.length = 0;
-    distinct.forEach((p, i) => { cursor[i] = starts.get(p)!; runs.push({ page: p, first: starts.get(p)!, count: counts.get(p)! }); });
+    for (const run of runs) cursor[run.page] = run.first;
     for (let i = 0; i < n; i++) {
-      const q = order[i]!, s = slot.get(pages[q]!)!;
+      const q = order[i]!, s = pages[q]!;
       indices(elements, cursor[s]!++ * 6, q);
     }
     gl.bindVertexArray(vao);

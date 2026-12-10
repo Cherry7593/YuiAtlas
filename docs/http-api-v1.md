@@ -36,6 +36,7 @@
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/index` | 无 | `no-cache` + 强 ETag | 同一快照的目录区间原字节，可 gzip，不支持 Range |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/coords` | 无 | `no-cache` + 强 ETag | 同一快照的 LOD0 超区块坐标差分紧凑列表（YCR1），可 gzip，不支持 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/macro` | 无 | `no-cache, no-transform` + 强 ETag | 同一快照的 LOD2..4 大块低清聚合（YMCR v1），不支持 Range |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
 | `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
@@ -302,7 +303,7 @@ ETag: "…"
 与 [`vmap-spec-v1.md`](vmap-spec-v1.md) 第 6 节一致，并固定到本服务端：
 
 1. `GET` `bytes=0-127`，记下响应 `ETag` 与 `Content-Range` 总长。解码两个头槽，选代数最大且 CRC 通过的槽。
-2. 用**同一个** `If-Match: <该 ETag>` 拉取 `[indexOffset, indexOffset+40*indexCount)`，校验 `indexCrc32`。空目录（`indexCount=0`）不发零字节 Range 请求。
+2. 宏块客户端优先用同一 `If-Match` 取 `/coords`（见 5.4.1），可跳过本步的完整目录；其他客户端用**同一个** `If-Match: <该 ETag>` 拉取 `[indexOffset, indexOffset+40*indexCount)`，校验 `indexCrc32`。空目录（`indexCount=0`）不发零字节 Range 请求。
 3. 同样带 `If-Match` 拉取调色板 `[paletteOffset, paletteOffset+paletteSize)`，校验 CRC 再解压。
 4. 二分目录后，只请求条目上的 `[dataOffset, dataOffset+compressedSize)`，闭区间写成 `Range: bytes=start-(endExclusive-1)`，仍带同一 `If-Match`。校验压缩 CRC 再解压。
 5. 任一步 `412`：丢弃已缓存的头、目录、调色板、载荷和偏移，从步骤 1 重来。禁止把旧目录的偏移套到新 ETag 上。
@@ -329,6 +330,24 @@ ETag: "…"
 2. `GET /index`，带 `If-Match: <该 ETag>`（可带 `Accept-Encoding: gzip`）。解压后校验长度 = `40*indexCount` 且 CRC32 = `indexCrc32`。
 3. `412`：丢弃缓存，回到步骤 1。
 4. `/index` 返回 `404`（老服务端，或 `map.vmap` 托管在不提供该路由的静态对象存储）或响应不合法（长度/CRC 不符、非 200）：回退到 5.3 第 2 步，用 `map.vmap` Range 读目录。
+
+### 5.4.1 `GET`/`HEAD` `/api/v1/worlds/{world}/coords`
+
+只要「哪些超区块有数据」时用，省去下载完整目录。未知世界 `404`。条件请求、`ETag`、`Cache-Control`、gzip 协商、`Vary`、`Accept-Ranges: none`、`HEAD` 语义与 5.4 `/index` 完全相同；ETag 与同一快照的 `map.vmap`、`/index` 是同一个字符串。服务端只读目录里 LOD0 前缀（目录按 lod 升序），不为本路由生成完整 index，结果按世界和 ETag 缓存。
+
+正文 YCR1（全小端）：
+
+|偏移|类型|含义|
+|---:|---|---|
+|0|4 个 ASCII 字节|`YCR1`|
+|4|u32|count，LOD0 条目数|
+|8 + 8*i|i32, i32|第 i 个坐标的 `deltaX`, `deltaZ`|
+
+- 每个 delta 是相对**前一个坐标**的差，第 0 个相对 `(0, 0)`；差按 i32 模 2^32 计算（回绕），解码时同样用 i32 回绕加法累加。
+- 顺序与目录里 LOD0 条目相同，即 `(scX, scZ)` 按有符号数升序。
+- 总长 `8 + 8*count`；空 LOD0 回 `count=0` 的 8 字节。
+
+启用 `/macro` 时，头、坐标和调色板就绪即可请求大块。首次需要单帧偏移时再取 `/index`（同一快照只加载一次）；换快照即取消旧加载，不复用偏移。不能从坐标证明旧网格仍有效时，保留画面并逐块替换。`/coords` 不可用则回退 5.4，`/index` 也不存在则按 5.3 读 Range；`/macro` 不存在则改为单超区块读取。
 
 ### 5.5 `GET`/`HEAD` `/api/v1/worlds/{world}/macro`
 
@@ -483,5 +502,5 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 只有 `baked.json` 与 `/index` 可能是 gzip；`map.vmap` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
+- 只有 `baked.json`、`/index` 与 `/coords` 可能是 gzip；`map.vmap` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。

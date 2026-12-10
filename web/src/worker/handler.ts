@@ -57,26 +57,7 @@ export class MeshHandler {
       case 'drop-palette':
         this.palettes.delete(msg.key);
         return null;
-      case 'macro': {
-        const t0 = now();
-        try {
-          if (!this.res) throw new Error('resources not initialised');
-          const p = this.palettes.get(msg.paletteKey);
-          if (!p) throw new Error(`unknown palette ${msg.paletteKey}`);
-          if (!p.mapped) p.mapped = mapPalette(this.res, p.blockStates, p.biomes);
-          const packet = decodeMacro(new Uint8Array(msg.payload), { lod: msg.lod, span: msg.span, mx: msg.mx, mz: msg.mz });
-          const grids: (LodGrid | null)[] = new Array(msg.span * msg.span).fill(null);
-          // Per sub-frame: CRC32 → Zstd → LOD grid, then every grid goes into one shared vertex writer.
-          for (const r of packet.records) {
-            const raw = unpack(r.bytes, r.crc32, r.uncompressedSize);
-            grids[r.localZ * msg.span + r.localX] = decodeLodGrid(raw, msg.lod, p.blockStates.length, p.biomes.length);
-          }
-          const result = meshMacroLodN(msg.lod, msg.span, msg.mx, msg.mz, grids, p.mapped, this.res, { skyDefault: msg.skyDefault });
-          return { response: { type: 'mesh', job: msg.job, result, ms: now() - t0 }, transfer: transferables(result) };
-        } catch (e) {
-          return { response: { type: 'error', job: msg.job, message: (e as Error).message ?? String(e) }, transfer: [] };
-        }
-      }
+      case 'macro':
       case 'mesh': {
         const t0 = now();
         try {
@@ -84,15 +65,22 @@ export class MeshHandler {
           const p = this.palettes.get(msg.paletteKey);
           if (!p) throw new Error(`unknown palette ${msg.paletteKey}`);
           if (!p.mapped) p.mapped = mapPalette(this.res, p.blockStates, p.biomes);
-          const raw = unpack(new Uint8Array(msg.compressed), msg.crc32, msg.rawSize);
           const opts = { skyDefault: msg.skyDefault };
           let result: MeshResult;
-          if (msg.lod === 0) {
-            const sections = decodeLod0(raw, p.blockStates.length, p.biomes.length);
-            result = meshLod0(msg.scX, msg.scZ, sections, p.mapped, this.res, opts);
+          if (msg.type === 'macro') {
+            const packet = decodeMacro(new Uint8Array(msg.payload), { lod: msg.lod, span: msg.span, mx: msg.mx, mz: msg.mz });
+            const grids: (LodGrid | null)[] = new Array(msg.span * msg.span).fill(null);
+            // Per sub-frame: CRC32 → Zstd → LOD grid, then every grid goes into one shared vertex writer.
+            for (const r of packet.records) {
+              const raw = unpack(r.bytes, r.crc32, r.uncompressedSize);
+              grids[r.localZ * msg.span + r.localX] = decodeLodGrid(raw, msg.lod, p.blockStates.length, p.biomes.length);
+            }
+            result = meshMacroLodN(msg.lod, msg.span, msg.mx, msg.mz, grids, p.mapped, this.res, opts);
           } else {
-            const grid = decodeLodGrid(raw, msg.lod, p.blockStates.length, p.biomes.length);
-            result = meshLodGrid(msg.scX, msg.scZ, grid, p.mapped, this.res, opts);
+            const raw = unpack(new Uint8Array(msg.compressed), msg.crc32, msg.rawSize);
+            result = msg.lod === 0
+              ? meshLod0(msg.scX, msg.scZ, decodeLod0(raw, p.blockStates.length, p.biomes.length), p.mapped, this.res, opts)
+              : meshLodGrid(msg.scX, msg.scZ, decodeLodGrid(raw, msg.lod, p.blockStates.length, p.biomes.length), p.mapped, this.res, opts);
           }
           return { response: { type: 'mesh', job: msg.job, result, ms: now() - t0 }, transfer: transferables(result) };
         } catch (e) {

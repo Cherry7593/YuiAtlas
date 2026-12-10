@@ -4,6 +4,7 @@ import io.airlift.compress.MalformedInputException
 import io.airlift.compress.zstd.ZstdCompressor
 import io.airlift.compress.zstd.ZstdDecompressor
 import org.tsl.yuiatlas.core.extract.SuperChunkData
+import java.lang.ref.WeakReference
 import java.util.Collections
 
 /** The source must address a single immutable generation (e.g. HTTP Range + strong If-Match). */
@@ -54,12 +55,12 @@ class VmapReader(private val length: Long, private val range: (offset: Long, siz
         })
     }
 }
-private val zstdCompressor: ThreadLocal<ZstdCompressor> = ThreadLocal.withInitial { ZstdCompressor() }
-private val zstdDecompressor: ThreadLocal<ZstdDecompressor> = ThreadLocal.withInitial { ZstdDecompressor() }
+private val compressor = ZstdCompressor() // aircompressor 0.27: stateless
+// A host-owned thread may outlive this jar: never store a plugin-loaded value strongly on it.
+private val decoderCache = ThreadLocal<WeakReference<ZstdDecompressor>>()
 
 internal fun pack(raw: ByteArray): ByteArray {
     require(raw.size in 1..MAX_BLOCK)
-    val compressor = zstdCompressor.get()
     val out = ByteArray(compressor.maxCompressedLength(raw.size))
     val len = compressor.compress(raw, 0, raw.size, out, 0, out.size)
     require(len in 1..MAX_BLOCK)
@@ -125,7 +126,8 @@ private fun unpack(bytes: ByteArray, size: Int): ByteArray {
     require(declared == size.toLong()) { "Wrong Zstd content size" }
     val dst = ByteArray(size)
     val actual = try {
-        zstdDecompressor.get().decompress(bytes, 0, bytes.size, dst, 0, size)
+        val decoder = decoderCache.get()?.get() ?: ZstdDecompressor().also { decoderCache.set(WeakReference(it)) }
+        decoder.decompress(bytes, 0, bytes.size, dst, 0, size)
     } catch (e: MalformedInputException) {
         throw IllegalArgumentException("Malformed Zstd frame: ${e.message}", e)
     }

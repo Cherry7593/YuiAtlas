@@ -143,8 +143,4 @@ internal object MacroTiles {
         }.array()
     }
 
-    fun recordHeader(r: Record): ByteArray = ByteBuffer.allocate(RECORD_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN).apply {
-        put(r.localX.toByte()); put(r.localZ.toByte())
-        putInt(r.compressedSize); putInt(r.uncompressedSize); putInt(r.crc32)
-    }.array()
 }

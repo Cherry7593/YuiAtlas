@@ -4,7 +4,10 @@ import io.papermc.paper.threadedregions.scheduler.RegionScheduler
 import org.bukkit.Server
 import org.bukkit.World
 import org.bukkit.plugin.Plugin
+import org.tsl.yuiatlas.core.extract.ChunkData
+import java.lang.ref.WeakReference
 import java.lang.reflect.Proxy
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
@@ -75,6 +78,34 @@ class ChunkSnapshotAdapterTest {
         runRegionTasks() // the region thread gets to the task only after close
         assertEquals(0, chunkReads.get(), "no snapshot after close")
         assertIs<CaptureClosedException>(assertFailsWith<CompletionException> { future.join() }.cause)
+    }
+
+    @Test
+    fun `close releases the snapshot timeout so a closed adapter is collectable`() {
+        // Long timeout: before the fix the common-pool delay scheduler kept the uncompleted snapshot (and
+        // through its callback the adapter, i.e. the plugin class loader) reachable for this long.
+        val (adapterRef, future) = captureThenClose()
+        regionTasks.clear() // the server drops queued region tasks of a disabled plugin
+        assertIs<CaptureClosedException>(assertFailsWith<CompletionException> { future.join() }.cause)
+        assertTrue(awaitCollected(adapterRef), "closed adapter is still strongly reachable")
+    }
+
+    /** Separate frame so no local in the test method keeps the adapter alive. */
+    private fun captureThenClose(): Pair<WeakReference<ChunkSnapshotAdapter>, CompletableFuture<ChunkData?>> {
+        val adapter = ChunkSnapshotAdapter(plugin, 1, resolveWorld = { world }, timeoutSeconds = 600)
+        val future = adapter.capture("overworld", 0, 0)
+        adapter.close()
+        return WeakReference(adapter) to future
+    }
+
+    private fun awaitCollected(ref: WeakReference<*>): Boolean {
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (System.nanoTime() < deadline) {
+            System.gc()
+            if (ref.refersTo(null)) return true
+            Thread.sleep(20)
+        }
+        return false
     }
 
     @Test

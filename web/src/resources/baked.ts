@@ -250,12 +250,10 @@ function weighted(list: [number, number[]][] | undefined): Weighted {
   return { weights, total, quads };
 }
 
-/** Tangent axes for the in-plane (s, t) coordinates of a face direction. */
-export function tangentAxes(dir: number): [number, number] {
-  const axis = DIR_AXIS[dir as 0]!;
-  if (axis === 1) return [0, 2];
-  if (axis === 0) return [2, 1];
-  return [0, 1];
+const TANGENTS = [[2, 1], [0, 2], [0, 1]] as const;
+/** Shared in-plane (s, t) axes indexed by the face normal axis. */
+export function tangentAxes(dir: number): readonly [number, number] {
+  return TANGENTS[DIR_AXIS[dir]!];
 }
 
 /** True if the quad is a full unit face on the block boundary of its direction. */
