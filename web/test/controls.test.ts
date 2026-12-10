@@ -193,4 +193,29 @@ describe('free fly mode', () => {
     c.setMode('orbit');
     expect(g.down({ id: 2, x: 0, y: 0, button: 0, type: 'mouse' }, 100)).toBe('pan');
   });
+
+  it('switching top -> fly -> top/orbit keeps target anchored on the ground instead of stranding the camera in sky fog', () => {
+    const { camera: c } = rig(-53, -301, 2300);
+    c.setMode('top');
+    settle(c, performance.now(), 1500);
+    expect(c.distance).toBeLessThanOrEqual(MAX_DISTANCE);
+
+    // Enter free fly from high top-down view: must stay aimed at the map within usable altitude.
+    c.setMode('fly');
+    expect(c.flyPos[1]).toBeLessThan(600);
+    expect(c.flyPos[1]).toBeGreaterThan(64);
+
+    // Even if the user manually flies way up into the sky and looks up, returning to 2D/3D drops target back to groundY.
+    c.flyPos = [-53, 2400, -301];
+    c.pitch = 15 * DEG;
+    c.setMode('top');
+    settle(c, performance.now(), 1500);
+    expect(c.target[1]).toBeCloseTo(64, 4);
+    expect(c.distance).toBeLessThanOrEqual(MAX_DISTANCE);
+
+    c.setMode('orbit');
+    settle(c, performance.now(), 1500);
+    expect(c.target[1]).toBeCloseTo(64, 4);
+    expect(c.distance).toBeLessThanOrEqual(1200);
+  });
 });

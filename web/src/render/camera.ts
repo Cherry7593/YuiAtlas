@@ -22,6 +22,9 @@ const DEG = Math.PI / 180;
 export const PITCH_MIN = -89.5 * DEG;
 export const PITCH_MAX = 89.5 * DEG;
 const TOP_PITCH = -89.4 * DEG;
+const ORBIT_FOV = 55 * DEG;
+const TOP_FOV = 32 * DEG;
+const FLY_FOV = 70 * DEG;
 /** Opening view: high above the spawn so a dozen macro tiles fill the whole landscape at once. */
 export const START_DISTANCE = 860;
 export const START_PITCH = -58 * DEG;
@@ -70,7 +73,9 @@ export class Camera {
   private yawVelocity = 0;
   private lastUpdate = -1;
   private anim: { from: Pose; to: Pose; t0: number; dur: number } | null = null;
-  private orbitPose: { pitch: number; fov: number } = { pitch: START_PITCH, fov: 55 * DEG };
+  private orbitPose: { pitch: number; fov: number } = { pitch: START_PITCH, fov: ORBIT_FOV };
+  /** Reference ground height for orbit/top modes so exiting high-altitude flight returns to the map. */
+  private groundY = 64;
 
   /** Unit look direction. yaw 0 looks toward -Z (north), positive yaw turns toward +X... (clockwise from above). */
   forward(): Vec3 {
@@ -193,6 +198,7 @@ export class Camera {
 
   /** Smoothly focus a world point. */
   flyTo(p: Vec3, distance = Math.min(this.distance, 140), topMin = 220): void {
+    this.groundY = p[1];
     if (this.mode === 'fly') this.setMode('orbit');
     const d = this.mode === 'top' ? Math.max(distance, topMin) : distance;
     const pitch = this.mode === 'orbit' && this.pitchFollowsZoom ? autoPitch(d) : undefined;
@@ -207,6 +213,7 @@ export class Camera {
 
   jumpTo(p: Vec3, distance = this.distance): void {
     this.anim = null;
+    this.groundY = p[1];
     this.target = [...p];
     this.distance = distance;
     if (this.mode === 'orbit' && this.pitchFollowsZoom) this.pitch = autoPitch(distance);
@@ -217,36 +224,62 @@ export class Camera {
   setMode(mode: ViewMode): void {
     if (mode === this.mode) return;
     const prev = this.mode;
+    const prevFov = this.fov;
     this.anim = null;
     this.settle();
     if (prev === 'fly') {
-      // resume orbiting around a point ahead of the flying camera
+      // Anchor the orbit target back onto the ground plane so leaving high-altitude flight
+      // never traps 2D/3D views up in the sky fog.
       const f = this.forward();
-      const d = 60;
-      this.target = [this.flyPos[0] + f[0] * d, this.flyPos[1] + f[1] * d, this.flyPos[2] + f[2] * d];
+      const above = this.flyPos[1] - this.groundY;
+      let d: number;
+      if (f[1] < -0.1 && above > MIN_DISTANCE) {
+        const hit = above / -f[1];
+        if (hit <= 1600) {
+          this.target = [this.flyPos[0] + f[0] * hit, this.groundY, this.flyPos[2] + f[2] * hit];
+          d = clamp(hit, MIN_DISTANCE, MAX_DISTANCE);
+        } else {
+          const horiz = Math.min(hit, 600);
+          const fx = Math.sin(this.yaw), fz = -Math.cos(this.yaw);
+          this.target = [this.flyPos[0] + fx * horiz, this.groundY, this.flyPos[2] + fz * horiz];
+          d = clamp(Math.hypot(horiz, Math.min(above, 700)), MIN_DISTANCE, START_DISTANCE);
+        }
+      } else {
+        const ahead = clamp(Math.max(above, 60), 60, 400);
+        const fx = Math.sin(this.yaw), fz = -Math.cos(this.yaw);
+        this.target = [this.flyPos[0] + fx * ahead, this.groundY, this.flyPos[2] + fz * ahead];
+        d = clamp(Math.hypot(ahead, Math.max(above, 40)), MIN_DISTANCE, START_DISTANCE);
+      }
       this.distance = d;
       this.settle();
+    } else {
+      this.groundY = this.target[1];
     }
     if (prev === 'orbit') this.orbitPose = { pitch: this.pitch, fov: this.fov };
     this.mode = mode;
     if (mode === 'fly') {
-      this.flyPos = this.eyeFor(prev);
-      this.fov = 70 * DEG;
+      const fovScale = Math.tan(prevFov / 2) / Math.tan(FLY_FOV / 2);
+      const flyDist = clamp(this.distance * fovScale, MIN_DISTANCE, 600);
+      this.fov = FLY_FOV;
       if (this.pitch < -60 * DEG) this.pitch = -35 * DEG;
+      const f = this.forward();
+      this.flyPos = [
+        this.target[0] - f[0] * flyDist,
+        this.target[1] - f[1] * flyDist,
+        this.target[2] - f[2] * flyDist,
+      ];
+      this.settle();
     } else if (mode === 'top') {
-      this.animateTo({ pitch: TOP_PITCH, fov: 32 * DEG, distance: Math.max(this.distance * 1.6, 260) }, 800);
+      const fovScale = Math.tan(prevFov / 2) / Math.tan(TOP_FOV / 2);
+      const dist = clamp(Math.max(this.distance * fovScale, 260), MIN_DISTANCE, MAX_DISTANCE);
+      this.animateTo({ pitch: TOP_PITCH, fov: TOP_FOV, distance: dist }, 800);
     } else {
+      const nextFov = this.orbitPose.fov || ORBIT_FOV;
+      const fovScale = Math.tan(prevFov / 2) / Math.tan(nextFov / 2);
       const pitch = prev === 'top' ? Math.max(this.orbitPose.pitch, -70 * DEG) : this.pitch;
-      this.animateTo({ pitch: Math.min(pitch, -12 * DEG), fov: this.orbitPose.fov || 55 * DEG, distance: prev === 'top' ? this.distance / 1.6 : this.distance }, 800);
+      const dist = clamp(this.distance * fovScale, MIN_DISTANCE, MAX_DISTANCE);
+      this.animateTo({ pitch: Math.min(pitch, -12 * DEG), fov: nextFov, distance: dist }, 800);
     }
-  }
-
-  private eyeFor(mode: ViewMode): Vec3 {
-    const m = this.mode;
-    this.mode = mode;
-    const e = this.eye();
-    this.mode = m;
-    return e;
   }
 
   /** Pointer-driven turn in pixels. Orbit/top are damped; fly looks immediately. */

@@ -120,7 +120,8 @@ async function start() {
     const [x, y, z] = world.spawn;
     const linked = useLink && (link.x !== null || link.z !== null);
     // Open high above the spawn (a dozen macro tiles fill the view at once); deep links open closer.
-    camera.jumpTo(useLink ? [link.x ?? x, link.y ?? y, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
+    const linkedY = link.y !== null ? Math.max(-128, Math.min(link.y, 700)) : y;
+    camera.jumpTo(useLink ? [link.x ?? x, linkedY, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
     const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn, { dimension: DIMENSION_ID[world.dimension] ?? 0 });
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
