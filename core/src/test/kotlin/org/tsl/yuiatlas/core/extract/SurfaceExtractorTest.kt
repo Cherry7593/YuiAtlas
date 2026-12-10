@@ -104,9 +104,9 @@ class SurfaceExtractorTest {
     fun `missing neighbour chunks follow the configured policy`() {
         val inner = world(0..3, 0..3, 0..4) { _, y, _ -> if (y <= 63) stone else air }
         val open = blocks(SurfaceExtractor().extract(0, 0, inner))
-        // 252 perimeter columns expose 28 extra side blocks (35..62, depthBelowSurface=28) toward unloaded chunks.
-        assertEquals(4096 + 252 * 28, open.size)
-        assertTrue(open.filter { it.y < 63 }.all { it.y >= 35 && ( it.x == 0 || it.x == 63 || it.z == 0 || it.z == 63) })
+        // Missing neighbours can expose faces but cannot supply recorded light below the two-block margin.
+        assertEquals(4096 + 252 * 2, open.size)
+        assertTrue(open.filter { it.y < 63 }.all { it.y >= 61 && (it.x == 0 || it.x == 63 || it.z == 0 || it.z == 63) })
 
         val closed = blocks(SurfaceExtractor(ExtractConfig(missingChunkIsAir = false)).extract(0, 0, inner))
         assertEquals(4096, closed.size)
@@ -134,17 +134,24 @@ class SurfaceExtractorTest {
 
     @Test
     fun `water hides its interior but keeps the seabed`() {
-        val chunks = world(ringRange(0), ringRange(0), 0..4) { _, y, _ ->
+        val kelp = "minecraft:kelp_plant"
+        val wetSlab = "minecraft:oak_slab[type=bottom,waterlogged=true]"
+        val chunks = world(ringRange(0), ringRange(0), -2..4, skyLight = NibbleArray.constant(0)) { x, y, z ->
             when {
-                y <= 40 -> stone
+                y <= -20 -> stone
+                x == 15 && z == 24 && y in -19..45 -> kelp
+                x == 16 && z == 24 && y == 45 -> wetSlab
                 y <= 62 -> water
                 else -> air
             }
         }
         val data = SurfaceExtractor().extract(0, 0, chunks)
         val b = blocks(data)
-        assertEquals(2 * 4096, b.size)
-        assertEquals(setOf(40 to stone, 62 to water), b.map { it.y to it.state }.toSet())
+        assertEquals(4096, b.count { it.y == -20 && it.state == stone && it.light == 0 })
+        assertEquals(4096, b.count { it.state == water })
+        assertTrue(b.filter { it.state == water }.all { it.y == 62 })
+        assertEquals(65, b.count { it.state == kelp })
+        assertEquals(1, b.count { it.state == wetSlab })
         assertTrue(lod(data, 1).heights.all { it == 62 })
         assertTrue(lod(data, 1).states.all { it == water })
     }
@@ -362,7 +369,7 @@ class SurfaceExtractorTest {
     }
 
     /** Solid stone up to y=63 with a closed 11³ air cavity at x,z 10..20, y in [cavityY]. */
-    private fun cavityWorld(cavityY: IntRange) = world(ringRange(0), ringRange(0), 0..4) { x, y, z ->
+    private fun cavityWorld(cavityY: IntRange, light: NibbleArray? = null) = world(ringRange(0), ringRange(0), 0..4, blockLight = light) { x, y, z ->
         when {
             y > 63 -> air
             x in 10..20 && z in 10..20 && y in cavityY -> air
@@ -375,8 +382,20 @@ class SurfaceExtractorTest {
         val deep = cavityWorld(20..30)
         assertEquals(4096, blocks(SurfaceExtractor().extract(0, 0, deep)).size)
         assertEquals(4096 + 6 * 121, blocks(SurfaceExtractor(ExtractConfig(includeDeepCaves = true)).extract(0, 0, deep)).size)
-        // Cavity walls within 28 blocks of the surface (y >= 35) are kept by default.
+        // Even within the depth window, a dark cavity under a solid terrain anchor is discarded.
+        assertEquals(4096, blocks(SurfaceExtractor().extract(0, 0, cavityWorld(36..46))).size)
+        // A thinner-than-16 roof is still an overhang: its unlit underside and floor survive.
         assertEquals(4096 + 6 * 121, blocks(SurfaceExtractor().extract(0, 0, cavityWorld(40..50))).size)
+    }
+
+    @Test
+    fun `block light on visible air preserves the unlit floor only inside the depth window`() {
+        // Torch-lit air at y=36 (local y=4); the opaque floor at threshold y=35 has no light of its own.
+        val light = NibbleArray.of(ByteArray(NibbleArray.BYTES) { if (it / 128 == 4) 0x99.toByte() else 0 })
+        fun floor(cavity: IntRange) = blocks(SurfaceExtractor().extract(0, 0, cavityWorld(cavity, light)))
+            .filter { it.x == 15 && it.z == 15 && it.y != 63 }.map { it.y }
+        assertEquals(listOf(35), floor(36..46))
+        assertTrue(floor(20..30).isEmpty(), "block light cannot rescue a deep closed room")
     }
 
     @Test

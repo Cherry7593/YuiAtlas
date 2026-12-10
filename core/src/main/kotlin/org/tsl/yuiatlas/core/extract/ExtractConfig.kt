@@ -3,8 +3,8 @@ package org.tsl.yuiatlas.core.extract
 /**
  * Surface extraction policy.
  *
- * - **OVERWORLD**: column top = highest non-air block; blocks deeper than [depthBelowSurface] under the
- *   local opaque floor are dropped (hides caves) unless [includeDeepCaves] is set.
+ * - **OVERWORLD**: column top = highest non-air block; below the local floor’s two-block margin, exposed faces
+ *   need recorded sky light, or block light within [depthBelowSurface]. [includeDeepCaves] disables this rule.
  * - **END**: full 3D. Column top = highest non-air block and no depth rule applies: every exposed block
  *   is kept so floating-island undersides and void-facing sides render.
  * - **NETHER**: only blocks with `y < ceilingCutY` are considered; everything at or above the cut is
@@ -12,8 +12,7 @@ package org.tsl.yuiatlas.core.extract
  *   a column without a roof keeps its real surface. All exposed terrain below the cut is eligible.
  *
  * A block is emitted when it is non-air and at least one of its 6 neighbours does not hide the face.
- * A neighbour hides it when it is a full opaque cube, or when both are the same fluid (water/lava
- * interiors). Non-full shaped blocks (slabs, stairs, fences, ...) never hide a face just because the id
+ * A neighbour hides it when it is a full opaque cube, when lava touches lava, or when pure water touches a water-bearing neighbour. Non-full shaped blocks (slabs, stairs, fences, ...) never hide a face just because the id
  * matches. Missing neighbour chunks are ignored for the depth minimum; below the lowest stored section
  * counts as opaque except in the End, where island undersides remain visible. The rules only depend on a block's own column and its direct
  * neighbours, so superchunks extracted independently join without seams as long as the 1-chunk ring
@@ -24,7 +23,7 @@ package org.tsl.yuiatlas.core.extract
  */
 data class ExtractConfig(
     val dimension: Dimension = Dimension.OVERWORLD,
-    /** Depth below the local opaque floor kept for overhangs / shallow cave mouths. */
+    /** Depth below the local opaque floor at which block-lit interiors are still eligible. */
     val depthBelowSurface: Int = 28,
     /** Keep deep caves: disables the Overworld depth rule. */
     val includeDeepCaves: Boolean = false,

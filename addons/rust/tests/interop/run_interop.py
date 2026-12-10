@@ -42,7 +42,7 @@ REQUIRED_LOD0_STATES = [
     "minecraft:grass_block[snowy=false]",
     "minecraft:iron_block", "minecraft:glass", "minecraft:sea_lantern",  # high-altitude build
     "minecraft:sand", "minecraft:water[level=0]", "minecraft:kelp[age=5]",  # underwater
-    "minecraft:packed_ice", "minecraft:blue_ice",
+    "minecraft:packed_ice", "minecraft:blue_ice", "minecraft:torch",
 ]
 BURIED_STATES = [
     "minecraft:diamond_ore", "minecraft:deepslate_redstone_ore[lit=false]", "minecraft:lava[level=0]",

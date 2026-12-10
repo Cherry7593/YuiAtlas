@@ -42,7 +42,7 @@ struct Scan {
     out_dir: PathBuf,
     #[arg(long, value_enum)]
     dimension: Dimension,
-    /// Worker count (default: available CPUs, capped at 8).
+    /// Worker count (default: available CPUs, capped at 32).
     #[arg(long,value_parser=clap::value_parser!(u16).range(1..=256))]
     threads: Option<u16>,
     #[arg(long,default_value_t=3,value_parser=clap::value_parser!(i32).range(1..=19))]

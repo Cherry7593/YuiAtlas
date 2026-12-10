@@ -71,7 +71,8 @@ class WorldRegionScannerTest {
         fun westWall(d: SuperChunkData) = blocks(d).count { it.x == 0 && it.y < 15 && it.z in 1..63 }
         val sa = a.superChunks.first { it.at(0, 0) }
         assertEquals(0, westWall(sa))
-        assertEquals(63 * 15, westWall(b.superChunks.first { it.at(0, 0) }))
+        // The unloaded west neighbour has no recorded light: only the two-block margin survives.
+        assertEquals(63 * 2, westWall(b.superChunks.first { it.at(0, 0) }))
 
         // The per-superchunk path reads the same ring and produces the same shell.
         val single = assertNotNull(scanner(withHalo).extractSuperChunk(0, 0))

@@ -1,9 +1,9 @@
-//! A shard is the publication/checkpoint unit. A horizontal strip of at most eight
-//! superchunks is the working set (including its one-chunk halo), not the whole shard.
+//! A shard is the atomic publication unit. Within it, read strips with a one-chunk halo,
+//! extract in parallel, encode in palette order, and compress in parallel before ordered commit.
 use crate::{
     Dimension, Scan,
     anvil::Region,
-    model::{Chunk, Coord},
+    model::{Chunk, Coord, Name, Section},
     surface,
     vmap::{self, Palette, Writer},
 };
@@ -174,6 +174,91 @@ fn save_checkpoint(path: &Path, c: &Checkpoint) -> Result<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
 }
+// Split the 300 MiB working-set target between decoded chunks, active jobs and headroom
+// for the allocator, decode buffers, compact pending payloads and the global palette/index.
+const CACHE_BUDGET: usize = 112 << 20;
+const JOB_BUDGET: usize = 96 << 20;
+const INITIAL_CHUNK_BYTES: usize = 256 << 10;
+const DEFAULT_MAX_THREADS: usize = 32;
+
+/// Keep strips rectangular and row-major (ID order). Narrow even a single row on dense saves.
+fn strip_shape(threads: usize, chunk_bytes: usize) -> (usize, usize) {
+    let tiles = threads.clamp(1, 32);
+    let fits = |w, h| (4 * w + 2) * (4 * h + 2) <= CACHE_BUDGET / chunk_bytes.max(1);
+    let width = (1..=tiles.min(8)).rev().find(|&w| fits(w, 1)).unwrap_or(1);
+    let height = if width < 8 {
+        1
+    } else {
+        (1..=tiles.div_ceil(8))
+            .rev()
+            .find(|&h| fits(8, h))
+            .unwrap_or(1)
+    };
+    (width, height)
+}
+
+/// Longest prefix that fits; a single oversized job must still make progress.
+fn job_count<T>(jobs: &[T], weight: impl Fn(&T) -> usize) -> usize {
+    let mut used = 0usize;
+    jobs.iter()
+        .take_while(|j| {
+            let next = used.saturating_add(weight(j));
+            let fits = used == 0 || next <= JOB_BUDGET;
+            used = next;
+            fits
+        })
+        .count()
+}
+
+/// Upper bound on extracted positions, lights and Arc<str> vectors before encoding.
+/// Air-only sections do not emit. Do not assume a dense Nether resembles a heightmap.
+fn surface_weight(&(x, z): &Coord, chunks: &HashMap<Coord, Chunk>) -> usize {
+    let sections = (0..16)
+        .filter_map(|i| chunks.get(&(x * 4 + i % 4, z * 4 + i / 4)))
+        .flat_map(|c| c.values())
+        .filter(|s| match s.states.as_slice() {
+            [] => false,
+            [s] => s.as_ref() != "minecraft:air",
+            _ => true,
+        })
+        .count();
+    (256 << 10) + sections * (4096 * (3 + size_of::<Name>()) + 2048)
+}
+
+fn flush_tiles(pending: &mut Vec<vmap::Tile<Vec<u8>>>, w: &mut Writer, ts: i64) -> Result<()> {
+    let level = w.level();
+    let mut rest = pending.as_slice();
+    while !rest.is_empty() {
+        let (wave, tail) = rest.split_at(job_count(rest, |t| t.compression_weight(level)));
+        let frames = wave
+            .par_iter()
+            .map(|t| t.compress(level))
+            .collect::<Result<Vec<_>>>()?;
+        for f in frames {
+            w.commit(f, ts)?;
+        }
+        rest = tail;
+    }
+    pending.clear();
+    Ok(())
+}
+
+/// Approximate heap footprint of one decoded chunk.
+fn chunk_bytes(c: &Chunk) -> usize {
+    const NAME: usize = size_of::<Name>() + 32;
+    c.values()
+        .map(|s| {
+            size_of::<Section>()
+                + 64
+                + s.indices.capacity() * 2
+                + s.biome_indices.capacity()
+                + (s.states.capacity() + s.biomes.capacity()) * NAME
+                + s.sky.as_ref().map_or(0, Vec::capacity)
+                + s.block.as_ref().map_or(0, Vec::capacity)
+        })
+        .sum()
+}
+
 fn selected(c: Coord, s: &Scan) -> bool {
     s.min_region.is_none_or(|lo| c.0 >= lo.0 && c.1 >= lo.1)
         && s.max_region.is_none_or(|hi| c.0 <= hi.0 && c.1 <= hi.1)
@@ -221,7 +306,7 @@ pub fn run(s: Scan) -> Result<Summary> {
     let threads = s.threads.map(usize::from).unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(8)
+            .min(DEFAULT_MAX_THREADS)
     });
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -343,23 +428,33 @@ fn scan_region(
     }
     let center = &inputs[&r];
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    let width = rayon::current_num_threads().min(8);
+    let threads = rayon::current_num_threads().max(1);
+    let level = w.level();
+    let mut estimate = None::<usize>;
     let mut count = 0;
     let mut cached = HashMap::<Coord, Chunk>::new();
-    for z in 0..8 {
+    let mut z0 = 0;
+    while z0 < 8 {
+        let (width, rows) = strip_shape(threads, estimate.unwrap_or(INITIAL_CHUNK_BYTES));
+        // Probe the first row before expanding a strip to unknown chunk density.
+        let rows = if z0 == 0 { 1 } else { rows.min(8 - z0) };
         for start in (0..8).step_by(width) {
             let mut need = BTreeSet::new();
             let mut tiles = vec![];
-            for x in start..(start + width).min(8) {
-                let x = x as i32;
-                if !(0..16).any(|i| center.present((x * 4 + i % 4) as u8, (z * 4 + i / 4) as u8)) {
-                    continue;
-                }
-                let sc = (r.0 * 8 + x, r.1 * 8 + z);
-                tiles.push(sc);
-                for dz in -1..=4 {
-                    for dx in -1..=4 {
-                        need.insert((sc.0 * 4 + dx, sc.1 * 4 + dz));
+            for z in z0..z0 + rows {
+                for x in start..(start + width).min(8) {
+                    let (x, z) = (x as i32, z as i32);
+                    if !(0..16)
+                        .any(|i| center.present((x * 4 + i % 4) as u8, (z * 4 + i / 4) as u8))
+                    {
+                        continue;
+                    }
+                    let sc = (r.0 * 8 + x, r.1 * 8 + z);
+                    tiles.push(sc);
+                    for dz in -1..=4 {
+                        for dx in -1..=4 {
+                            need.insert((sc.0 * 4 + dx, sc.1 * 4 + dz));
+                        }
                     }
                 }
             }
@@ -376,28 +471,85 @@ fn scan_region(
                 })
                 .collect::<Result<Vec<_>>>()?;
             cached.extend(loaded.into_iter().flatten());
+            if !cached.is_empty() {
+                // A denser strip shrinks subsequent strips; do not grow on a sparse outlier.
+                let total: usize = cached.values().map(chunk_bytes).sum();
+                estimate = Some(estimate.unwrap_or(0).max(total / cached.len()));
+            }
             tiles.retain(|&(x, z)| {
                 (0..16).any(|i| cached.contains_key(&(x * 4 + i % 4, z * 4 + i / 4)))
             });
-            let surfaces: Vec<_> = tiles
-                .par_iter()
-                .map(|&sc| surface::extract(sc, dim, &cached))
-                .collect();
-            for (sc, surface) in tiles.into_iter().zip(surfaces) {
-                // Keep buried states too. Stable slot/section/palette order, independent of thread scheduling.
-                for i in 0..16 {
-                    if let Some(chunk) = cached.get(&(sc.0 * 4 + i % 4, sc.1 * 4 + i / 4)) {
-                        for sec in chunk.values() {
-                            for state in &sec.states {
-                                p.add_state(state)?;
+            let mut pending = Vec::new();
+            let mut pending_weight = 0;
+            let mut rest = tiles.as_slice();
+            while !rest.is_empty() {
+                let (group, tail) =
+                    rest.split_at(job_count(rest, |sc| surface_weight(sc, &cached)));
+                let surfaces: Vec<_> = group
+                    .par_iter()
+                    .map(|&sc| surface::extract(sc, dim, &cached))
+                    .collect();
+                // Assign buried and visible IDs exactly as the sequential writer did. Release each
+                // Arc-heavy surface as soon as its much smaller raw payload is available.
+                for (&sc, surface) in group.iter().zip(surfaces) {
+                    for i in 0..16 {
+                        if let Some(chunk) = cached.get(&(sc.0 * 4 + i % 4, sc.1 * 4 + i / 4)) {
+                            for sec in chunk.values() {
+                                for state in &sec.states {
+                                    p.add_state(state)?;
+                                }
                             }
                         }
                     }
+                    let tile = vmap::encode(sc, &surface, p)?;
+                    pending_weight += tile.compression_weight(level);
+                    pending.push(tile);
                 }
-                w.put(sc, &surface, p, ts)?;
-                count += 1;
+                if pending_weight >= JOB_BUDGET || tail.is_empty() {
+                    flush_tiles(&mut pending, w, ts)?;
+                    pending_weight = 0;
+                }
+                rest = tail;
             }
+            count += tiles.len();
         }
+        z0 += rows;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_scale_but_shrink_for_dense_chunks() {
+        assert_eq!(strip_shape(1, INITIAL_CHUNK_BYTES), (1, 1));
+        assert_eq!(strip_shape(16, INITIAL_CHUNK_BYTES), (8, 2));
+        assert_eq!(strip_shape(32, 32 << 10), (8, 4));
+        assert!(strip_shape(32, 1 << 20).0 < 8);
+    }
+
+    #[test]
+    fn compression_waves_are_weighted_not_just_thread_limited() {
+        assert_eq!(job_count(&[2 << 20; 32], |w| *w), 32);
+        assert_eq!(job_count(&[48 << 20; 32], |w| *w), 2);
+        assert_eq!(job_count(&[usize::MAX; 2], |w| *w), 1);
+    }
+
+    #[test]
+    fn chunk_bytes_counts_dense_sections() {
+        let mut c = Chunk::new();
+        assert_eq!(chunk_bytes(&c), 0);
+        c.insert(
+            0,
+            Section {
+                indices: vec![0; 4096],
+                sky: Some(vec![0; 2048]),
+                block: Some(vec![0; 2048]),
+                ..Default::default()
+            },
+        );
+        assert!(chunk_bytes(&c) >= 4096 * 2 + 4096);
+    }
 }

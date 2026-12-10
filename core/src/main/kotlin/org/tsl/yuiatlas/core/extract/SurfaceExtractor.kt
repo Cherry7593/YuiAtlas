@@ -20,6 +20,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private val top = IntArray(G * G)
         private val floor = IntArray(G * G)
         private val missing = BooleanArray(G * G)
+        private val minFloor = IntArray(G * G) { NO_FLOOR }
         private val threshold = IntArray(G * G)
         private val defaultSky = config.defaultSkyLight
 
@@ -70,6 +71,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 }
                 var mf = floor[c]
                 for (n in intArrayOf(c - 1, c + 1, c - G, c + G)) if (!missing[n]) mf = minOf(mf, floor[n])
+                minFloor[c] = mf
                 threshold[c] = if (mf <= NO_FLOOR) NO_FLOOR else mf - config.depthBelowSurface
             }
         }
@@ -169,7 +171,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 val c = col(lcx * 16 + lx, lcz * 16 + lz)
                 if (top[c] == NONE) continue
                 yHi = maxOf(yHi, top[c])
-                yLo = minOf(yLo, maxOf(threshold[c], v.minY))
+                yLo = minOf(yLo, maxOf(minOf(threshold[c], minFloor[c] - DARK_UNDERGROUND_MARGIN), v.minY))
             }
             if (yHi == NONE) return
             // Extend downward to any lower section with recorded sky light (e.g. deep open-air quarries/ravines).
@@ -187,9 +189,10 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                         if (y > top[c]) continue
                         val f = v.flags(lx, y, lz)
                         if (f and AIR != 0) continue
-                        val belowThreshold = y < threshold[c]
                         if (!exposed(c, y, f)) continue
-                        if (belowThreshold && !hasRecordedSky(c, y, f)) continue
+                        if (y < minFloor[c] - DARK_UNDERGROUND_MARGIN &&
+                            !hasRecordedLight(c, y, f, allowBlock = y >= threshold[c])
+                        ) continue
                         positions[states.size] = ChunkSection.blockIndex(lx, ly, lz)
                         lights[states.size] = light(c, y)
                         states.add(v.state(lx, y, lz))
@@ -211,8 +214,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         }
 
         /**
-         * A face is visible unless the neighbour is a full opaque cube, or both blocks are the same fluid
-         * (water/lava interior faces). Same-id shaped blocks never hide each other.
+         * Opaque cubes hide all faces; water-bearing neighbours hide pure water, not the reverse.
          */
         private fun exposed(c: Int, y: Int, self: Int): Boolean =
             visible(effectiveFlags(c, y + 1), self) || visible(effectiveFlags(c, y - 1), self) ||
@@ -221,7 +223,8 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
 
         private fun visible(neighbour: Int, self: Int): Boolean {
             if (neighbour and OPAQUE != 0) return false
-            return self != neighbour || (self != WATER && self != LAVA)
+            if (self and WATER != 0 && neighbour and HAS_WATER != 0) return false
+            return self and LAVA == 0 || neighbour and LAVA == 0
         }
 
         /** Lowest section Y (clamped to [floorSy]) with recorded non-zero sky light in this chunk or its 4 neighbours. */
@@ -232,7 +235,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             for (idx in intArrayOf(cz * RING + cx, cz * RING + cx - 1, cz * RING + cx + 1, (cz - 1) * RING + cx, (cz + 1) * RING + cx)) {
                 val nb = views[idx] ?: continue
                 for (sec in nb.chunk.sections) {
-                    if (sec.y >= best) break
+                    if (sec.y > best) break
                     if (sec.skyLight?.hasNonZero == true) {
                         // A block directly below a lit section (sec.y - 1) can see that sky light through its top face.
                         best = minOf(best, maxOf(sec.y - 1, floorSy))
@@ -243,24 +246,18 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             return best
         }
 
-        /** True when this block or any visible non-opaque neighbour carries recorded sky light (> 0). */
-        private fun hasRecordedSky(c: Int, y: Int, self: Int): Boolean {
-            if (self and OPAQUE == 0 && recordedSkyAt(c, y) > 0) return true
-            return skyExposedTo(c, y + 1, self) || skyExposedTo(c, y - 1, self) ||
-                skyExposedTo(c - 1, y, self) || skyExposedTo(c + 1, y, self) ||
-                skyExposedTo(c - G, y, self) || skyExposedTo(c + G, y, self)
-        }
-
-        private fun skyExposedTo(c: Int, y: Int, self: Int): Boolean {
-            if (missing[c]) return false
-            val nf = effectiveFlags(c, y)
-            if (!visible(nf, self)) return false
-            return recordedSkyAt(c, y) > 0
-        }
-
-        private fun recordedSkyAt(c: Int, y: Int): Int {
-            val v = view(c) ?: return 0
-            return v.recordedSkyLight(lx(c), y, lz(c)) ?: 0
+        /** Below the surface margin, only recorded light counts (never the rendering fallback).
+         * Block light rescues interiors only within the depth window; sky light has no depth limit. */
+        private fun hasRecordedLight(c: Int, y: Int, self: Int, allowBlock: Boolean): Boolean {
+            fun lit(c: Int, y: Int): Boolean {
+                val v = view(c) ?: return false
+                val x = lx(c)
+                val z = lz(c)
+                return (v.recordedSkyLight(x, y, z) ?: 0) > 0 || (allowBlock && v.blockLight(x, y, z) > 0)
+            }
+            fun litFace(c: Int, y: Int) = visible(effectiveFlags(c, y), self) && lit(c, y)
+            return (self and OPAQUE == 0 && lit(c, y)) || litFace(c, y + 1) || litFace(c, y - 1) ||
+                litFace(c - 1, y) || litFace(c + 1, y) || litFace(c - G, y) || litFace(c + G, y)
         }
 
         /** Packed `(sky << 4) | block` of the voxel itself. */
@@ -306,8 +303,9 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             when {
                 BlockClassifier.isAir(state) -> AIR
                 BlockClassifier.isOpaqueFull(state) -> OPAQUE
-                state.substringBefore('[') == "minecraft:water" -> WATER
+                state.substringBefore('[') == "minecraft:water" -> WATER or HAS_WATER
                 state.substringBefore('[') == "minecraft:lava" -> LAVA
+                BlockClassifier.hasWater(state) -> HAS_WATER
                 else -> 0
             }
         }
@@ -382,6 +380,8 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private const val OPAQUE = 2
         private const val WATER = 4
         private const val LAVA = 8
+        private const val HAS_WATER = 16
+        private const val DARK_UNDERGROUND_MARGIN = 2
         private const val NONE = Int.MIN_VALUE
         private const val NO_FLOOR = Int.MIN_VALUE / 4
         /** Minimum consecutive opaque blocks required to anchor the Overworld cave-culling floor. */

@@ -19,6 +19,14 @@ const AIR_IDS: [&str; 4] = [
     "minecraft:bubble_column",
 ];
 
+/// Blocks whose fluid state is always water (`BlockClassifier.ALWAYS_WATERLOGGED`).
+const ALWAYS_WATERLOGGED: [&str; 4] = [
+    "minecraft:seagrass",
+    "minecraft:tall_seagrass",
+    "minecraft:kelp",
+    "minecraft:kelp_plant",
+];
+
 type Props = Vec<(String, String)>;
 
 struct Tables {
@@ -111,6 +119,27 @@ pub fn is_opaque_full(state: &str) -> bool {
             actual == Some(v.as_str())
         })
     })
+}
+
+/// `BlockClassifier.hasWater`: water itself, always-waterlogged plants, or `waterlogged=true`
+/// (missing property falls back to the vanilla registry default).
+pub fn has_water(state: &str) -> bool {
+    let (name, props) = parse(state);
+    if name == "minecraft:water" || ALWAYS_WATERLOGGED.contains(&name.as_str()) {
+        return true;
+    }
+    let actual = props
+        .iter()
+        .find(|(k, _)| k == "waterlogged")
+        .map(|(_, v)| v.as_str())
+        .or_else(|| {
+            TABLES
+                .defaults
+                .get(&name)
+                .and_then(|d| d.get("waterlogged"))
+                .map(String::as_str)
+        });
+    actual == Some("true")
 }
 
 fn lines(src: &str) -> impl Iterator<Item = &str> {
@@ -276,5 +305,41 @@ mod tests {
             "default piston is retracted"
         );
         assert!(is_opaque_full("brown_mushroom_block"));
+    }
+
+    #[test]
+    fn has_water_matches_kotlin_rules() {
+        assert!(has_water("minecraft:water[level=0]"));
+        assert!(has_water("water"));
+        for s in [
+            "seagrass",
+            "minecraft:tall_seagrass[half=upper]",
+            "kelp[age=3]",
+            "kelp_plant",
+        ] {
+            assert!(has_water(s), "{s}");
+        }
+        assert!(has_water(
+            "minecraft:oak_slab[type=bottom,waterlogged=true]"
+        ));
+        assert!(has_water("minecraft:OAK_SLAB[Waterlogged=TRUE]"));
+        assert!(!has_water(
+            "minecraft:oak_slab[type=bottom,waterlogged=false]"
+        ));
+    }
+
+    #[test]
+    fn has_water_missing_property_uses_registry_default() {
+        assert!(has_water("minecraft:sea_pickle"));
+        assert!(!has_water("minecraft:sea_pickle[waterlogged=false]"));
+        for s in [
+            "minecraft:oak_slab",
+            "minecraft:chest[facing=north]",
+            "minecraft:stone",
+            "minecraft:lava",
+            "minecraft:air",
+        ] {
+            assert!(!has_water(s), "{s}");
+        }
     }
 }

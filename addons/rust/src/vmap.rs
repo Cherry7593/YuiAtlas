@@ -6,6 +6,8 @@
 //! - `palette.vpal` is a VMAP with an empty directory; every shard palette is a prefix of it;
 //! - a rewrite is a fresh copy in a scanner-owned sibling temporary file,
 //!   with both header slots valid (generation `g-1` and `g`), fsynced, atomically renamed and directory-synced.
+//!
+//! Encode in palette order, then compress each tile independently before ordered commit.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tempfile::NamedTempFile;
 
-use crate::model::{Grid, Name, Surface, SurfaceSection};
+use crate::model::{Coord, Grid, Name, Surface, SurfaceSection};
 
 const SLOT: usize = 64;
 const HEADER_SIZE: u64 = 128;
@@ -429,6 +431,55 @@ fn encode_grid(lod: usize, g: &Grid, p: &mut Palette) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&g.lights);
     Ok(out)
+}
+
+/// One compressed LOD frame: (Zstd bytes, raw size, CRC32 of the compressed bytes).
+type Frame = (Vec<u8>, u32, u32);
+
+/// A tile in transit from palette encoding through parallel compression to ordered commit.
+pub struct Tile<F> {
+    sc: Coord,
+    lods: [F; 5],
+    need: (usize, usize),
+}
+
+pub fn encode(sc: Coord, s: &Surface, p: &mut Palette) -> Result<Tile<Vec<u8>>> {
+    let [g1, g2, g3, g4] = &s.lods;
+    let lods = [
+        encode_sections(&s.sections, p)?,
+        encode_grid(1, g1, p)?,
+        encode_grid(2, g2, p)?,
+        encode_grid(3, g3, p)?,
+        encode_grid(4, g4, p)?,
+    ];
+    Ok(Tile {
+        sc,
+        lods,
+        need: (p.state_count(), p.biome_count()),
+    })
+}
+
+impl Tile<Vec<u8>> {
+    /// Bulk Zstd sizes its search tables from input size and level. Weight large LOD0 jobs
+    /// separately instead of reserving a worst-case context for every small grid.
+    pub fn compression_weight(&self, level: i32) -> usize {
+        let largest = self.lods.iter().map(Vec::len).max().unwrap();
+        (2 << 20) + largest * if level >= 15 { 32 } else { 16 }
+    }
+
+    pub fn compress(&self, level: i32) -> Result<Tile<Frame>> {
+        let frame = |raw: &[u8]| -> Result<Frame> {
+            let bytes = pack(raw, level).with_context(|| format!("Superchunk {:?}", self.sc))?;
+            let sum = crc(&bytes);
+            Ok((bytes, raw.len() as u32, sum))
+        };
+        let [a, b, c, d, e] = &self.lods;
+        Ok(Tile {
+            sc: self.sc,
+            lods: [frame(a)?, frame(b)?, frame(c)?, frame(d)?, frame(e)?],
+            need: self.need,
+        })
+    }
 }
 
 /// One decoded LOD0 section with raw palette IDs.
@@ -1020,9 +1071,22 @@ impl Writer {
         Ok(at)
     }
 
+    /// Zstd level used for this writer’s frames.
+    pub fn level(&self) -> i32 {
+        self.level
+    }
+
     /// Encodes the five LOD frames of `sc` (new names are appended to `p`) and streams them to the temp file.
-    /// A superchunk already present (written or copied) is rejected.
+    /// A superchunk already present (written or copied) is rejected. Single-threaded convenience; the scanner
+    /// uses [`encode`] + [`Tile::compress`] + [`Writer::commit`] to compress on Rayon.
+    #[cfg(test)]
     pub fn put(&mut self, sc: (i32, i32), s: &Surface, p: &mut Palette, ts: i64) -> Result<()> {
+        self.accepts(sc)?;
+        let frames = encode(sc, s, p)?.compress(self.level)?;
+        self.commit(frames, ts)
+    }
+
+    fn accepts(&self, sc: (i32, i32)) -> Result<()> {
         ensure!(!self.broken, "Writer failed earlier");
         ensure!(
             shard_of(sc) == self.shard,
@@ -1037,18 +1101,17 @@ impl Writer {
             self.entries.len() + 5 <= MAX_ENTRIES,
             "Too many VMAP entries"
         );
-        let mut frames = Vec::with_capacity(5);
-        let raw = encode_sections(&s.sections, p)?;
-        frames.push((pack(&raw, self.level)?, raw.len()));
-        for (i, g) in s.lods.iter().enumerate() {
-            let raw = encode_grid(i + 1, g, p)?;
-            frames.push((pack(&raw, self.level)?, raw.len()));
-        }
-        self.need = (
-            self.need.0.max(p.state_count()),
-            self.need.1.max(p.biome_count()),
-        );
-        for (lod, (packed, raw_len)) in frames.into_iter().enumerate() {
+        Ok(())
+    }
+
+    /// Appends compressed frames at the current end of the temp file. Callers commit in a fixed
+    /// superchunk order, so frame offsets do not depend on which worker finished first. The palette later
+    /// passed to [`Writer::finish`] must cover the one the frames were prepared against.
+    pub fn commit(&mut self, f: Tile<Frame>, ts: i64) -> Result<()> {
+        let sc = f.sc;
+        self.accepts(sc)?;
+        self.need = (self.need.0.max(f.need.0), self.need.1.max(f.need.1));
+        for (lod, (packed, raw, sum)) in f.lods.into_iter().enumerate() {
             let offset = self.append(&packed)?;
             let e = Entry {
                 x: sc.0,
@@ -1056,8 +1119,8 @@ impl Writer {
                 lod: lod as u8,
                 offset,
                 size: packed.len() as u32,
-                raw: raw_len as u32,
-                crc: crc(&packed),
+                raw,
+                crc: sum,
                 ts,
             };
             self.entries.insert(e.key(), e);

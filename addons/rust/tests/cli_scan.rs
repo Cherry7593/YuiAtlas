@@ -160,6 +160,74 @@ fn full_scan_shards_negative_regions_and_verifies() {
     ok(&cli.verify(&out), "verify");
 }
 
+/// Shard bytes with the per-run parts masked: entry timestamps and the CRCs covering them
+/// (directory CRC and slot CRC of both header slots).
+fn without_timestamps(bytes: &[u8]) -> Vec<u8> {
+    let slot = (0..2)
+        .filter(|s| &bytes[s * 64..s * 64 + 4] == b"VMAP")
+        .max_by_key(|s| u64::from_le_bytes(bytes[s * 64 + 48..s * 64 + 56].try_into().unwrap()))
+        .unwrap();
+    let field = |o: usize, n: usize| {
+        let mut v = [0u8; 8];
+        v[..n].copy_from_slice(&bytes[slot * 64 + o..slot * 64 + o + n]);
+        u64::from_le_bytes(v) as usize
+    };
+    let (index, count) = (field(24, 8), field(32, 4));
+    let mut b = bytes.to_vec();
+    for s in 0..2 {
+        b[s * 64 + 44..s * 64 + 48].fill(0);
+        b[s * 64 + 60..s * 64 + 64].fill(0);
+    }
+    for e in 0..count {
+        b[index + e * 40 + 32..index + e * 40 + 40].fill(0);
+    }
+    b
+}
+
+#[test]
+fn output_does_not_depend_on_thread_count() {
+    // 1: one superchunk per strip; 3: partial-row strips; 16: multi-row strips.
+    let (cli, tmp) = setup();
+    let world = tmp.path().join("world");
+    generate(&world, "v1");
+    let runs: Vec<BTreeMap<String, Vec<u8>>> = ["1", "3", "16"]
+        .into_iter()
+        .map(|t| {
+            let out = tmp.path().join(format!("out-{t}"));
+            let o = cli
+                .scan_cmd(&world, &out, false)
+                .args(["--threads", t, "--zstd-level", "19"])
+                .output()
+                .unwrap();
+            ok(&o, &format!("scan --threads {t}"));
+            ok(&cli.verify(&out), &format!("verify --threads {t}"));
+            files(&out)
+                .into_iter()
+                .filter_map(|(n, b)| {
+                    if n.ends_with(".vmap") {
+                        Some((n, without_timestamps(&b)))
+                    } else {
+                        (n == "palette.vpal").then_some((n, b))
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    assert!(runs[0].len() > 1, "no shards written");
+    for (i, run) in runs.iter().enumerate().skip(1) {
+        assert_eq!(
+            run.keys().collect::<Vec<_>>(),
+            runs[0].keys().collect::<Vec<_>>()
+        );
+        for (name, bytes) in run {
+            assert!(
+                runs[0][name] == *bytes,
+                "{name} differs between --threads 1 and run {i}"
+            );
+        }
+    }
+}
+
 #[test]
 fn incremental_noop_modify_delete_and_far_regions_skipped() {
     let (cli, tmp) = setup();

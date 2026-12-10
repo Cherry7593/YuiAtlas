@@ -13,8 +13,8 @@ target/release/yuiatlas-scan verify --dir /data/maps/overworld --json
 
 - `--world-dir` 可指向 `.mca` 目录、维度目录或世界根。支持 `region`、`DIM-1/region`、`DIM1/region` 及 `dimensions/minecraft/{overworld,the_nether,the_end}/region`。自定义布局请直接传 `.mca` 目录。
 - `--min-region=-1,0 --max-region=1,2` 限制的是 **Anvil 区域坐标**，两端均包含。即使有范围限制，也从范围外读取一圈邻接区块；缺失或未生成的邻块按空气处理。
-- 每次只重写一个 `8×8` 区域的分片。同一分片内按条带并行解码和提取，默认最多用 8 个 CPU。每批最多保留 8 个超区块及其邻接环，不缓存整个世界的区块；`--threads 1` 把每批缩为一个超区块。目录和修改时间索引随文件数增长。
-- `--incremental` 按 `.mca` 和外部 `.mcc` 的大小、修改时间及邻区依赖跳过未变化区域。范围内已消失的区域会移除旧帧，调色板 ID 不回收。若改内容时保留了时间和大小，请去掉 `--incremental` 强制重扫。
+- 每次只重写一个 `8×8` 区域的分片。默认使用可用 CPU，最多 32 个；条带随线程数和已解码区块大小伸缩，最多覆盖 32 个超区块及邻接环。LOD0–4 的 Zstd 压缩和 CRC 在工作线程并行完成，写盘顺序固定。以 300 MiB 为工作集目标，大帧会降低同时压缩的数量；这不是对任意输入的 RSS 硬限制。`--threads 1` 把每批缩为一个超区块。目录和修改时间索引随文件数增长。
+- `--incremental` 按 `.mca` 和外部 `.mcc` 的大小、修改时间及邻区依赖跳过未变化区域。范围内已消失的区域会移除旧帧，调色板 ID 不回收。升级提取规则、调整压缩等级，或改内容时保留了时间和大小，都需去掉 `--incremental` 强制重扫。
 - 先原子发布全局调色板，再发布分片，最后更新 `scan.<sx>.<sz>.json`。崩溃后用同一输入路径和 `--incremental` 续跑：清单与文件头不匹配就重读分片目录。清单和锁文件不是 VMAP 格式的一部分，不必分发给读者。损坏区块会报错，**不会用空气覆盖旧分片**；修好输入后续跑，已成功提交的分片不用重扫。
 - `--json` 在标准输出写一行摘要；错误退出码非零。`scan` 的 `superchunks_written` / `shards_written` 只统计本次发布，`verify` 的 `superchunks` / `shards` 是整个目录的总数。
 

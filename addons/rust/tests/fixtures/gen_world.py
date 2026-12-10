@@ -477,6 +477,12 @@ def chunk_a(v2):
     if not v2:
         for y in range(30, 64):  # open pit next to chunk (-1,0): its x=15 column is exposed towards it
             c.set(0, y, 3, AIR)
+    # Matched pockets in the shallow depth window, with >16 solid blocks above them.
+    # Only the torch-lit pocket should reach the LOD0 payload.
+    c.fill(3, 5, 37, 44, 9, 12, AIR)
+    c.fill(9, 11, 37, 44, 9, 12, AIR)
+    c.set(10, 37, 10, "minecraft:torch")
+    c.light(2, block=lambda x, y, z: 10 if 9 <= x <= 11 and 37 <= y <= 44 and 9 <= z <= 12 else 0)
     c.fill(5, 7, 0, 2, 5, 7, AIR)  # sealed cave pocket (culled below the surface threshold)
     c.fill(5, 7, 0, 0, 5, 7, "minecraft:lava[level=0]")
     c.set(8, 10, 8, "minecraft:diamond_ore")                              # buried states

@@ -222,12 +222,12 @@ fn missing_neighbour_chunks_follow_the_configured_policy() {
         if y <= 63 { STONE } else { AIR_S }
     });
     let open = blocks((0, 0), &extract((0, 0), DIM_OVERWORLD, &inner));
-    // 252 perimeter columns expose 28 extra side blocks (35..62, depthBelowSurface=28) toward unloaded chunks.
-    assert_eq!(4096 + 252 * 28, open.len());
+    // Missing neighbours expose faces but cannot supply light below the surface margin.
+    assert_eq!(4096 + 252 * 2, open.len());
     assert!(
         open.iter()
             .filter(|it| it.y < 63)
-            .all(|it| it.y >= 35 && (it.x == 0 || it.x == 63 || it.z == 0 || it.z == 63))
+            .all(|it| it.y >= 61 && (it.x == 0 || it.x == 63 || it.z == 0 || it.z == 63))
     );
 
     let closed_cfg = Config {
@@ -279,20 +279,36 @@ fn adjacent_superchunks_join_without_seams_or_duplicates() {
 }
 
 #[test]
-fn water_hides_its_interior_but_keeps_the_seabed() {
-    let chunks = flat(
-        |_, y, _| match y {
-            ..=40 => STONE,
-            41..=62 => WATER_S,
+fn water_hides_its_interior_but_keeps_plants_and_dark_seabed() {
+    let kelp = "minecraft:kelp_plant";
+    let slab = "minecraft:oak_slab[type=bottom,waterlogged=true]";
+    let chunks = world(
+        ring_range(0),
+        ring_range(0),
+        -2..=4,
+        None,
+        None,
+        Some(constant_nibbles(0)),
+        |x, y, z| match (x, y, z) {
+            (_, ..=-20, _) => STONE,
+            (15, -19..=45, 24) => kelp,
+            (16, 45, 24) => slab,
+            (_, ..=62, _) => WATER_S,
             _ => AIR_S,
         },
-        0..=4,
     );
     let data = extract((0, 0), DIM_OVERWORLD, &chunks);
     let b = blocks((0, 0), &data);
-    assert_eq!(2 * 4096, b.len());
-    let set: HashSet<(i32, &str)> = b.iter().map(|it| (it.y, it.state.as_str())).collect();
-    assert_eq!(HashSet::from([(40, STONE), (62, WATER_S)]), set);
+    assert_eq!(
+        4096,
+        b.iter()
+            .filter(|v| v.y == -20 && v.state == STONE && v.light == 0)
+            .count()
+    );
+    assert_eq!(4096, b.iter().filter(|v| v.state == WATER_S).count());
+    assert!(b.iter().filter(|v| v.state == WATER_S).all(|v| v.y == 62));
+    assert_eq!(65, b.iter().filter(|v| v.state == kelp).count());
+    assert_eq!(1, b.iter().filter(|v| v.state == slab).count());
     assert!(lod(&data, 1).heights.iter().all(|&h| h == 62));
     assert!(lod(&data, 1).states.iter().all(|s| &**s == WATER_S));
 }
@@ -665,7 +681,16 @@ fn deep_caves_are_dropped_by_default_and_kept_on_request() {
         4096 + 6 * 121,
         blocks((0, 0), &extract_with((0, 0), &keep, &deep)).len()
     );
-    // Cavity walls within 28 blocks of the surface (y >= 35) are kept by default.
+    // Dark shallow cavity beneath a 17-block solid terrain anchor.
+    assert_eq!(
+        4096,
+        blocks(
+            (0, 0),
+            &extract((0, 0), DIM_OVERWORLD, &cavity_world(36..=46))
+        )
+        .len()
+    );
+    // Preserve thin overhangs: this 13-block roof does not anchor the opaque floor.
     assert_eq!(
         4096 + 6 * 121,
         blocks(
@@ -674,6 +699,27 @@ fn deep_caves_are_dropped_by_default_and_kept_on_request() {
         )
         .len()
     );
+}
+
+#[test]
+fn block_light_saves_only_shallow_cavity_faces() {
+    for (lo, expected) in [(36, vec![35]), (20, vec![])] {
+        let mut chunks = cavity_world(lo..=lo + 10);
+        let light = (0..NIBBLE_BYTES)
+            .map(|i| if i / 128 == 4 { 0x99 } else { 0 })
+            .collect::<Vec<_>>();
+        for c in chunks.values_mut() {
+            c.get_mut(&((lo >> 4) as i16)).unwrap().block = Some(light.clone());
+        }
+        let b = blocks((0, 0), &extract((0, 0), DIM_OVERWORLD, &chunks));
+        assert_eq!(
+            expected,
+            b.iter()
+                .filter(|v| v.x == 15 && v.z == 15 && v.y != 63)
+                .map(|v| v.y)
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

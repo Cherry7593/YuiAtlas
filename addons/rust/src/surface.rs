@@ -31,6 +31,8 @@ const AIR: u8 = 1;
 const OPAQUE: u8 = 2;
 const WATER: u8 = 4;
 const LAVA: u8 = 8;
+const HAS_WATER: u8 = 16;
+const DARK_UNDERGROUND_MARGIN: i32 = 2;
 const NONE: i32 = i32::MIN;
 const NO_FLOOR: i32 = i32::MIN / 4;
 const SOLID_GROUND_THICKNESS: i32 = 16;
@@ -321,9 +323,11 @@ fn classify(classes: &mut HashMap<Name, u8>, state: &Name) -> u8 {
     } else if classifier::is_opaque_full(state) {
         OPAQUE
     } else if id == "minecraft:water" {
-        WATER
+        WATER | HAS_WATER
     } else if id == "minecraft:lava" {
         LAVA
+    } else if classifier::has_water(state) {
+        HAS_WATER
     } else {
         0
     };
@@ -336,7 +340,8 @@ fn visible(neighbour: u8, self_flags: u8) -> bool {
     if neighbour & OPAQUE != 0 {
         return false;
     }
-    self_flags != neighbour || (self_flags != WATER && self_flags != LAVA)
+    (self_flags & WATER == 0 || neighbour & HAS_WATER == 0)
+        && (self_flags & LAVA == 0 || neighbour & LAVA == 0)
 }
 
 #[inline]
@@ -362,6 +367,7 @@ struct Job<'a> {
     top: Vec<i32>,
     floor: Vec<i32>,
     missing: Vec<bool>,
+    min_floor: Vec<i32>,
     threshold: Vec<i32>,
     air: Name,
     plains: Name,
@@ -391,6 +397,7 @@ impl<'a> Job<'a> {
             top: vec![0; n],
             floor: vec![0; n],
             missing: vec![false; n],
+            min_floor: vec![NO_FLOOR; n],
             threshold: vec![0; n],
             air: Arc::from(AIR_NAME),
             plains: Arc::from(DEFAULT_BIOME),
@@ -463,6 +470,7 @@ impl<'a> Job<'a> {
                         mf = mf.min(self.floor[n]);
                     }
                 }
+                self.min_floor[c] = mf;
                 self.threshold[c] = if mf <= NO_FLOOR {
                     NO_FLOOR
                 } else {
@@ -598,7 +606,11 @@ impl<'a> Job<'a> {
                     continue;
                 }
                 y_hi = y_hi.max(self.top[c]);
-                y_lo = y_lo.min(self.threshold[c].max(v.min_y));
+                y_lo = y_lo.min(
+                    self.threshold[c]
+                        .min(self.min_floor[c] - DARK_UNDERGROUND_MARGIN)
+                        .max(v.min_y),
+                );
             }
         }
         if y_hi == NONE {
@@ -625,11 +637,12 @@ impl<'a> Job<'a> {
                         if f & AIR != 0 {
                             continue;
                         }
-                        let below_threshold = y < self.threshold[c];
                         if !self.exposed(c, y, f) {
                             continue;
                         }
-                        if below_threshold && !self.has_recorded_sky(c, y, f) {
+                        if y < self.min_floor[c] - DARK_UNDERGROUND_MARGIN
+                            && !self.has_recorded_light(c, y, f, y >= self.threshold[c])
+                        {
                             continue;
                         }
                         positions.push(block_index(lx, ly, lz) as u16);
@@ -669,7 +682,7 @@ impl<'a> Job<'a> {
         out
     }
 
-    /// Visible unless the neighbour is opaque or both are the same fluid.
+    /// Opaque cubes hide all faces; water-bearing neighbours hide pure water, not the reverse.
     fn exposed(&self, c: usize, y: i32, s: u8) -> bool {
         visible(self.effective_flags(c, y + 1), s)
             || visible(self.effective_flags(c, y - 1), s)
@@ -694,7 +707,7 @@ impl<'a> Job<'a> {
                 continue;
             };
             if let Some(s) = nb.lowest_lit_sec {
-                if s < best {
+                if s <= best {
                     best = best.min((s - 1).max(floor_sy));
                 }
             }
@@ -702,32 +715,23 @@ impl<'a> Job<'a> {
         best
     }
 
-    fn has_recorded_sky(&self, c: usize, y: i32, s: u8) -> bool {
-        if s & OPAQUE == 0 && self.recorded_sky_at(c, y) > 0 {
-            return true;
-        }
-        self.sky_exposed_to(c, y + 1, s)
-            || self.sky_exposed_to(c, y - 1, s)
-            || self.sky_exposed_to(c - 1, y, s)
-            || self.sky_exposed_to(c + 1, y, s)
-            || self.sky_exposed_to(c - GU, y, s)
-            || self.sky_exposed_to(c + GU, y, s)
-    }
-
-    fn sky_exposed_to(&self, c: usize, y: i32, s: u8) -> bool {
-        if self.missing[c] {
-            return false;
-        }
-        if !visible(self.effective_flags(c, y), s) {
-            return false;
-        }
-        self.recorded_sky_at(c, y) > 0
-    }
-
-    fn recorded_sky_at(&self, c: usize, y: i32) -> u8 {
-        self.view(c)
-            .and_then(|v| v.recorded_sky(lx_of(c), y, lz_of(c)))
-            .unwrap_or(0)
+    /// Check the voxel and visible neighbours once for recorded sky or (within the depth window) block light.
+    fn has_recorded_light(&self, c: usize, y: i32, s: u8, allow_block: bool) -> bool {
+        let lit = |c, y| {
+            self.view(c).is_some_and(|v| {
+                let (x, z) = (lx_of(c), lz_of(c));
+                v.recorded_sky(x, y, z).unwrap_or(0) > 0
+                    || (allow_block && v.block_light(x, y, z) > 0)
+            })
+        };
+        let lit_face = |c, y| visible(self.effective_flags(c, y), s) && lit(c, y);
+        (s & OPAQUE == 0 && lit(c, y))
+            || lit_face(c, y + 1)
+            || lit_face(c, y - 1)
+            || lit_face(c - 1, y)
+            || lit_face(c + 1, y)
+            || lit_face(c - GU, y)
+            || lit_face(c + GU, y)
     }
 
     /// Packed `(sky << 4) | block` of the voxel itself.
