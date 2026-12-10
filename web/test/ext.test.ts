@@ -42,6 +42,9 @@ describe('extension marker sets', () => {
     expect(ok.detail).toBe('<img src=x onerror=alert(1)>\nline 2');
     expect(set!.markers[1]!.maxDistance).toBe(Infinity);
     expect(parseMarkerSets({ not: 'an array' }, BASE)).toEqual([]);
+    expect(parseMarkerSets([{ id: 'blank', label: '   ', markers: [] }], BASE)).toEqual([]);
+    const [keyed] = parseMarkerSets([{ id: 'k', label: 'K', markers: { a: poi('a'), wrong: poi('b') } }], BASE);
+    expect(keyed!.markers.map(m => m.id)).toEqual(['a']);
   });
 
   it('accepts only image data URLs and same-origin extension paths as icons', () => {
@@ -206,6 +209,16 @@ describe('window.yuiAtlas bridge', () => {
     expect(ready).toHaveBeenCalledWith(ext.bridge);
     expect(() => ext.bridge.on('nope' as never, () => {})).toThrow(TypeError);
     err.mockRestore();
+  });
+
+  it('delivers events emitted from inside a listener in order to every listener', () => {
+    const { ext } = setup();
+    const a: unknown[] = [], b: unknown[] = [];
+    ext.bridge.on('worldChanged', id => { a.push(id); if (id === 'B') ext.emit('worldChanged', 'C'); });
+    ext.bridge.on('worldChanged', id => b.push(id));
+    ext.emit('worldChanged', 'B');
+    expect(a).toEqual(['B', 'C']);
+    expect(b).toEqual(['B', 'C']);
   });
 });
 

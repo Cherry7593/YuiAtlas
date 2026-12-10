@@ -107,21 +107,28 @@ async function start() {
   const overlay = new ExtOverlay(layers, syncLive);
   // One request in flight per world; notifications during it cause exactly one follow-up fetch, so a
   // slow link under a steady stream of updates still applies results. A world switch supersedes it.
-  let setsSeq = 0, setsBusy: string | null = null, setsAgain = false;
+  // Transient failures (network, 5xx) retry with back-off until the world changes; 404 means no support.
+  let setsSeq = 0, setsBusy: string | null = null, setsAgain = false, setsRetry = 0;
+  let setsTimer: number | undefined;
   const loadMarkerSets = async (id: string) => {
     if (setsBusy === id) { setsAgain = true; return; }
+    clearTimeout(setsTimer);
     const seq = ++setsSeq;
     setsBusy = id; setsAgain = false;
+    let retry = false;
     try {
       const json = await api.markerSets(id);
-      if (seq === setsSeq && !stopped) layers.setServer(id, json);
+      if (seq === setsSeq && !stopped) { layers.setServer(id, json); setsRetry = 0; }
     } catch (err) {
       // Older servers and static hosting have no such route: no extension layers.
-      if (!(err instanceof HttpError && err.status === 404)) console.warn('YuiAtlas', err);
+      if (!(err instanceof HttpError && err.status === 404)) { console.warn('YuiAtlas', err); retry = true; }
     } finally {
       if (seq === setsSeq) {
         setsBusy = null;
-        if (setsAgain && !stopped && world?.id === id) void loadMarkerSets(id);
+        if (!stopped && world?.id === id) {
+          if (setsAgain) void loadMarkerSets(id);
+          else if (retry) setsTimer = window.setTimeout(() => { if (world?.id === id) void loadMarkerSets(id); }, Math.min(30_000, 2000 * 2 ** setsRetry++));
+        }
       }
     }
   };
@@ -158,7 +165,7 @@ async function start() {
     stream?.dispose(); client?.dispose(); stream = undefined; client = undefined;
     world = worlds.find(w => w.id === id) ?? worlds[0];
     hud.worlds(worlds, world?.id ?? '');
-    layers.setWorld(world?.id ?? null);
+    if (layers.setWorld(world?.id ?? null)) setsRetry = 0;
     if (world) void loadMarkerSets(world.id);
     if (!world) { message = EMPTY; notices(); return; }
     message = ''; syncLive(); notices();
@@ -230,7 +237,7 @@ async function start() {
   let timer: number | undefined;
   const stop = () => {
     if (stopped) return;
-    stopped = true; clearPendingUpdate(); cancelAnimationFrame(frame); clearInterval(timer); live.stop();
+    stopped = true; clearPendingUpdate(); clearTimeout(setsTimer); cancelAnimationFrame(frame); clearInterval(timer); live.stop();
     stream?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
   };
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); stop(); hud.notice('error', '图形设备连接中断，正在恢复'); });

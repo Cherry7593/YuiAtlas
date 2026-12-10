@@ -153,7 +153,8 @@ export class ExtOverlay {
     // Off-screen pins are dropped, so the DOM never holds more than MAX_PINS of them.
     for (const [key, pin] of this.pins) if (!shown.has(key)) { pin.el.remove(); this.pins.delete(key); }
     if (this.openPoint) {
-      const pos = project(this.openPoint);
+      // The popup follows its pin: hidden while the POI is culled by distance or off screen.
+      const pos = this.openKey && shown.has(this.openKey) ? project(this.openPoint) : null;
       this.popup.hidden = !pos;
       if (pos) this.popup.style.transform = `translate(${Math.round(pos[0])}px,${Math.round(pos[1])}px) translate(-50%,calc(-100% - 14px))`;
     }

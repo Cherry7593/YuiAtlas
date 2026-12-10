@@ -62,12 +62,17 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
         val sets = HashMap<String, Entry>()
         var version = 0L
         var body: ExtensionBody? = null
+        /** JSON 字符数之和（内存预算） */
+        var chars = 0L
+        /** 同一世界同时只构建一份正文 */
+        val build = Any()
     }
 
     private val lock = Any()
     private val worlds = HashMap<String, World>()
     /** 全局单调版本：世界被删空后重建也不会与旧快照撞号 */
     private var stamp = 0L
+    private var total = 0L
     private var closed = false
 
     private fun touch(w: World) {
@@ -75,19 +80,41 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
         w.body = null
     }
 
+    private fun drop(world: String, w: World, e: Entry) {
+        w.sets.remove(e.id)
+        w.chars -= e.json.length
+        total -= e.json.length
+        if (w.sets.isEmpty()) worlds.remove(world) else touch(w)
+    }
+
     fun put(world: String, setId: String, spec: MarkerSetSpec) {
         ExtensionRules.world(world)
         ExtensionRules.key(setId, "setId")
         require(spec.id == setId) { "set.id must equal setId" }
         val json = encode(spec)
-        synchronized(lock) {
-            check(!closed) { "YuiAtlas is disabled" }
-            val w = worlds.getOrPut(world) { World() }
-            val old = w.sets[setId]
+        while (true) {
+            // 大图层的逐字比较放在锁外；回锁后旧条目已被别人换掉就重来
+            val old = synchronized(lock) {
+                check(!closed) { "YuiAtlas is disabled" }
+                worlds[world]?.sets?.get(setId)
+            }
             if (old?.json == json) return
-            check(old != null || w.sets.size < MAX_SETS_PER_WORLD) { "too many marker sets in $world" }
-            w.sets[setId] = Entry(setId, spec.owner, spec.sorting, json)
-            touch(w)
+            val stored = synchronized(lock) {
+                check(!closed) { "YuiAtlas is disabled" }
+                val w = worlds[world]
+                if (w?.sets?.get(setId) !== old) return@synchronized false
+                val delta = json.length - (old?.json?.length ?: 0).toLong()
+                check(old != null || (w?.sets?.size ?: 0) < MAX_SETS_PER_WORLD) { "too many marker sets in $world" }
+                check((w?.chars ?: 0) + delta <= MAX_WORLD_CHARS) { "marker sets of $world exceed $MAX_WORLD_CHARS characters" }
+                check(total + delta <= MAX_TOTAL_CHARS) { "marker sets exceed $MAX_TOTAL_CHARS characters" }
+                val target = w ?: World().also { worlds[world] = it }
+                target.sets[setId] = Entry(setId, spec.owner, spec.sorting, json)
+                target.chars += delta
+                total += delta
+                touch(target)
+                true
+            }
+            if (stored) break
         }
         changed(world)
     }
@@ -95,8 +122,7 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
     fun remove(world: String, setId: String) {
         synchronized(lock) {
             val w = worlds[world] ?: return
-            w.sets.remove(setId) ?: return
-            if (w.sets.isEmpty()) worlds.remove(world) else touch(w)
+            drop(world, w, w.sets[setId] ?: return)
         }
         changed(world)
     }
@@ -108,10 +134,15 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
             val it = worlds.entries.iterator()
             while (it.hasNext()) {
                 val (world, w) = it.next()
-                if (w.sets.values.removeIf { it.owner == owner }) {
-                    out += world
-                    if (w.sets.isEmpty()) it.remove() else touch(w)
+                val gone = w.sets.values.filter { it.owner == owner }
+                if (gone.isEmpty()) continue
+                out += world
+                for (e in gone) {
+                    w.sets.remove(e.id)
+                    w.chars -= e.json.length
+                    total -= e.json.length
                 }
+                if (w.sets.isEmpty()) it.remove() else touch(w)
             }
             out
         }
@@ -122,21 +153,38 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
     fun close() = synchronized(lock) {
         closed = true
         worlds.clear()
+        total = 0
     }
 
     fun size(world: String): Int = synchronized(lock) { worlds[world]?.sets?.size ?: 0 }
 
     /** `GET /api/v1/worlds/{world}/marker-sets` 的正文：按 (sorting, id) 排序的图层数组 */
     fun body(world: String): ExtensionBody {
-        val (sets, version) = synchronized(lock) {
-            val w = worlds[world] ?: return EMPTY
-            w.body?.let { return it }
-            w.sets.values.toList() to w.version
+        while (true) {
+            val w = synchronized(lock) {
+                val w = worlds[world] ?: return EMPTY
+                w.body?.let { return it }
+                w
+            }
+            // 锁外构建；同一世界的并发未命中排队等第一份结果，不重复拼接整份正文
+            synchronized(w.build) {
+                val snapshot = synchronized(lock) {
+                    if (worlds[world] === w) w.body ?: (w.sets.values.toList() to w.version) else null
+                }
+                when (snapshot) {
+                    null -> Unit // 世界在等待期间被删空或重建：重新取
+                    is ExtensionBody -> return snapshot
+                    else -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val (sets, version) = snapshot as Pair<List<Entry>, Long>
+                        val sorted = sets.sortedWith(compareBy<Entry>({ it.sorting }, { it.id }))
+                        val body = jsonBody(sorted.joinToString(",", "[", "]") { it.json }.toByteArray(UTF_8))
+                        synchronized(lock) { if (w.version == version) w.body = body }
+                        return body
+                    }
+                }
+            }
         }
-        val sorted = sets.sortedWith(compareBy<Entry>({ it.sorting }, { it.id }))
-        val body = jsonBody(sorted.joinToString(",", "[", "]") { it.json }.toByteArray(UTF_8))
-        synchronized(lock) { worlds[world]?.takeIf { it.version == version }?.body = body }
-        return body
     }
 
     private fun encode(spec: MarkerSetSpec): String {
@@ -144,6 +192,7 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
         require(spec.owner.isEmpty() || ExtensionRules.isKey(spec.owner)) { "invalid owner" }
         check(spec.markers.size <= MAX_MARKERS) { "too many markers" }
         var points = 0
+        var estimate = 0L
         val markers = JsonArray(spec.markers.size)
         for ((key, m) in spec.markers) {
             require(key == m.id) { "marker key must equal marker.id: $key" }
@@ -153,6 +202,10 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
                 is PoiMarker -> 1
             }
             check(points <= MAX_POINTS) { "too many points in set ${spec.id}" }
+            // 先按输入估算，超大图层在拼出巨型字符串之前就被拒绝
+            estimate += 256L + m.label.length + (m.detail?.length ?: 0) + ((m as? PoiMarker)?.iconUrl?.length ?: 0) +
+                72L * when (m) { is LineMarker -> m.points.size; is ShapeMarker -> m.polygon.size; is PoiMarker -> 0 }
+            check(estimate <= MAX_SET_CHARS) { "marker set ${spec.id} exceeds $MAX_SET_CHARS characters" }
             markers.add(encode(m))
         }
         return JsonObject().apply {
@@ -163,7 +216,7 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
             addProperty("defaultHidden", spec.defaultHidden)
             addProperty("sorting", spec.sorting)
             add("markers", markers)
-        }.toString()
+        }.toString().also { check(it.length <= MAX_SET_CHARS) { "marker set ${spec.id} exceeds $MAX_SET_CHARS characters" } }
     }
 
     private fun encode(m: MapMarker): JsonObject {
@@ -249,6 +302,10 @@ internal class MarkerSetRegistry(private val changed: (String) -> Unit) {
         const val MAX_POINTS = 200_000
         const val MAX_LABEL = 128
         const val MAX_DETAIL = 4_000
+        /** 单个图层、单个世界、全部世界的序列化 JSON 字符数上限 */
+        const val MAX_SET_CHARS = 8L * 1024 * 1024
+        const val MAX_WORLD_CHARS = 32L * 1024 * 1024
+        const val MAX_TOTAL_CHARS = 64L * 1024 * 1024
         private val EMPTY = jsonBody("[]".toByteArray(UTF_8))
         private fun jsonBody(bytes: ByteArray) = ExtensionBody(bytes, "\"" + HttpEncoding.digestTag(bytes) + "\"", JSON)
     }
@@ -273,7 +330,8 @@ internal class WebExtensionRegistry {
         val type = normalizeType(contentType)
         check(bytes.size <= MAX_ASSET) { "asset larger than $MAX_ASSET bytes" }
         val copy = bytes.copyOf()
-        val asset = ExtensionBody(copy, "\"" + HttpEncoding.digestTag(copy) + "\"", type)
+        // ETag 同时绑定类型：同一字节换了 MIME 也必须让浏览器重新取（304 不带 Content-Type）
+        val asset = ExtensionBody(copy, "\"" + HttpEncoding.digestTag(type.toByteArray(UTF_8) + 0.toByte() + copy) + "\"", type)
         synchronized(lock) {
             check(!closed) { "YuiAtlas is disabled" }
             val map = assets.getOrPut(namespace) { HashMap() }

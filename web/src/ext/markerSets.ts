@@ -109,8 +109,10 @@ export function parseMarker(raw: unknown, base: string): MapMarker | null {
 
 /** A set with its invalid markers dropped, or null when the set itself is malformed. */
 export function parseMarkerSet(raw: unknown, base: string): MarkerSet | null {
-  if (!record(raw) || typeof raw.id !== 'string' || !KEY.test(raw.id) || !text(raw.label, MAX_LABEL)) return null;
-  const list = Array.isArray(raw.markers) ? raw.markers : record(raw.markers) ? Object.values(raw.markers) : null;
+  if (!record(raw) || typeof raw.id !== 'string' || !KEY.test(raw.id) || !text(raw.label, MAX_LABEL) || !raw.label.trim()) return null;
+  // Record form: like the server API, a key must equal its marker id (mismatches are dropped).
+  const list = Array.isArray(raw.markers) ? raw.markers
+    : record(raw.markers) ? Object.entries(raw.markers).filter(([k, m]) => record(m) && m.id === k).map(([, m]) => m) : null;
   if (!list || list.length > MAX_MARKERS) return null;
   const markers: MapMarker[] = [], seen = new Set<string>();
   let points = 0;

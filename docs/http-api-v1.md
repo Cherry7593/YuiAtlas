@@ -551,7 +551,7 @@ ETag: "…"
 {"type": "marker_sets_updated", "world": "world"}
 ```
 
-不带内容，客户端按需重新 `GET /api/v1/worlds/{world}/marker-sets`（带条件请求即可）。服务端把同一世界约 250 ms 内的连续改动合并为一条；只对已启用的世界推送。断线重连后的 `snapshot` 不含图层，客户端应自行重新拉取当前世界。
+不带内容，客户端按需重新 `GET /api/v1/worlds/{world}/marker-sets`（带条件请求即可）；网络错误或 5xx 应退避重试，`404` 表示服务端不支持。服务端把同一世界约 250 ms 内的连续改动合并为一条；只对已启用的世界推送。断线重连后的 `snapshot` 不含图层，客户端应自行重新拉取当前世界。
 
 ### 6.2 保活、慢消费者、必须重连
 
@@ -604,9 +604,9 @@ atlas.putMarkerSet("world", "roads", MarkerSetSpec("roads", "道路", "yuiroad",
 - 方法全部线程安全、不阻塞，可在任意异步或区域线程调用。注册内容只在内存里，`/yuiatlas reload` 不清空，服务器重启后由附属插件重新注册。附属插件停用时应调用 `clearMarkerSetsByOwner(owner)` 与 `unregisterWebExtension(namespace)`。
 - `worldIds()`：当前启用的世界 id；`publicUrl()`：配置的 `web.public-url`（无末尾 `/`），未配置为 `null`。
 - `putMarkerSet(world, setId, set)` 整体替换一个图层（内容不变时不推送）；`removeMarkerSet`；`clearMarkerSetsByOwner(owner)` 清掉所有世界里该 owner 的图层。可以给尚未启用的世界登记图层，但只有启用的世界能通过 HTTP 读到、收到推送。
-- 校验失败抛 `IllegalArgumentException`，超出容量（每世界 256 个图层、每图层 20000 个标记 / 200000 个点、扩展资源单个 4 MiB / 合计 64 MiB）抛 `IllegalStateException`：
+- 校验失败抛 `IllegalArgumentException`，超出容量（每世界 256 个图层、每图层 20000 个标记 / 200000 个点，序列化 JSON 每图层 8 Mi / 每世界 32 Mi / 全部 64 Mi 字符，扩展资源单个 4 MiB / 合计 64 MiB）抛 `IllegalStateException`：
   - `setId`、标记 id、`owner`：1..128 个 ASCII 字母数字或 `_ . : -`，首字符为字母数字；`markers` 的键必须等于标记 id。
-  - `label` 单行、1..128 字符；`detail` 最多 4000 字符，可含换行。网页端一律当纯文本显示。
+  - `label`（图层与标记）单行、非空白、最多 128 字符；`detail` 最多 4000 字符，可含换行。网页端一律当纯文本显示。
   - 颜色只接受 `#RGB`、`#RRGGBB`、`#RRGGBBAA`、`rgba(r, g, b, a)`（r/g/b 为 0..255 整数，a 为 0..1）。
   - `iconUrl` 只接受 `data:image/svg+xml;base64,…`、`data:image/png;base64,…`（最长 64 KiB）或本服务的扩展资源路径 `/api/v1/ext/{namespace}/{path}`；拒绝 `javascript:`、`http(s):`、协议相对地址和其他任何形式。
   - 坐标有限；`0 ≤ minDistance ≤ maxDistance`（`maxDistance` 可为正无穷）；`alpha`、`fillAlpha` 在 0..1；`lineWidth` 在 (0, 64]；折线至少 2 点，多边形至少 3 点；`maxY` 为空或 ≥ `minY`；`iconAnchorX/Y` 在 0..512。
@@ -651,7 +651,7 @@ atlas.putMarkerSet("world", "roads", MarkerSetSpec("roads", "道路", "yuiroad",
 {"scripts": ["/api/v1/ext/yuiroad/search.js"], "styles": ["/api/v1/ext/yuiroad/search.css"]}
 ```
 
-`GET /api/v1/ext/{namespace}/{path…}`：返回注册时的字节，`Content-Type` 为规范化后的注册类型（文本类带 `; charset=utf-8`），强 ETag 为内容摘要，`Cache-Control: no-cache`，`If-Match` 不符 `412`、`If-None-Match` 命中 `304`，不支持 Range。命名空间或任一路径段不合法（含 `.`、`..`、空段、隐藏文件、`\`，不论是否百分号编码）以及未注册的资源一律 `404`；这些路由只查内存注册表，从不访问文件系统。
+`GET /api/v1/ext/{namespace}/{path…}`：返回注册时的字节，`Content-Type` 为规范化后的注册类型（文本类带 `; charset=utf-8`），强 ETag 为类型与内容的摘要（同一字节改注册成别的类型 ETag 也会变），`Cache-Control: no-cache`，`If-Match` 不符 `412`、`If-None-Match` 命中 `304`，不支持 Range。命名空间或任一路径段不合法（含 `.`、`..`、空段、隐藏文件、`\`，不论是否百分号编码）以及未注册的资源一律 `404`；这些路由只查内存注册表，从不访问文件系统。
 
 地图页在 `window.yuiAtlas` 就绪后请求清单（`404`、非 JSON 或网络错误时静默跳过，例如纯静态托管），只接受 `/api/v1/ext/` 前缀且解析后与页面同源的条目，相对页面基址解析（兼容子路径反向代理），先插入样式再按顺序插入脚本（经典脚本、`async = false`），同一地址每页只插入一次。
 
@@ -667,7 +667,7 @@ atlas.putMarkerSet("world", "roads", MarkerSetSpec("roads", "道路", "yuiroad",
 | `selectWorld(worldId)` | 切换到已知世界，未知 id 忽略 |
 | `project(x, y, z): [number, number] \| null` | 世界坐标 → 视口 CSS 像素，不在画面内为 `null` |
 | `addClientLayer(id, spec)` / `removeClientLayer(id)` | 纯前端图层：`spec` 与 9.2 的图层结构相同（`id` 取参数，`markers` 可为数组或按 id 的对象，可选 `world` 限定世界），校验规则同服务端，非法标记被丢弃；绝不被 `marker_sets_updated` 覆盖 |
-| `on(event, listener): () => void` | 事件：`ready`（参数为桥接对象；晚订阅也会异步收到一次）、`worldChanged`（新世界 id）、`cameraMove`（同 `getCamera()`，相机变化的帧才发）。返回取消订阅函数；监听器抛错只记日志 |
+| `on(event, listener): () => void` | 事件：`ready`（参数为桥接对象；晚订阅也会异步收到一次）、`worldChanged`（新世界 id，在相机与数据已切到新世界后发出）、`cameraMove`（同 `getCamera()`，相机变化的帧才发）。监听器里再触发的事件排在当前事件之后，所有监听器看到的顺序一致。返回取消订阅函数；监听器抛错只记日志 |
 | `getOverlayRoot(): HTMLElement` | 铺满地图视口、自身不拦截指针的容器，挂扩展按钮与浮层；其直接子元素可接收点击 |
 
 侧边栏「图层」在存在可开关（`toggleable`）图层时多出对应开关，没有时不显示；开关状态在图层刷新与切换世界后保留。兴趣点点击弹出纯文本详情（`textContent`），折线与多边形画在地图上方的高 DPI 二维画布上，按距离裁切。

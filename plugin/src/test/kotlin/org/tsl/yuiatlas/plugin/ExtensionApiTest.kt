@@ -109,6 +109,15 @@ class ExtensionApiTest {
         assertFailsWith<IllegalStateException> {
             reg.put("other", "long", set("long", markers = arrayOf(LineMarker("l", "L", null, pts, "#fff"))))
         }
+        // 序列化字节预算：合法但巨大的内联图标在拼出整串之前就被拒绝，世界总量也有上限
+        val icon = "data:image/png;base64," + "A".repeat(60 * 1024)
+        val heavy = (0 until 200).map { poi("h$it", icon = icon) }.toTypedArray()
+        assertFailsWith<IllegalStateException> { reg.put("third", "heavy", set("heavy", markers = heavy)) }
+        val chunk = (0 until 110).map { poi("c$it", icon = icon) }.toTypedArray()
+        repeat(4) { reg.put("fourth", "c$it", set("c$it", markers = chunk)) }
+        assertFailsWith<IllegalStateException> { reg.put("fourth", "c4", set("c4", markers = chunk)) }
+        reg.remove("fourth", "c0")
+        reg.put("fourth", "c4", set("c4", markers = chunk))
         reg.close()
         assertFailsWith<IllegalStateException> { reg.put("world", "s0", set("s0", sorting = 9)) }
         assertEquals(0, reg.size("world"))
@@ -207,6 +216,11 @@ class ExtensionApiTest {
         assertEquals(WebExtensionRegistry.JS, web.asset("road", "js/main.js")!!.contentType)
         assertNull(web.asset("road", "../road/js/main.js"))
 
+        // 同一字节换了类型，ETag 也必须变（304 不带 Content-Type）
+        val before = web.asset("road", "js/main.js")!!.etag
+        web.putAsset("road", "js/main.js", "text/plain", js)
+        assertTrue(before != web.asset("road", "js/main.js")!!.etag)
+        assertFalse("/api/v1/ext/road/js/main.js" in web.manifest(), "a non-script asset is no longer listed as a script")
         web.unregister("road")
         assertNull(web.asset("road", "js/main.js"))
         val after = JsonParser.parseString(web.manifest()).asJsonObject

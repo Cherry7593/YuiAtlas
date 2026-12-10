@@ -53,6 +53,10 @@ export function cameraState(camera: Camera): CameraState {
 export function createBridge(host: BridgeHost): { bridge: YuiAtlasBridge; emit(event: BridgeEvent, ...args: unknown[]): void; listening(event: BridgeEvent): boolean } {
   const listeners = new Map<BridgeEvent, Set<(...args: any[]) => void>>(EVENTS.map(e => [e, new Set()]));
   let ready = false;
+  // Events emitted from inside a listener (e.g. selectWorld in worldChanged) are queued, so every
+  // listener sees every event in the same order.
+  const queue: [BridgeEvent, unknown[]][] = [];
+  let dispatching = false;
   const call = (fn: (...args: any[]) => void, args: unknown[]) => {
     try { fn(...args); } catch (err) { console.error('YuiAtlas extension listener failed', err); }
   };
@@ -87,7 +91,14 @@ export function createBridge(host: BridgeHost): { bridge: YuiAtlasBridge; emit(e
     bridge,
     emit(event, ...args) {
       if (event === 'ready') { if (ready) return; ready = true; args = [bridge]; }
-      for (const fn of [...listeners.get(event)!]) call(fn, args);
+      queue.push([event, args]);
+      if (dispatching) return;
+      dispatching = true;
+      try {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+          for (const fn of [...listeners.get(next[0])!]) call(fn, next[1]);
+        }
+      } finally { dispatching = false; }
     },
     listening: event => listeners.get(event)!.size > 0,
   };
