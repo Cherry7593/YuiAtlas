@@ -17,13 +17,14 @@ export function atmosphere(time: number, dimension: string, raining: boolean) {
   const dusk = (1 - smoothstep(0, 0.35, Math.abs(h))) * 0.72;
   horizon = mix(horizon, [0.93, 0.55, 0.38], dusk);
   let zenith = mix([0.015, 0.023, 0.062], [0.37, 0.62, 0.96], day);
-  let ambient = mix([0.19, 0.22, 0.34], [0.65, 0.68, 0.73], day);
-  const sunScale = smoothstep(-0.02, 0.18, h) * (raining ? 0.16 : 0.57);
-  const direct: Vec3 = [sunScale, sunScale * (1 - dusk * 0.4), sunScale * (0.93 - dusk * 0.64)];
+  // Cool sky-tinted ambient + warm sunlight create crisp, readable shadows closer to modern shader packs.
+  let ambient = mix([0.25, 0.3, 0.44], [0.56, 0.65, 0.79], day);
+  const sunScale = smoothstep(-0.02, 0.18, h) * (raining ? 0.18 : 0.64);
+  const direct: Vec3 = [sunScale * 1.02, sunScale * (0.95 - dusk * 0.35), sunScale * (0.82 - dusk * 0.56)];
   if (raining) {
     horizon = mix(horizon, mix([0.08, 0.09, 0.11], [0.54, 0.6, 0.65], day), 0.82);
     zenith = mix(zenith, mix([0.04, 0.05, 0.07], [0.39, 0.45, 0.5], day), 0.85);
-    ambient = [ambient[0] * 0.74, ambient[1] * 0.76, ambient[2] * 0.8];
+    ambient = [ambient[0] * 0.82, ambient[1] * 0.84, ambient[2] * 0.86];
   }
   if (skyless) {
     horizon = nether ? [0.34, 0.09, 0.06] : [0.14, 0.105, 0.19];

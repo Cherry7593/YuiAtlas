@@ -112,7 +112,10 @@ in vec3 vRel;
 in vec4 vShadowPos;
 out vec4 outColor;
 
-float lightCurve(float l) { return l / (4.0 - 3.0 * l); }
+float lightCurve(float l) {
+  float x = l / (3.2 - 2.2 * l);
+  return mix(x, l, 0.38);
+}
 
 bool detailAt(vec2 p) {
   vec2 c = floor(p / 64.0);
@@ -141,9 +144,10 @@ float shadowFactor(vec3 n) {
   float ndl = max(dot(n, uSunDir), 0.0);
   float bias = 0.00006 + 0.00018 * (1.0 - ndl);
   float s = 0.0;
+  float spread = uShadowTexel * 1.25;
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
-      s += texture(uShadow, vec3(p.xy + vec2(float(x), float(y)) * uShadowTexel, p.z - bias));
+      s += texture(uShadow, vec3(p.xy + vec2(float(x), float(y)) * spread, p.z - bias));
     }
   }
   s /= 9.0;
@@ -188,22 +192,32 @@ void main() {
   float blk = lightCurve(vLight.y);
   float ndl = (dir == 7) ? 0.6 : max(dot(n, uSunDir), 0.0);
   float sh = ndl > 0.0 ? shadowFactor(n) : 0.0;
-  // sky contribution: hemisphere ambient + direct sun gated by sky exposure and shadow map
-  vec3 skyLight = sky * (uAmbient * shade + uSunColor * ndl * sh * smoothstep(0.35, 0.9, vLight.x + uSkyless));
+  // Hemisphere fill: cool sky bounce on top faces, subtle warm ground bounce on sides/undersides.
+  vec3 hemiTint = mix(vec3(1.03, 0.99, 0.94), vec3(0.95, 1.0, 1.06), n.y * 0.5 + 0.5);
+  float dirShade = mix(0.68, 1.0, shade);
+  vec3 amb = uAmbient * hemiTint * dirShade;
+  vec3 sunDirect = uSunColor * ndl * sh * smoothstep(0.3, 0.88, vLight.x + uSkyless);
+  // Keep deep/overhang shadows readable like in-game brightness + shader bounce, never crushed pure black.
+  vec3 shadowFloor = max(amb * 0.46, vec3(0.14, 0.16, 0.21));
+  vec3 skyLight = max(sky * amb, shadowFloor) + sky * sunDirect;
   // Torches / lamps / windows: warm, slightly boosted so lit buildings read clearly at night.
-  vec3 blockLight = blk * uBlockColor * (0.62 + 0.38 * shade) * 1.18;
-  vec3 lighting = skyLight + blockLight * (1.0 - 0.55 * clamp(length(skyLight), 0.0, 1.0));
-  vec3 color = albedo * max(lighting, vec3(0.055, 0.06, 0.075)) * ao;
+  vec3 blockLight = blk * uBlockColor * (0.68 + 0.32 * shade) * 1.15;
+  vec3 lighting = skyLight + blockLight * (1.0 - 0.5 * clamp(length(skyLight) * 0.65, 0.0, 1.0));
+  float softAo = mix(1.0, ao, 0.62);
+  vec3 color = albedo * lighting * softAo;
   if ((flags & 32) != 0 || vEmission > 0.0) color = max(color, albedo * max(vEmission, 0.85));
+  // Gentle highlight roll-off so sunlit snow/white blocks stay crisp without washing out.
+  color = color / (1.0 + max(color - vec3(0.85), vec3(0.0)) * 0.38);
 
   float alpha = tex.a;
   if (uPass == 2 && water) {
-    alpha = mix(0.62, 0.88, clamp(tex.a, 0.0, 1.0));
-    // subtle fresnel toward grazing angles
+    alpha = mix(0.50, 0.78, clamp(tex.a, 0.0, 1.0));
+    // subtle fresnel sky reflection (keeps a gentle sky sheen even in shaded water under bridges/stadiums)
     vec3 v = normalize(-vRel);
     float fres = pow(1.0 - max(dot(v, n), 0.0), 3.0);
-    color = mix(color, uFogColor * sky, fres * 0.35);
-    alpha = mix(alpha, 0.95, fres);
+    vec3 refl = mix(uAmbient * 0.55, uFogColor, sky);
+    color = mix(color, refl, fres * 0.38);
+    alpha = mix(alpha, 0.92, fres);
   }
 
   float dist = length(vRel);
