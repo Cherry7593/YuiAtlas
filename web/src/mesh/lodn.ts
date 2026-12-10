@@ -113,6 +113,9 @@ function meshCells(
   let hLo = Infinity, hHi = -Infinity;
   for (let i = 0; i < w * w; i++) if (!styles[i]!.empty) { hLo = Math.min(hLo, styles[i]!.top); hHi = Math.max(hHi, styles[i]!.top); }
   const skirt = step * 2 + 6;
+  // Cap neighbour drop skirts so high-altitude floating builds (e.g. Y=500 aircraft) do not extrude
+  // solid pillars all the way down to sea level in far-field LOD meshes.
+  const maxDrop = Math.max(skirt, 48);
   writer.yBase = yBaseFor(hLo - skirt, hHi);
   let minY = Infinity;
   let maxY = -Infinity;
@@ -171,7 +174,7 @@ function meshCells(
         else {
           const nt = styles[nz * w + nx]!.top;
           if (nt >= top) continue;
-          bottom = nt;
+          bottom = Math.max(nt, top - maxDrop);
         }
         if (bottom < minY) minY = bottom;
         const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;

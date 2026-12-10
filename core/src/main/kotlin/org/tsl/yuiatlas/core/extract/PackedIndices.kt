@@ -110,6 +110,9 @@ class NibbleArray private constructor(private val bytes: ByteArray?, private val
 
     val isConstant: Boolean get() = bytes == null
 
+    /** O(1) check because uniform zero arrays collapse to [CONSTANTS][0] in [of]. */
+    val hasNonZero: Boolean get() = bytes != null || constant != 0
+
     companion object {
         const val BYTES = 2048
 

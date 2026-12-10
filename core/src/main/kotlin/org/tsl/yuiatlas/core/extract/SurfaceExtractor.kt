@@ -88,28 +88,68 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         }
 
         /**
-         * Finds the top of the real ground/seabed rather than a thin floating platform, bridge, roof, or
-         * hollow building. A column counts as solid ground once at least [SOLID_GROUND_THICKNESS]
-         * consecutive opaque blocks lie below it (blocks below `minY` count as opaque in Overworld).
+         * Finds the top of the real ground/seabed rather than a floating platform, bridge, roof, or
+         * high-altitude build (even one thicker than [SOLID_GROUND_THICKNESS], e.g. a large aircraft or
+         * floating island at Y=500).
+         *
+         * A thick solid span (`>= SOLID_GROUND_THICKNESS`) anchors the Overworld cave-culling floor unless
+         * an open space lies directly beneath it:
+         * - any non-opaque void underneath carrying recorded sky light (`> 0`), or
+         * - an above-sea-level void (`gapTop >= SEA_LEVEL`) that either hits water (ocean/lake below a
+         *   floating structure) or spans at least [OPEN_SKY_GAP] blocks of open air.
+         *
+         * Closed mountain caves (`skyLight == 0`, no water, height < [OPEN_SKY_GAP]) and deep underground
+         * caverns (`gapTop < SEA_LEVEL`, `skyLight == 0`) stop the scan at the real terrain surface above,
+         * keeping mountain and cave storage overhead near zero.
          */
         private fun opaqueFloor(v: ChunkView, lx: Int, lz: Int, top: Int): Int {
             var y = top
-            var runTop = NO_FLOOR
-            var run = 0
             while (y >= v.minY) {
-                if (run == 0 && v.sectionAllAir(y shr 4)) {
-                    y = (y shr 4 shl 4) - 1
-                    continue
+                while (y >= v.minY) {
+                    if (v.sectionAllAir(y shr 4)) {
+                        y = (y shr 4 shl 4) - 1
+                        continue
+                    }
+                    if (v.flags(lx, y, lz) and OPAQUE != 0) break
+                    y--
                 }
-                if (v.flags(lx, y, lz) and OPAQUE != 0) {
-                    if (run == 0) runTop = y
-                    if (++run >= SOLID_GROUND_THICKNESS) return runTop
-                } else {
-                    run = 0
+                if (y < v.minY) return v.minY - 1
+
+                val segTop = y
+                var run = 0
+                while (y >= v.minY && v.flags(lx, y, lz) and OPAQUE != 0) {
+                    run++
+                    y--
                 }
-                y--
+                if (y < v.minY) return segTop
+                if (run < SOLID_GROUND_THICKNESS) continue
+
+                val gapTop = y
+                var gap = 0
+                var hasWater = false
+                var hasSky = false
+                while (y >= v.minY) {
+                    if (v.sectionAllAir(y shr 4)) {
+                        val nextY = (y shr 4 shl 4) - 1
+                        val lo = maxOf(nextY + 1, v.minY)
+                        gap += y - lo + 1
+                        if (!hasSky && ((v.recordedSkyLight(lx, y, lz) ?: 0) > 0 || (v.recordedSkyLight(lx, lo, lz) ?: 0) > 0)) {
+                            hasSky = true
+                        }
+                        y = nextY
+                        continue
+                    }
+                    val f = v.flags(lx, y, lz)
+                    if (f and OPAQUE != 0) break
+                    gap++
+                    if (f and WATER != 0) hasWater = true
+                    if (!hasSky && (v.recordedSkyLight(lx, y, lz) ?: 0) > 0) hasSky = true
+                    y--
+                }
+                val openBeneath = hasSky || (gapTop >= SEA_LEVEL && (hasWater || gap >= OPEN_SKY_GAP))
+                if (!openBeneath) return segTop
             }
-            return if (run > 0) runTop else v.minY - 1
+            return v.minY - 1
         }
 
         /** Culling view: the per-dimension top cut applies, below-world counts as opaque. */
@@ -132,6 +172,10 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 yLo = minOf(yLo, maxOf(threshold[c], v.minY))
             }
             if (yHi == NONE) return
+            // Extend downward to any lower section with recorded sky light (e.g. deep open-air quarries/ravines).
+            val minSy = yLo shr 4
+            val skyMinSy = lowestSkySection(lcx, lcz, minSy, v.minY shr 4)
+            if (skyMinSy < minSy) yLo = maxOf(skyMinSy shl 4, v.minY)
             val positions = IntArray(4096)
             val lights = ByteArray(4096)
             for (sy in (yLo shr 4)..(yHi shr 4)) {
@@ -140,10 +184,12 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                     val y = (sy shl 4) + ly
                     for (lz in 0 until 16) for (lx in 0 until 16) {
                         val c = col(lcx * 16 + lx, lcz * 16 + lz)
-                        if (y > top[c] || y < threshold[c]) continue
+                        if (y > top[c]) continue
                         val f = v.flags(lx, y, lz)
                         if (f and AIR != 0) continue
+                        val belowThreshold = y < threshold[c]
                         if (!exposed(c, y, f)) continue
+                        if (belowThreshold && !hasRecordedSky(c, y, f)) continue
                         positions[states.size] = ChunkSection.blockIndex(lx, ly, lz)
                         lights[states.size] = light(c, y)
                         states.add(v.state(lx, y, lz))
@@ -176,6 +222,45 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private fun visible(neighbour: Int, self: Int): Boolean {
             if (neighbour and OPAQUE != 0) return false
             return self != neighbour || (self != WATER && self != LAVA)
+        }
+
+        /** Lowest section Y (clamped to [floorSy]) with recorded non-zero sky light in this chunk or its 4 neighbours. */
+        private fun lowestSkySection(lcx: Int, lcz: Int, curMinSy: Int, floorSy: Int): Int {
+            var best = curMinSy
+            val cx = lcx + 1
+            val cz = lcz + 1
+            for (idx in intArrayOf(cz * RING + cx, cz * RING + cx - 1, cz * RING + cx + 1, (cz - 1) * RING + cx, (cz + 1) * RING + cx)) {
+                val nb = views[idx] ?: continue
+                for (sec in nb.chunk.sections) {
+                    if (sec.y >= best) break
+                    if (sec.skyLight?.hasNonZero == true) {
+                        // A block directly below a lit section (sec.y - 1) can see that sky light through its top face.
+                        best = minOf(best, maxOf(sec.y - 1, floorSy))
+                        break
+                    }
+                }
+            }
+            return best
+        }
+
+        /** True when this block or any visible non-opaque neighbour carries recorded sky light (> 0). */
+        private fun hasRecordedSky(c: Int, y: Int, self: Int): Boolean {
+            if (self and OPAQUE == 0 && recordedSkyAt(c, y) > 0) return true
+            return skyExposedTo(c, y + 1, self) || skyExposedTo(c, y - 1, self) ||
+                skyExposedTo(c - 1, y, self) || skyExposedTo(c + 1, y, self) ||
+                skyExposedTo(c - G, y, self) || skyExposedTo(c + G, y, self)
+        }
+
+        private fun skyExposedTo(c: Int, y: Int, self: Int): Boolean {
+            if (missing[c]) return false
+            val nf = effectiveFlags(c, y)
+            if (!visible(nf, self)) return false
+            return recordedSkyAt(c, y) > 0
+        }
+
+        private fun recordedSkyAt(c: Int, y: Int): Int {
+            val v = view(c) ?: return 0
+            return v.recordedSkyLight(lx(c), y, lz(c)) ?: 0
         }
 
         /** Packed `(sky << 4) | block` of the voxel itself. */
@@ -267,6 +352,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             }
 
             fun biome(lx: Int, y: Int, lz: Int): String = chunk.biome(lx, y, lz) ?: BlockStates.DEFAULT_BIOME
+            fun recordedSkyLight(lx: Int, y: Int, lz: Int): Int? = chunk.skyLight(lx, y, lz)
             fun skyLight(lx: Int, y: Int, lz: Int): Int = chunk.skyLight(lx, y, lz) ?: defaultSky
             fun blockLight(lx: Int, y: Int, lz: Int): Int = chunk.blockLight(lx, y, lz)
         }
@@ -287,5 +373,9 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private const val NO_FLOOR = Int.MIN_VALUE / 4
         /** Minimum consecutive opaque blocks required to anchor the Overworld cave-culling floor. */
         private const val SOLID_GROUND_THICKNESS = 16
+        /** Above-sea-level air gap that identifies a thick floating build rather than a closed mountain cave. */
+        private const val OPEN_SKY_GAP = 32
+        /** Vanilla Overworld sea level: closed deep caverns below this stay culled regardless of height. */
+        private const val SEA_LEVEL = 62
     }
 }

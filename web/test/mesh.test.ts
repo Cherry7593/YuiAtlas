@@ -284,4 +284,12 @@ describe('LOD1–4 grid mesh', () => {
     for (const v of lava!) expect(v).toMatchObject({ tex: res.fluids.lavaStill, block: 255, emission: 255, flags: FLAG_OPAQUE | FLAG_TILE | FLAG_EMISSIVE | Dir.UP });
     expect(readQuads(m.translucent)).toEqual([]);
   });
+
+  it('caps far-field neighbour skirts so high-altitude builds do not extrude pillars to ground', () => {
+    const { pal, res } = resources();
+    const g = grid(4, [{ x: 0, z: 0, state: STONE, y: 500 }, { x: 1, z: 0, state: WATER, y: 62 }]);
+    const m = meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 });
+    const wall = atDir(readQuads(m.solid), Dir.EAST).find((q) => span(q, 0)[0] === 16)!;
+    expect(span(wall, 1)).toEqual([501 - 48, 501]);
+  });
 });

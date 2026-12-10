@@ -266,6 +266,65 @@ class SurfaceExtractorTest {
         )
     }
 
+    @Test
+    fun `thick high-altitude floating build keeps ground and ocean beneath while mountain and deep caves stay culled`() {
+        // 30-block-thick solid aircraft at Y=471..500 above Y=62 sea / Y=55 seabed (with a 40-block deep cavern at Y=-40..-1),
+        // alongside a solid mountain at Y=200 with a closed 15-block cave at Y=80..94.
+        val zeroSky = NibbleArray.constant(0)
+        val chunks = world(ringRange(0), ringRange(0), -3..31, skyLight = zeroSky) { x, y, z ->
+            when {
+                // Thick solid floating aircraft in x 10..26, z 10..26, y 471..500 (30 blocks thick!)
+                x in 10..26 && z in 10..26 && y in 471..500 -> stone
+                // Solid mountain in x 38..56, z 38..56 up to Y=200 with a closed cave at Y=80..94 (15 blocks high)
+                x in 38..56 && z in 38..56 && y <= 200 -> if (x in 42..52 && z in 42..52 && y in 80..94) air else stone
+                // Deep 40-block cavern under the seabed (gapTop = -1 < SEA_LEVEL, skyLight = 0)
+                x in 14..22 && z in 14..22 && y in -40..-1 -> air
+                y in 56..62 -> water
+                y <= 55 -> stone
+                else -> air
+            }
+        }
+        val b = blocks(SurfaceExtractor().extract(0, 0, chunks))
+        val underAircraft = b.filter { it.x == 18 && it.z == 18 }.map { it.y to it.state }.toSet()
+        assertEquals(
+            setOf(500 to stone, 471 to stone, 62 to water, 55 to stone),
+            underAircraft,
+            "30-block-thick aircraft at Y=500 keeps ocean surface and seabed beneath, while deep -40..-1 cavern stays hidden",
+        )
+        val mountainCave = b.filter { it.x == 47 && it.z == 47 && it.y in 79..95 }
+        assertTrue(mountainCave.isEmpty(), "closed mountain cave inside solid Y=200 mountain stays culled (0 extra overhead)")
+    }
+
+    @Test
+    fun `sky-lit blocks below the depth threshold are always preserved`() {
+        // Closed deep cavity at Y=10..15 with real sky light > 0 inside (e.g. sunlit ravine/quarry opening)
+        val rawSky = ByteArray(NibbleArray.BYTES)
+        for (ly in 0 until 16) for (lz in 0 until 16) for (lx in 0 until 16) {
+            val idx = ChunkSection.blockIndex(lx, ly, lz)
+            // Give sky light = 6 to the entire section y=0..15
+            rawSky[idx shr 1] = 0x66.toByte()
+        }
+        val litSky = NibbleArray.of(rawSky)!!
+        val chunks = LinkedHashMap<Pair<Int, Int>, ChunkData>()
+        for (cz in ringRange(0)) for (cx in ringRange(0)) {
+            val secs = (0..4).map { sy ->
+                ChunkSection.of(sy, skyLight = if (sy == 0) litSky else NibbleArray.constant(0)) { lx, ly, lz ->
+                    val wx = cx * 16 + lx
+                    val wy = sy * 16 + ly
+                    val wz = cz * 16 + lz
+                    when {
+                        wy > 63 -> air
+                        wx in 10..20 && wz in 10..20 && wy in 10..15 -> air
+                        else -> stone
+                    }
+                }
+            }
+            chunks[cx to cz] = ChunkData(cx, cz, secs, status = "minecraft:full")
+        }
+        val b = blocks(SurfaceExtractor().extract(0, 0, chunks))
+        assertTrue(b.any { it.x == 15 && it.z == 15 && it.y == 9 }, "sky-lit floor below threshold is kept")
+    }
+
     // ---- config / culling / light ----------------------------------------------------------------
 
     @Test
