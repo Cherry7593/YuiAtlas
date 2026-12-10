@@ -265,7 +265,7 @@ const BORDER = { '0:0': [[63, 0]] as Coord[], '1:0': [[64, 0]] as Coord[] };
 const borderCamera = () => topCamera(64 * 64, 32);
 
 describe('sharded WorldStream: lazy shard planning', () => {
-  it('asks for the near-eye detail circle first and the macro circle around the focus, macro only from high above', () => {
+  it('asks for the focus-centred detail circle first and the macro circle around the focus, macro only from high above', () => {
     const s = setup({}, { macro: true });
     const camera = new Camera();
     camera.jumpTo([512, 64, 512], 120);
@@ -275,8 +275,8 @@ describe('sharded WorldStream: lazy shard planning', () => {
     const near = s.client.views.at(-1)!;
     expect(near.now).toBe(5);
     expect(near.views).toHaveLength(2);
-    expect(near.views[0]!.x).toBeCloseTo(eye[0]);
-    expect(near.views[0]!.z).toBeCloseTo(eye[2]);
+    expect(near.views[0]!.x).toBeCloseTo(512);
+    expect(near.views[0]!.z).toBeCloseTo(512);
     expect(near.views[0]!.radius).toBeCloseTo(Math.sqrt(reach * reach - h * h));
     expect(near.views[1]).toEqual({ x: 512, z: 512, radius: Math.min(MACRO_MAX_RADIUS, MACRO_VIEW_DISTANCE + 2 * h) * (1 + RADIUS_HYSTERESIS) });
     camera.jumpTo([512, 64, 512], 6000);

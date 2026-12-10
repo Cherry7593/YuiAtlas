@@ -560,4 +560,24 @@ describe('dual-layer WorldStream', () => {
     expect(s.stream.macroCount).toBeGreaterThan(0);
     expect(s.errors).toEqual([]);
   });
+
+  it('tilted orbit view prioritizes LOD0 detail at the screen-centre focus over areas under/behind the eye', async () => {
+    const s = setup(world(-12, 12));
+    const camera = new Camera();
+    // Matches real tilted view: height ~300, distance 522, focus at (168, 65, -17) -> eye ~427 blocks away.
+    camera.jumpTo([168, 65, -17], 522);
+    camera.yaw = 0;
+    camera.pitch = -Math.asin(300 / 522);
+    await settle(s, camera, 0);
+    // Focus superchunk (2, -1) must receive LOD0 detail instead of losing the cap to chunks near/behind the eye.
+    const detailMeshes = [...s.renderer.meshes.entries()].filter(([k]) => !k.startsWith('m:')).map(([, m]) => m);
+    const focusMesh = detailMeshes.find(m => m.scX === 2 && m.scZ === -1);
+    expect(focusMesh).toBeDefined();
+    expect(focusMesh!.lod).toBe(0);
+    // A superchunk strictly behind the camera eye must not consume any detail slot.
+    const eye = camera.eye(), fwd = camera.forward();
+    const behindScX = Math.floor((eye[0] - fwd[0] * 250) / 64);
+    const behindScZ = Math.floor((eye[2] - fwd[2] * 250) / 64);
+    expect(detailMeshes.some(m => m.scX === behindScX && m.scZ === behindScZ)).toBe(false);
+  });
 });

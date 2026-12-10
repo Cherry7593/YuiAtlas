@@ -712,6 +712,13 @@ export class WorldStream {
     const height = Math.max(0, eye[1] - refY);
     const fl = Math.hypot(fwd[0], fwd[2]);
     const cx = focus[0], cz = focus[2];
+    const isFly = camera.mode === 'fly';
+    // Anchor the detail circle on what the user is looking at (the screen-centre focus in orbit/top-down,
+    // or just ahead of the lens in fly mode) rather than directly beneath the eye behind the view.
+    const dcx = isFly ? eye[0] + (fl > 1e-6 ? (fwd[0] / fl) * Math.min(height, 128) : 0) : cx;
+    const dcz = isFly ? eye[2] + (fl > 1e-6 ? (fwd[2] / fl) * Math.min(height, 128) : 0) : cz;
+    const focusDist = isFly ? height : Math.hypot(eye[0] - cx, height, eye[2] - cz);
+    const detailBase = isFly ? height : Math.max(height, focusDist * 0.55);
     const prev = this.wants;
     const wants = new Map<string, Want>();
     /** Distance discounted for squares straight ahead of the camera. */
@@ -724,25 +731,31 @@ export class WorldStream {
     };
     const macro = this.macroActive;
     // Lazy shards first: synchronous shard changes (e.g. evictions) then land in the indexes read below.
-    if (this.client.sharded) this.requestShards(eye, cx, cz, height, macro, now);
+    if (this.client.sharded) this.requestShards(dcx, dcz, cx, cz, height, detailBase, macro, now);
     if (macro) {
-      // Detail only where the eye is close: LOD0 / LOD1 superchunks, capped, nearest-ahead first.
+      // Detail centred on the viewed focus: LOD0 / LOD1 superchunks, capped, centre-outward first.
       const bands = this.detailRanges.length;
       const reach = this.detailRanges[bands - 1]! * (1 + LOD_HYSTERESIS);
       const near: Want[] = [];
-      if (height < reach) {
-        const hr = Math.sqrt(reach * reach - height * height);
+      if (detailBase < reach) {
+        const hr = Math.sqrt(reach * reach - detailBase * detailBase);
+        const fx = fl > 0.2 ? fwd[0] / fl : 0, fz = fl > 0.2 ? fwd[2] / fl : 0;
         this.index!.forEach(
-          Math.floor((eye[0] - hr) / SUPER_CHUNK), Math.floor((eye[0] + hr) / SUPER_CHUNK),
-          Math.floor((eye[2] - hr) / SUPER_CHUNK), Math.floor((eye[2] + hr) / SUPER_CHUNK),
+          Math.floor((dcx - hr) / SUPER_CHUNK), Math.floor((dcx + hr) / SUPER_CHUNK),
+          Math.floor((dcz - hr) / SUPER_CHUNK), Math.floor((dcz + hr) / SUPER_CHUNK),
           (scX, scZ) => {
+            // Skip superchunks strictly behind the camera in tilted views so off-screen areas never steal detail slots.
+            if (fl > 0.2) {
+              const ahead = (scX * SUPER_CHUNK + SUPER_CHUNK / 2 - eye[0]) * fx + (scZ * SUPER_CHUNK + SUPER_CHUNK / 2 - eye[2]) * fz;
+              if (ahead < -SUPER_CHUNK) return;
+            }
             const coord = coordKey(scX, scZ);
             const was = prev.get(coord);
             const resident = this.residents.get(coord);
-            const d = superChunkDistance(eye[0], eye[2], height, scX, scZ);
+            const d = superChunkDistance(dcx, dcz, detailBase, scX, scZ);
             const lod = pickLod(d, was?.lod ?? (resident && resident.lod < bands ? resident.lod : undefined), this.detailRanges);
             if (lod >= bands) return;
-            near.push({ coord, scX, scZ, lod, priority: priorityOf(scX * SUPER_CHUNK, scZ * SUPER_CHUNK, SUPER_CHUNK, d) });
+            near.push({ coord, scX, scZ, lod, priority: d });
           },
         );
       }
@@ -802,14 +815,16 @@ export class WorldStream {
   }
 
   /**
-   * Tells a lazy sharded client which areas to keep loaded: the detail circle around the eye (near view, first)
+   * Tells a lazy sharded client which areas to keep loaded: the detail circle around the viewed focus (first)
    * and the macro circle around the focus (or the fallback candidate circle).
    */
-  private requestShards(eye: readonly number[], cx: number, cz: number, height: number, macro: boolean, now: number): void {
+  private requestShards(
+    dcx: number, dcz: number, cx: number, cz: number, height: number, detailBase: number, macro: boolean, now: number,
+  ): void {
     const views: ShardView[] = [];
     if (macro) {
       const reach = this.detailRanges[this.detailRanges.length - 1]! * (1 + LOD_HYSTERESIS);
-      if (height < reach) views.push({ x: eye[0]!, z: eye[2]!, radius: Math.sqrt(reach * reach - height * height) });
+      if (detailBase < reach) views.push({ x: dcx, z: dcz, radius: Math.sqrt(reach * reach - detailBase * detailBase) });
       views.push({ x: cx, z: cz, radius: Math.min(this.macroMaxRadius, this.macroViewDistance + 2 * height) * (1 + RADIUS_HYSTERESIS) });
     } else {
       views.push({ x: cx, z: cz, radius: Math.min(this.maxRadius, this.viewDistance + height) * (1 + RADIUS_HYSTERESIS) });
