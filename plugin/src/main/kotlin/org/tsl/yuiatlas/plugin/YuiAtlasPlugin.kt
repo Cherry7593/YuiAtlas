@@ -18,7 +18,6 @@ class YuiAtlasPlugin : JavaPlugin() {
             worlds = { this.host?.active?.worlds?.worlds?.keys ?: emptySet() },
             url = { this.host?.active?.config?.web?.publicUrl },
         ).also { this.extensions = it }
-        AtlasServices.register(server.servicesManager, this, extensions)
         val host = PaperRuntimeHost(this, extensions).also { this.host = it }
         val commands = PaperCommands(this, host)
         getCommand("yuiatlas")?.let {
@@ -31,9 +30,19 @@ class YuiAtlasPlugin : JavaPlugin() {
         server.pluginManager.registerEvents(live, this)
         live.start()
 
-        // Worlds are loaded at this point (load: POSTWORLD); start the first generation in the background.
+        // Worlds are loaded at this point (load: POSTWORLD); start the first generation in the background,
+        // then register YuiAtlasApi once worlds and publicUrl are ready so ServiceRegisterEvent listeners
+        // immediately observe active worlds instead of an empty set.
         host.start(serverStart = true).whenComplete { _, t ->
-            if (t != null) logger.warning("YuiAtlas did not start; fix the problem above and run /yuiatlas reload")
+            if (t != null) {
+                logger.warning("YuiAtlas did not start; fix the problem above and run /yuiatlas reload")
+            } else {
+                server.globalRegionScheduler.execute(this) {
+                    if (isEnabled && this.extensions === extensions) {
+                        AtlasServices.register(server.servicesManager, this, extensions)
+                    }
+                }
+            }
         }
         logger.info("YuiAtlas ${pluginMeta.version} enabled.")
     }
