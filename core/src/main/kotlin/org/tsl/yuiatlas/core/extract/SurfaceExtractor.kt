@@ -87,13 +87,29 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             return NONE
         }
 
+        /**
+         * Finds the top of the real ground/seabed rather than a thin floating platform, bridge, roof, or
+         * hollow building. A column counts as solid ground once at least [SOLID_GROUND_THICKNESS]
+         * consecutive opaque blocks lie below it (blocks below `minY` count as opaque in Overworld).
+         */
         private fun opaqueFloor(v: ChunkView, lx: Int, lz: Int, top: Int): Int {
             var y = top
+            var runTop = NO_FLOOR
+            var run = 0
             while (y >= v.minY) {
-                if (v.flags(lx, y, lz) and OPAQUE != 0) return y
+                if (run == 0 && v.sectionAllAir(y shr 4)) {
+                    y = (y shr 4 shl 4) - 1
+                    continue
+                }
+                if (v.flags(lx, y, lz) and OPAQUE != 0) {
+                    if (run == 0) runTop = y
+                    if (++run >= SOLID_GROUND_THICKNESS) return runTop
+                } else {
+                    run = 0
+                }
                 y--
             }
-            return v.minY - 1
+            return if (run > 0) runTop else v.minY - 1
         }
 
         /** Culling view: the per-dimension top cut applies, below-world counts as opaque. */
@@ -269,5 +285,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private const val LAVA = 8
         private const val NONE = Int.MIN_VALUE
         private const val NO_FLOOR = Int.MIN_VALUE / 4
+        /** Minimum consecutive opaque blocks required to anchor the Overworld cave-culling floor. */
+        private const val SOLID_GROUND_THICKNESS = 16
     }
 }

@@ -237,11 +237,33 @@ class SurfaceExtractorTest {
     }
 
     @Test
-    fun `overworld on the same data keeps the y127 bedrock as the surface`() {
+    fun `overworld keeps both a floating ceiling and the ground beneath it`() {
         val data = SurfaceExtractor().extract(0, 0, roofedWorld())
         val b = blocks(data)
-        assertTrue(b.all { it.y == 127 && it.state == bedrock })
-        assertEquals(4096, b.size)
+        assertEquals(4096, b.count { it.y == 127 && it.state == bedrock }, "floating canopy is kept")
+        assertEquals(4071, b.count { it.y == 59 && it.state == netherrack }, "ground under floating canopy is kept")
+        assertEquals(25, b.count { it.y == 63 && it.state == "minecraft:bricks" }, "building under floating canopy is kept")
+    }
+
+    @Test
+    fun `floating platform high above ocean keeps water surface and seabed while hiding deep caves`() {
+        // Y=100 grass platform 38 blocks above Y=62 sea level, seabed at Y=55, closed deep cave at Y=10..15.
+        val chunks = world(ringRange(0), ringRange(0), 0..6) { x, y, z ->
+            when {
+                y == 100 && x in 10..50 && z in 10..50 -> "minecraft:grass_block[snowy=false]"
+                y in 56..62 -> water
+                y in 10..15 && x in 20..30 && z in 20..30 -> air
+                y <= 55 -> stone
+                else -> air
+            }
+        }
+        val b = blocks(SurfaceExtractor().extract(0, 0, chunks))
+        val underCenter = b.filter { it.x == 30 && it.z == 30 }.map { it.y to it.state }.toSet()
+        assertEquals(
+            setOf(100 to "minecraft:grass_block[snowy=false]", 62 to water, 55 to stone),
+            underCenter,
+            "platform, ocean surface, and seabed are all kept while the deep cave at y=10..15 stays hidden",
+        )
     }
 
     // ---- config / culling / light ----------------------------------------------------------------
