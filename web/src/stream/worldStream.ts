@@ -32,7 +32,20 @@
  *   (atomic swap); unlisted coordinates are untouched, including while the refresh is in flight.
  * - Results are only uploaded if they belong to the current stream generation (full invalidation,
  *   resource reload, dispose) and to a snapshot not older than a partial invalidation.
+ *
+ * Sharded worlds (docs/http-api-v1.md §5.7, `client.sharded`):
+ *
+ * - Lazy loading: every plan hands the client the circles it needs (`planShards`): the macro radius around the
+ *   focus and the detail radius around the eye. The client loads / evicts 64×64-superchunk shards accordingly.
+ * - A change carrying `shard` invalidates that whole shard: its coordinates are swapped into the spatial indexes
+ *   in place (no global rebuild), its work is cancelled, its displayed meshes are marked stale but stay on screen
+ *   until replaced, and coordinates that left it (all of them when it vanished or was evicted) drop. Work of other
+ *   shards survives every snapshot bump. A 412 on one shard only retries that tile.
+ * - The palette is keyed by `paletteEtag` (append-only, shared by every shard), so shard changes never resend it.
+ *   A worker failing with a block state / biome id out of range refreshes the palette once (shared by all
+ *   failing jobs) and refetches the frame: its transferred buffer is detached by then.
  */
+import { SHARD_SPAN, shardOf, type ShardView } from '../net/shards';
 import { CancelledError, StaleSnapshotError, type FrameData, type SnapshotChange, type VmapClient } from '../net/vmapClient';
 import type { MeshResult } from '../mesh/vertex';
 import type { Camera } from '../render/camera';
@@ -71,6 +84,8 @@ const FORWARD_BIAS = 0.35;
 /** Ground reference for free-fly cameras, which have no orbit target. */
 const FLY_GROUND_Y = 64;
 const BUCKET = 16;
+const NO_COORDS = new Int32Array(0);
+const PALETTE_RANGE = /\b(block state|biome) id out of range\b/;
 
 export interface WorldStreamOptions {
   /** Horizontal candidate radius around the focus at ground level; grows with camera height. */
@@ -131,19 +146,39 @@ class CoordIndex {
   private readonly buckets = new Map<string, number[]>();
   private readonly coords = new Set<string>();
 
+  /** Bounds only grow (removals keep them): they merely clip the scanned range. */
   private minX = Infinity; private maxX = -Infinity;
   private minZ = Infinity; private maxZ = -Infinity;
 
   constructor(coords: readonly (readonly [number, number])[]) {
-    for (const [x, z] of coords) {
-      this.minX = Math.min(this.minX, x); this.maxX = Math.max(this.maxX, x);
-      this.minZ = Math.min(this.minZ, z); this.maxZ = Math.max(this.maxZ, z);
-      this.coords.add(coordKey(x, z));
-      const k = `${Math.floor(x / BUCKET)}:${Math.floor(z / BUCKET)}`;
-      let b = this.buckets.get(k);
-      if (!b) this.buckets.set(k, b = []);
-      b.push(x, z);
+    for (const [x, z] of coords) this.add(x, z);
+  }
+
+  add(x: number, z: number): void {
+    const coord = coordKey(x, z);
+    if (this.coords.has(coord)) return;
+    this.minX = Math.min(this.minX, x); this.maxX = Math.max(this.maxX, x);
+    this.minZ = Math.min(this.minZ, z); this.maxZ = Math.max(this.maxZ, z);
+    this.coords.add(coord);
+    const k = `${Math.floor(x / BUCKET)}:${Math.floor(z / BUCKET)}`;
+    let b = this.buckets.get(k);
+    if (!b) this.buckets.set(k, b = []);
+    b.push(x, z);
+  }
+
+  /** Replaces the coordinates of shard `(sx, sz)` (interleaved, all inside it) in place: only its 4×4 buckets change. */
+  replaceShard(sx: number, sz: number, coords: Int32Array): void {
+    const per = SHARD_SPAN / BUCKET;
+    for (let bx = sx * per; bx < (sx + 1) * per; bx++) {
+      for (let bz = sz * per; bz < (sz + 1) * per; bz++) {
+        const k = `${bx}:${bz}`;
+        const b = this.buckets.get(k);
+        if (!b) continue;
+        for (let i = 0; i < b.length; i += 2) this.coords.delete(coordKey(b[i]!, b[i + 1]!));
+        this.buckets.delete(k);
+      }
     }
+    for (let i = 0; i < coords.length; i += 2) this.add(coords[i]!, coords[i + 1]!);
   }
 
   has(coord: string): boolean {
@@ -203,6 +238,56 @@ interface MacroTask {
 interface MacroTile { key: string; mx: number; mz: number }
 const NO_KIDS: readonly MacroTile[] = [];
 
+/**
+ * Macro tiles (`span:mx:mz`) holding at least one superchunk of the directory. A span-16 group maps to its
+ * existing span-8 children, so planning and display share one quadtree. Updated in place per shard.
+ */
+class MacroIndex {
+  private readonly tiles = new Map<string, MacroTile[] | null>();
+  /** Span-16 group range of the directory: planning never loops outside it (huge or far coordinates). Only grows. */
+  readonly bounds = { a0: Infinity, a1: -Infinity, b0: Infinity, b1: -Infinity };
+
+  has(key: string): boolean {
+    return this.tiles.has(key);
+  }
+
+  get(key: string): MacroTile[] | null | undefined {
+    return this.tiles.get(key);
+  }
+
+  add(x: number, z: number): void {
+    const key = macroKeyOf(8, x, z);
+    if (this.tiles.has(key)) return;
+    this.tiles.set(key, null);
+    const tile = { key, mx: Math.floor(x / 8), mz: Math.floor(z / 8) };
+    const a = Math.floor(x / 16), b = Math.floor(z / 16), group = `16:${a}:${b}`;
+    const kids = this.tiles.get(group);
+    if (kids) {
+      kids.push(tile);
+      return;
+    }
+    this.tiles.set(group, [tile]);
+    const bounds = this.bounds;
+    bounds.a0 = Math.min(bounds.a0, a); bounds.a1 = Math.max(bounds.a1, a);
+    bounds.b0 = Math.min(bounds.b0, b); bounds.b1 = Math.max(bounds.b1, b);
+  }
+
+  /** Replaces the tiles of shard `(sx, sz)` (its 4×4 span-16 groups and their children) in place. */
+  replaceShard(sx: number, sz: number, coords: Int32Array): void {
+    const per = SHARD_SPAN / 16;
+    for (let a = sx * per; a < (sx + 1) * per; a++) {
+      for (let b = sz * per; b < (sz + 1) * per; b++) {
+        const group = `16:${a}:${b}`;
+        const kids = this.tiles.get(group);
+        if (!kids) continue;
+        for (const t of kids) this.tiles.delete(t.key);
+        this.tiles.delete(group);
+      }
+    }
+    for (let i = 0; i < coords.length; i += 2) this.add(coords[i]!, coords[i + 1]!);
+  }
+}
+
 const toError = (e: unknown): Error => e instanceof Error ? e : new Error(String(e));
 const meshBytes = (m: MeshResult): number =>
   m.solid.vertices.byteLength + m.cutout.vertices.byteLength + m.translucent.vertices.byteLength;
@@ -248,6 +333,8 @@ export class WorldStream {
   private dimension = -1;
   private index: CoordIndex | null = null;
   private paletteKey: string | null = null;
+  /** The single in-flight palette recovery shared by every job that failed on an unknown id. */
+  private paletteRefresh: Promise<void> | null = null;
   private readonly tasks = new Map<string, Task>();
   private orphans = 0;
   private readonly residents = new Map<string, Resident>();
@@ -269,13 +356,7 @@ export class WorldStream {
   private readonly macroBudget: number;
   /** Set once `/macro` turned out unavailable: the detail layer alone streams every LOD from then on. */
   private macroOff = false;
-  /**
-   * Macro tiles (`span:mx:mz`) holding at least one superchunk of the directory. A span-16 group maps to its
-   * existing span-8 children, so planning and display share one quadtree built per snapshot.
-   */
-  private macroIndex: Map<string, MacroTile[] | null> | null = null;
-  /** Span-16 group range of the directory: planning never loops outside it (huge or far coordinates). */
-  private macroBounds = { a0: 0, a1: -1, b0: 0, b1: -1 };
+  private macroIndex: MacroIndex | null = null;
   private macroWants = new Map<string, MacroWant>();
   private macroQueue: MacroWant[] = [];
   private macroHead = 0;
@@ -315,7 +396,7 @@ export class WorldStream {
     const offInvalidate = client.onInvalidate(this.handleInvalidate);
     this.unsubscribe = () => { offChange(); offInvalidate(); };
     // The client may already be open (no 'open' event will follow) or still idle/opening.
-    if (client.state === 'ready' && client.header && client.palette) {
+    if (client.state === 'ready' && client.palette && (client.header || client.sharded)) {
       this.base = client.snapshot;
       this.adopt(client.snapshot);
     }
@@ -385,6 +466,11 @@ export class WorldStream {
     return this.bytes + this.macroBytes;
   }
 
+  /** Sharded worlds have no VMAP header; plain clients (and test doubles) only expose the header's. */
+  private clientDimension(): number {
+    return this.client.sharded ? this.client.dimension : this.client.header?.dimension ?? -1;
+  }
+
   update(camera: Camera, now: number): void {
     if (this.disposed) return;
     this.now = now;
@@ -447,8 +533,13 @@ export class WorldStream {
   private readonly handleChange = (c: SnapshotChange): void => {
     if (this.disposed) return;
     this.rebuilding = -1;
-    const dimension = this.client.header?.dimension ?? -1;
-    if (c.kind === 'partial' && this.index && this.snapshot >= 0 && dimension === this.dimension) {
+    const dimension = this.clientDimension();
+    if (c.kind === 'partial' && this.index && this.snapshot >= 0 && dimension === this.dimension && this.client.sharded) {
+      // Sharded: one shard (re)loaded, evicted or removed, or (without `shard`) an append-only palette extension.
+      this.snapshot = c.snapshot;
+      this.installPalette();
+      if (c.shard) this.applyShard(c.shard.x, c.shard.z);
+    } else if (c.kind === 'partial' && this.index && this.snapshot >= 0 && dimension === this.dimension) {
       this.adopt(c.snapshot);
       // Any in-flight /macro fetch carries the previous snapshot's If-Match ETag and would 412 or be
       // discarded on snapshot mismatch; abort them now so they re-issue immediately against the new ETag.
@@ -493,36 +584,62 @@ export class WorldStream {
 
   private adopt(snapshot: number): void {
     this.snapshot = snapshot;
-    this.dimension = this.client.header?.dimension ?? -1;
+    this.dimension = this.clientDimension();
     const coords = this.client.superChunks();
     this.index = new CoordIndex(coords);
-    const macro = new Map<string, MacroTile[] | null>();
-    const bounds = { a0: Infinity, a1: -Infinity, b0: Infinity, b1: -Infinity };
-    for (const [x, z] of coords) {
-      const key = macroKeyOf(8, x, z);
-      if (macro.has(key)) continue;
-      macro.set(key, null);
-      const tile = { key, mx: Math.floor(x / 8), mz: Math.floor(z / 8) };
-      const a = Math.floor(x / 16), b = Math.floor(z / 16), group = `16:${a}:${b}`;
-      const kids = macro.get(group);
-      if (kids) {
-        kids.push(tile);
-        continue;
-      }
-      macro.set(group, [tile]);
-      bounds.a0 = Math.min(bounds.a0, a); bounds.a1 = Math.max(bounds.a1, a);
-      bounds.b0 = Math.min(bounds.b0, b); bounds.b1 = Math.max(bounds.b1, b);
-    }
+    const macro = new MacroIndex();
+    for (const [x, z] of coords) macro.add(x, z);
     this.macroIndex = macro;
-    this.macroBounds = bounds;
     this.installPalette();
+    this.dirty = true;
+  }
+
+  /**
+   * Shard `(sx, sz)` was (re)loaded, evicted or removed, which invalidates everything inside it: both indexes are
+   * patched in place, its work is cancelled, its displayed meshes are marked stale (they stay on screen until
+   * replaced) and coordinates that left it drop at once. Nothing outside the shard is touched.
+   */
+  private applyShard(sx: number, sz: number): void {
+    const index = this.index!, macroIndex = this.macroIndex!;
+    const coords = this.client.shardCoords(sx, sz) ?? NO_COORDS;
+    index.replaceShard(sx, sz, coords);
+    macroIndex.replaceShard(sx, sz, coords);
+    const inside = (scX: number, scZ: number) => shardOf(scX) === sx && shardOf(scZ) === sz;
+    const detail = (coord: string) => {
+      const [x, z] = coord.split(':').map(Number) as [number, number];
+      return inside(x, z);
+    };
+    // A macro tile never straddles shards: 64 is a multiple of both spans.
+    const macro = (key: string) => {
+      const [span, mx, mz] = key.split(':').map(Number) as [number, number, number];
+      return inside(mx * span, mz * span);
+    };
+    for (const t of this.tasks.values()) if (inside(t.scX, t.scZ)) this.cancel(t);
+    for (const k of this.finished.keys()) if (detail(k)) this.finished.delete(k);
+    for (const k of this.failures.keys()) if (detail(k)) this.failures.delete(k);
+    for (const [k, r] of this.residents) {
+      if (!detail(k)) continue;
+      if (index.has(k)) r.snapshot = -Infinity;
+      else this.drop(k);
+    }
+    for (const t of this.macroTasks.values()) if (inside(t.mx * t.span, t.mz * t.span)) this.cancelMacro(t);
+    for (const k of this.macroFinished.keys()) if (macro(k)) this.macroFinished.delete(k);
+    for (const k of this.macroFailures.keys()) if (macro(k)) this.macroFailures.delete(k);
+    for (const [k, r] of this.macroResidents) {
+      if (!macro(k)) continue;
+      if (macroIndex.has(k)) r.snapshot = -Infinity;
+      else this.dropMacro(k);
+    }
+    this.showMacro();
     this.dirty = true;
   }
 
   private installPalette(): void {
     const pal = this.client.palette;
     if (!pal) return;
-    const key = `${this.prefix}palette:${this.snapshot}`;
+    // Sharded worlds share one append-only palette keyed by its ETag: shard changes never resend it.
+    const tag = this.client.sharded ? this.client.paletteEtag : this.snapshot;
+    const key = `${this.prefix}palette:${tag}`;
     if (key === this.paletteKey) return;
     // Workers process messages in order: jobs already posted with the old key finish first.
     this.pool.setPalette(key, pal.blockStates, pal.biomes);
@@ -530,9 +647,25 @@ export class WorldStream {
     this.paletteKey = key;
   }
 
+  /** A worker rejected a frame for an id the installed (append-only) shared palette does not know yet. */
+  private paletteMismatch(e: unknown): boolean {
+    return this.client.sharded && e instanceof Error && PALETTE_RANGE.test(e.message);
+  }
+
+  /**
+   * Waits until a newer palette than `usedKey` may be installed: refreshes it from the server (single flight shared by
+   * every failing job) unless it was replaced meanwhile. The client announces the new palette with a change event.
+   */
+  private async recoverPalette(usedKey: string): Promise<void> {
+    if (this.paletteKey !== usedKey) return;
+    this.paletteRefresh ??= this.client.refreshPalette().finally(() => { this.paletteRefresh = null; });
+    await this.paletteRefresh;
+  }
+
+  /** Sharded clients bump the snapshot for every shard change: there the stream never pins it. */
   private ready(): boolean {
     return !this.disposed && this.index !== null && this.paletteKey !== null &&
-      this.snapshot === this.client.snapshot && this.client.state === 'ready';
+      (this.client.sharded || this.snapshot === this.client.snapshot) && this.client.state === 'ready';
   }
 
   /** Stops all in-flight fetches/uploads and resets queues while keeping resident meshes visible on screen. */
@@ -590,6 +723,8 @@ export class WorldStream {
       return d * (1 - FORWARD_BIAS * dot * Math.min(1, fl));
     };
     const macro = this.macroActive;
+    // Lazy shards first: synchronous shard changes (e.g. evictions) then land in the indexes read below.
+    if (this.client.sharded) this.requestShards(eye, cx, cz, height, macro, now);
     if (macro) {
       // Detail only where the eye is close: LOD0 / LOD1 superchunks, capped, nearest-ahead first.
       const bands = this.detailRanges.length;
@@ -667,6 +802,22 @@ export class WorldStream {
   }
 
   /**
+   * Tells a lazy sharded client which areas to keep loaded: the detail circle around the eye (near view, first)
+   * and the macro circle around the focus (or the fallback candidate circle).
+   */
+  private requestShards(eye: readonly number[], cx: number, cz: number, height: number, macro: boolean, now: number): void {
+    const views: ShardView[] = [];
+    if (macro) {
+      const reach = this.detailRanges[this.detailRanges.length - 1]! * (1 + LOD_HYSTERESIS);
+      if (height < reach) views.push({ x: eye[0]!, z: eye[2]!, radius: Math.sqrt(reach * reach - height * height) });
+      views.push({ x: cx, z: cz, radius: Math.min(this.macroMaxRadius, this.macroViewDistance + 2 * height) * (1 + RADIUS_HYSTERESIS) });
+    } else {
+      views.push({ x: cx, z: cz, radius: Math.min(this.maxRadius, this.viewDistance + height) * (1 + RADIUS_HYSTERESIS) });
+    }
+    this.client.planShards(views, now);
+  }
+
+  /**
    * Macro wants as a two-level quadtree: a 1024-block group beyond the LOD3 band is one LOD4 tile (span 16);
    * nearer groups split into their 512-block children at LOD2 / LOD3 (span 8). Wanted tiles never overlap.
    */
@@ -679,7 +830,7 @@ export class WorldStream {
     const wants = new Map<string, MacroWant>();
     const [lod2, lod3] = [this.macroLodRanges[0]!, this.macroLodRanges[1]!];
     // Intersect with the directory first: a far-away focus (e.g. a marker at 1e300) must not spin forever.
-    const mb = this.macroBounds;
+    const mb = idx.bounds;
     const a0 = Math.max(mb.a0, Math.floor((cx - outer) / MACRO_GROUP)), a1 = Math.min(mb.a1, Math.floor((cx + outer) / MACRO_GROUP));
     const b0 = Math.max(mb.b0, Math.floor((cz - outer) / MACRO_GROUP)), b1 = Math.min(mb.b1, Math.floor((cz + outer) / MACRO_GROUP));
     const want = (key: string, group: string, span: number, mx: number, mz: number, lod: number, d: number) => {
@@ -794,30 +945,47 @@ export class WorldStream {
 
   private async runMacro(task: MacroTask): Promise<void> {
     try {
-      const data = await this.client.fetchMacro(task.lod, task.mx, task.mz, task.span, task.abort.signal);
-      if (!this.currentMacro(task, null) || !this.paletteKey) return;
-      if (!data) {
-        // No `/macro` here (404 / static hosting): stream every LOD superchunk by superchunk instead.
-        this.disableMacro();
+      for (let retried = false; ; retried = true) {
+        task.stage = 'fetch';
+        const data = await this.client.fetchMacro(task.lod, task.mx, task.mz, task.span, task.abort.signal);
+        if (!this.currentMacro(task, null) || !this.paletteKey) return;
+        if (!data) {
+          // No `/macro` here (404 / static hosting): stream every LOD superchunk by superchunk instead.
+          this.disableMacro();
+          return;
+        }
+        if (!this.currentMacro(task, data.snapshot)) return;
+        if (!this.client.sharded && data.snapshot !== this.snapshot) {
+          // Fetched under an older ETag than the palette now installed in the workers: never mix them (§5.5).
+          // (A sharded palette is append-only: a newer one decodes older shards.)
+          this.dirty = true;
+          return;
+        }
+        task.stage = 'mesh';
+        const paletteKey = this.paletteKey;
+        let mesh: MeshResult;
+        try {
+          mesh = await this.pool.macro({
+            paletteKey, lod: task.lod, span: task.span, mx: task.mx, mz: task.mz, payload: data.bytes,
+            skyDefault: this.dimension === 1 ? 0 : 15,
+          });
+        } catch (e) {
+          if (retried || !this.paletteMismatch(e) || !this.currentMacro(task, data.snapshot)) throw e;
+          // A shard uses ids newer than the installed palette. The payload was transferred (detached):
+          // refresh the palette once, then refetch the tile.
+          task.stage = 'fetch';
+          await this.recoverPalette(paletteKey);
+          if (!this.currentMacro(task, null)) return;
+          continue;
+        }
+        if (!this.currentMacro(task, data.snapshot)) return;
+        const ready = { task, mesh, snapshot: data.snapshot };
+        if (this.uploads < this.uploadsPerFrame) {
+          this.uploads++;
+          this.installMacro(ready);
+        } else this.macroFinished.set(task.key, ready);
         return;
       }
-      if (!this.currentMacro(task, data.snapshot)) return;
-      if (data.snapshot !== this.snapshot) {
-        // Fetched under an older ETag than the palette now installed in the workers: never mix them (§5.5).
-        this.dirty = true;
-        return;
-      }
-      task.stage = 'mesh';
-      const mesh = await this.pool.macro({
-        paletteKey: this.paletteKey, lod: task.lod, span: task.span, mx: task.mx, mz: task.mz, payload: data.bytes,
-        skyDefault: this.dimension === 1 ? 0 : 15,
-      });
-      if (!this.currentMacro(task, data.snapshot)) return;
-      const ready = { task, mesh, snapshot: data.snapshot };
-      if (this.uploads < this.uploadsPerFrame) {
-        this.uploads++;
-        this.installMacro(ready);
-      } else this.macroFinished.set(task.key, ready);
     } catch (e) {
       if (this.disposed || e instanceof CancelledError || task.gen !== this.gen || this.macroTasks.get(task.key) !== task) return;
       if (e instanceof StaleSnapshotError) {
@@ -890,10 +1058,13 @@ export class WorldStream {
     if (err) this.onError(err, true);
   }
 
-  /** Same stream generation and client snapshot; a data snapshot must not predate a partial invalidation. */
+  /**
+   * Same stream generation and client snapshot; a data snapshot must not predate a partial invalidation.
+   * Sharded clients bump the snapshot for every shard change: there a shard change cancels its own work instead.
+   */
   private live(gen: number, snapshot: number | null, since: number | undefined): boolean {
-    return !this.disposed && gen === this.gen && this.snapshot === this.client.snapshot && this.client.state === 'ready' &&
-      (snapshot === null || snapshot >= (since ?? this.base));
+    return !this.disposed && gen === this.gen && (this.client.sharded || this.snapshot === this.client.snapshot) &&
+      this.client.state === 'ready' && (snapshot === null || snapshot >= (since ?? this.base));
   }
 
   /** Something left to start for `w`: not fresh at its LOD, not running or awaiting upload, not backing off. */
@@ -930,28 +1101,49 @@ export class WorldStream {
 
   private async run(task: Task, priority: number): Promise<void> {
     try {
-      const data = await this.client.request(task.lod, task.scX, task.scZ, priority);
-      if (!this.current(task, data) || !this.paletteKey) return;
-      if (!data) {
-        const r = this.residents.get(task.coord);
-        // A stale mesh whose frame this snapshot no longer has must not linger.
-        if (r && r.snapshot < (this.since.get(task.coord) ?? this.base)) this.drop(task.coord);
-        this.backOff(this.failures, task.coord, task.lod, null); // vanished from the directory; retry later silently
+      for (let retried = false; ; retried = true) {
+        task.stage = 'fetch';
+        const data = await this.client.request(task.lod, task.scX, task.scZ, this.wants.get(task.coord)?.priority ?? priority);
+        if (!this.current(task, data) || !this.paletteKey) return;
+        if (!data) {
+          const r = this.residents.get(task.coord);
+          // A stale mesh whose frame this snapshot no longer has must not linger.
+          if (r && r.snapshot < (this.since.get(task.coord) ?? this.base)) this.drop(task.coord);
+          this.backOff(this.failures, task.coord, task.lod, null); // vanished from the directory; retry later silently
+          return;
+        }
+        task.stage = 'mesh';
+        const paletteKey = this.paletteKey;
+        let mesh: MeshResult;
+        try {
+          mesh = await this.pool.mesh({
+            paletteKey, lod: task.lod, scX: task.scX, scZ: task.scZ, compressed: data.bytes,
+            crc32: data.entry.crc32, rawSize: data.entry.uncompressedSize, skyDefault: this.dimension === 1 ? 0 : 15,
+          });
+        } catch (e) {
+          if (retried || !this.paletteMismatch(e) || !this.current(task, data)) throw e;
+          // A shard uses ids newer than the installed palette. The frame buffer was transferred (detached):
+          // refresh the palette once, then refetch the frame.
+          task.stage = 'fetch';
+          await this.recoverPalette(paletteKey);
+          if (!this.current(task, null)) return;
+          continue;
+        }
+        if (!this.current(task, data)) return;
+        const ready = { task, mesh, snapshot: data.snapshot };
+        if (this.uploads < this.uploadsPerFrame) {
+          this.uploads++;
+          this.install(ready);
+        } else this.finished.set(task.coord, ready);
         return;
       }
-      task.stage = 'mesh';
-      const mesh = await this.pool.mesh({
-        paletteKey: this.paletteKey, lod: task.lod, scX: task.scX, scZ: task.scZ, compressed: data.bytes,
-        crc32: data.entry.crc32, rawSize: data.entry.uncompressedSize, skyDefault: this.dimension === 1 ? 0 : 15,
-      });
-      if (!this.current(task, data)) return;
-      const ready = { task, mesh, snapshot: data.snapshot };
-      if (this.uploads < this.uploadsPerFrame) {
-        this.uploads++;
-        this.install(ready);
-      } else this.finished.set(task.coord, ready);
     } catch (e) {
       if (this.disposed || e instanceof CancelledError || task.gen !== this.gen || this.tasks.get(task.coord) !== task) return;
+      if (e instanceof StaleSnapshotError) {
+        // 412 on this frame's shard only: the client re-pins that shard; retry on the next plan, no backoff.
+        this.dirty = true;
+        return;
+      }
       this.backOff(this.failures, task.coord, task.lod, toError(e));
     } finally {
       if (task.orphan) {

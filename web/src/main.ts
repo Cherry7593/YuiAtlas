@@ -1,4 +1,5 @@
-import { Api, HttpError, type WorldMeta } from './net/api';
+import { Api, HttpError, type ShardMeta, type WorldMeta } from './net/api';
+import { mergeUpdate, planUpdate, type PendingUpdate } from './net/pendingUpdate';
 import { LiveSocket } from './net/liveSocket';
 import { CancelledError, VmapClient } from './net/vmapClient';
 import { Camera, START_DISTANCE } from './render/camera';
@@ -11,6 +12,7 @@ import { Hud } from './ui/hud';
 const EMPTY = '该世界暂无地图数据，可在游戏内执行 /yuiatlas render all 开始生成';
 const NO_PACK = '尚未加载原版资源包，当前以纯色方块预览';
 const MAP_UPDATE_COOLDOWN_MS = 30_000;
+const DIMENSION_ID: Record<WorldMeta['dimension'], number> = { overworld: 0, nether: 1, end: 2 };
 const base = pageBase(location);
 
 async function copyLink(url: string) {
@@ -36,7 +38,13 @@ async function start() {
   let stream: WorldStream | undefined;
   let worlds: WorldMeta[] = [], havePack = false, hash: string | null = null;
   let stopped = false, frame = 0, message = '';
-  const notices = () => hud.notice('map', [message, client?.state === 'ready' && !client.superChunkCount ? EMPTY : '', !havePack && hash !== null ? NO_PACK : ''].filter(Boolean).join(' · '));
+  let lastNotice: string | null = null;
+  const notices = () => {
+    const text = [message, client?.state === 'ready' && !client.superChunkCount ? EMPTY : '', !havePack && hash !== null ? NO_PACK : ''].filter(Boolean).join(' · ');
+    // palette/coordinate onChange events repeat often: skip identical text to avoid HUD flicker.
+    if (text === lastNotice) return;
+    lastNotice = text; hud.notice('map', text);
+  };
   const report = (err: unknown) => {
     if (stopped || err instanceof CancelledError) return;
     console.warn('YuiAtlas', err); message = '地图加载失败，请刷新重试'; notices();
@@ -46,7 +54,10 @@ async function start() {
     spawn: () => { if (world) camera.flyTo(world.spawn, 140); },
     copy: () => copyLink(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
   });
-  let pendingUpdate: { worldId: string; etag: string; tags: Set<string>; coords: Map<string, [number, number]>; reset: boolean } | null = null;
+  let pendingUpdate: PendingUpdate | null = null;
+  let firstView = true;
+  // An update request in flight: its own onChange events must not extend the cooldown or start another reload.
+  let applying: Promise<void> | null = null;
   let lastMapReload = 0;
   let mapReloadTimer: number | undefined;
   const clearPendingUpdate = () => {
@@ -59,29 +70,32 @@ async function start() {
       pendingUpdate = null; return;
     }
     // Never abort an in-flight header/index download: on slow links that would livelock map startup.
-    if (client.state === 'opening') return;
+    if (client.state === 'opening' || (client.sharded && firstView) || applying) return;
     if (client.state === 'ready' && client.etag === pendingUpdate.etag) { pendingUpdate = null; return; }
     const wait = lastMapReload + MAP_UPDATE_COOLDOWN_MS - performance.now();
-    if (wait > 0 && client.state === 'ready') {
+    if (wait > 0 && client.state === 'ready' && !client.sharded) {
       mapReloadTimer = window.setTimeout(flushMapUpdate, wait);
       return;
     }
-    const u = pendingUpdate;
+    const current = client;
+    const plan = planUpdate(pendingUpdate, current.sharded);
     pendingUpdate = null;
     lastMapReload = performance.now();
-    client.mapUpdated(u.etag, u.reset ? [] : [...u.coords.values()], u.tags).catch(report);
+    const run = plan.kind === 'shards' ? current.updateShards(plan.etag, plan.shards, plan.paletteEtag)
+      : plan.kind === 'coords' ? current.mapUpdated(plan.etag, plan.coords, plan.tags)
+      : current.sharded ? current.open('reset') : current.mapUpdated(plan.etag, [], plan.tags);
+    const done = applying = run.catch(err => { if (client === current) report(err); }).then(() => {
+      if (applying !== done) return;
+      applying = null;
+      lastMapReload = performance.now();
+      // Events that arrived while this request was in flight are applied afterwards, never dropped.
+      if (pendingUpdate && client === current) flushMapUpdate();
+    });
     void scheduleMeta();
   };
-  const queueMapUpdate = (id: string, etag: string, coords: [number, number][]) => {
+  const queueMapUpdate = (id: string, etag: string, coords: [number, number][], shards?: ShardMeta[], paletteEtag?: string) => {
     if (world?.id !== id) return;
-    if (!pendingUpdate || pendingUpdate.worldId !== id) {
-      pendingUpdate = { worldId: id, etag, tags: new Set(), coords: new Map(), reset: coords.length === 0 };
-    } else {
-      pendingUpdate.etag = etag;
-      if (!coords.length) { pendingUpdate.reset = true; pendingUpdate.coords.clear(); }
-    }
-    pendingUpdate.tags.add(etag);
-    if (!pendingUpdate.reset) for (const [x, z] of coords) pendingUpdate.coords.set(`${x}:${z}`, [x, z]);
+    pendingUpdate = mergeUpdate(pendingUpdate, id, etag, coords, shards, paletteEtag);
     flushMapUpdate();
   };
   const syncLive = () => { if (world) hud.live(live.players, live.markers.get(world.id) ?? [], world.id); };
@@ -92,11 +106,11 @@ async function start() {
       if (missed) client?.open('reset').catch(report);
       void scheduleMeta();
     },
-    mapUpdated: (id, etag, _generation, coords) => queueMapUpdate(id, etag, coords),
+    mapUpdated: (id, etag, _generation, coords, shards, paletteEtag) => queueMapUpdate(id, etag, coords, shards, paletteEtag),
   });
 
   function select(id: string, initial: boolean) {
-    clearPendingUpdate();
+    clearPendingUpdate(); applying = null; firstView = true;
     stream?.dispose(); client?.dispose(); stream = undefined; client = undefined;
     world = worlds.find(w => w.id === id) ?? worlds[0];
     hud.worlds(worlds, world?.id ?? '');
@@ -107,14 +121,16 @@ async function start() {
     const linked = useLink && (link.x !== null || link.z !== null);
     // Open high above the spawn (a dozen macro tiles fill the view at once); deep links open closer.
     camera.jumpTo(useLink ? [link.x ?? x, link.y ?? y, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
-    const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn);
+    const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn, { dimension: DIMENSION_ID[world.dimension] ?? 0 });
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
     });
-    current.onChange(() => {
-      message = ''; notices(); lastMapReload = performance.now();
-      if (pendingUpdate) flushMapUpdate();
+    current.onChange(change => {
+      message = ''; notices();
+      // Changes caused by our own update (palette/coords) must not push the next cooldown back.
+      if (!applying && change.kind !== 'partial') lastMapReload = performance.now();
+      if (pendingUpdate && !applying) flushMapUpdate();
     });
     current.open().catch(err => { if (client === current) report(err); });
   }
@@ -187,6 +203,13 @@ async function start() {
     const dt = Math.max(0.001, (now - last) / 1000); last = now;
     fps += (1 / dt - fps) * 0.06;
     camera.update(now); stream?.update(camera, now);
+    // Do not cancel the initial visible requests to chase publications on a busy server. An empty
+    // view also settles: a queued delta may be the one that adds the very first shard here.
+    if (firstView && client?.state === 'ready' && stream &&
+        (stream.visible.size || (!client.loadingShardCoords && !stream.inFlight && !stream.macroInFlight))) {
+      firstView = false;
+      if (pendingUpdate) flushMapUpdate();
+    }
     const env = world && live.worlds.get(world.id);
     renderer.draw(camera, { time: hud.time ?? env?.time ?? 6000, dimension: world?.dimension ?? 'overworld', shadows: hud.shadows, raining: env?.raining ?? false, quality: hud.quality }, stream?.visible ?? empty);
     if (now - lastStats > 500) {

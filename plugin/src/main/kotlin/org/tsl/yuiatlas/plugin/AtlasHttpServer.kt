@@ -468,10 +468,11 @@ class AtlasHttpServer(
     private class StaleShard : RuntimeException(null, null, false, false)
 
     /** 本次回应选定的强 ETag 与缓存策略 */
-    private class Validator(val etag: String, val cache: String, private val identity: Boolean) {
+    private class Validator(val etag: String, val cache: String, private val identity: Boolean, private val announce: Boolean = false) {
         fun head(status: Int): HttpResponseHead {
             val h = HttpResponseHead(status).set("Cache-Control", cache).set("ETag", etag).set("Accept-Ranges", "none")
             if (identity) h.set("Content-Encoding", "identity")
+            if (announce) h.set("X-YuiAtlas-If-Match", "v")
             return h
         }
     }
@@ -484,7 +485,7 @@ class AtlasHttpServer(
      * - `If-None-Match`（弱比较）命中任一可接受 ETag → 304，带被命中的那个。
      * 返回 null 表示已经回应。
      */
-    private fun validate(ex: Exchange, tags: List<String>, fallback: String, identity: Boolean): Validator? {
+    private fun validate(ex: Exchange, tags: List<String>, fallback: String, identity: Boolean, announce: Boolean = false): Validator? {
         val req = ex.req!!
         val v = req.query["v"]
         val vTag = tags.firstOrNull { it.removeSurrounding("\"") == v }
@@ -492,10 +493,10 @@ class AtlasHttpServer(
         val ok = (listOfNotNull(vTag) + tags).filter { im == null || EntityTags.ifMatch(im, it) }
         val etag = if (req.query["if-match"] == "v") vTag?.takeIf { it in ok } else ok.firstOrNull()
         if (etag == null) {
-            sendError(ex, 412, Validator(tags[0], CACHE_NONE, identity).head(412))
+            sendError(ex, 412, Validator(tags[0], CACHE_NONE, identity, announce).head(412))
             return null
         }
-        fun pick(tag: String) = Validator(tag, if (tag == vTag) CACHE_SNAPSHOT else fallback, identity)
+        fun pick(tag: String) = Validator(tag, if (tag == vTag) CACHE_SNAPSHOT else fallback, identity, announce)
         req.header("if-none-match")?.let { inm ->
             val hit = (listOf(etag) + tags).firstOrNull { EntityTags.ifNoneMatch(inm, it) }
             if (hit != null) {
@@ -809,7 +810,7 @@ class AtlasHttpServer(
         ex.vary += "Accept-Encoding"
         val store = api.map(world) as? ShardedVmapStore ?: return sendError(ex, 404)
         val view = store.view()
-        val v = validate(ex, listOf(view.etag), CACHE_REVALIDATE, identity = false) ?: return
+        val v = validate(ex, listOf(view.etag), CACHE_REVALIDATE, identity = false, announce = true) ?: return
         val gzip = acceptsGzip(ex)
         val head = v.head(200).set("Content-Type", JSON)
         if (gzip) head.set("Content-Encoding", "gzip")
@@ -826,7 +827,7 @@ class AtlasHttpServer(
     private fun servePalette(ex: Exchange, world: String) {
         val store = api.map(world) as? ShardedVmapStore ?: return sendError(ex, 404)
         val view = store.view()
-        val v = validate(ex, listOf(view.paletteEtag), CACHE_VMAP, identity = true) ?: return
+        val v = validate(ex, listOf(view.paletteEtag), CACHE_VMAP, identity = true, announce = true) ?: return
         send(ex, v.head(200).set("Content-Type", OCTET), view.paletteFrame)
     }
 

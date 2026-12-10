@@ -50,11 +50,19 @@ export interface WorldState {
   thundering: boolean;
 }
 
+/** One shard of a sharded map: shard coordinates, its own ETag and superchunk count. */
+export interface ShardMeta {
+  x: number;
+  z: number;
+  etag: string;
+  count: number;
+}
+
 export type LiveMessage =
   | { type: 'snapshot'; version: string; players: Player[]; worlds: Record<string, WorldState>; markers: Record<string, Marker[]> }
   | { type: 'players'; players: Player[] }
   | ({ type: 'world_state'; world: string } & WorldState)
-  | { type: 'map_updated'; world: string; etag: string; generation: number; superChunks: [number, number][] }
+  | { type: 'map_updated'; world: string; etag: string; generation: number; superChunks: [number, number][]; shards?: ShardMeta[]; paletteEtag?: string }
   | { type: 'markers_updated'; world: string; markers: Marker[] };
 
 export class HttpError extends Error {

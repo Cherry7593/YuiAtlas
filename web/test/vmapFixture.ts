@@ -18,6 +18,17 @@ export function rawFrame(raw: Uint8Array): Uint8Array<ArrayBuffer> {
   return join(Uint8Array.of(0x28, 0xb5, 0x2f, 0xfd, 0x20, raw.length, block & 255, block >> 8, 0), raw);
 }
 
+/** `[u32 rawSize, u32 crc32]` + one Zstd frame, like `/palette` and `/frame`. */
+export function packed(raw: Uint8Array): Uint8Array<ArrayBuffer> {
+  const frame = rawFrame(raw);
+  const out = new Uint8Array(8 + frame.length);
+  const v = new DataView(out.buffer);
+  v.setUint32(0, raw.length, true);
+  v.setUint32(4, crc32(frame), true);
+  out.set(frame, 8);
+  return out;
+}
+
 export function paletteBytes(blockStates: readonly string[], biomes: readonly string[]): Uint8Array<ArrayBuffer> {
   const encoder = new TextEncoder();
   const table = (strings: readonly string[]) => {

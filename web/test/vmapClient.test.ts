@@ -42,7 +42,8 @@ function setup(f: Fixture, options: VmapClientOptions = {}) {
     return server.respond?.(call, server.file) ?? rangeResponse(call, server.file);
   };
   // These Range-protocol tests pin the map.vmap directory path; /index and /coords have their own tests.
-  const client = new VmapClient(URL, fetchFn, { indexUrl: null, coordsUrl: null, frameUrl: null, sleep: async (ms) => { sleeps.push(ms); }, ...options });
+  // The /shards probe is disabled here: sharded worlds are covered by shardedClient.test.ts.
+  const client = new VmapClient(URL, fetchFn, { indexUrl: null, coordsUrl: null, frameUrl: null, shardsUrl: null, sleep: async (ms) => { sleeps.push(ms); }, ...options });
   client.onChange((c) => changes.push(c));
   client.onInvalidate((s) => invalidations.push(s));
   const ranges = () => calls.map(({ range, match }) => [range, match]);

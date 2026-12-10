@@ -1,5 +1,6 @@
 /** `/ws/v1/live`: accept a complete snapshot before applying deltas from each connection. */
-import type { LiveMessage, Marker, Player, WorldState } from './api';
+import type { LiveMessage, Marker, Player, ShardMeta, WorldState } from './api';
+import { strongTag, validMeta } from './shards';
 
 export type LiveStatus = 'connecting' | 'open' | 'closed';
 
@@ -8,7 +9,8 @@ export interface LiveHandlers {
   players?: (p: Player[]) => void;
   worldState?: (world: string, s: WorldState) => void;
   markers?: (world: string, m: Marker[]) => void;
-  mapUpdated?: (world: string, etag: string, generation: number, superChunks: [number, number][]) => void;
+  /** `shards`/`paletteEtag` are present only for sharded servers; legacy events omit them. */
+  mapUpdated?: (world: string, etag: string, generation: number, superChunks: [number, number][], shards?: ShardMeta[], paletteEtag?: string) => void;
   /** After a gap, omitted map_updated events cannot be replayed: reopen active maps with 'reset'. */
   snapshot?: (resync?: boolean) => void;
 }
@@ -42,9 +44,10 @@ function valid(msg: unknown): msg is LiveMessage {
     case 'players': return players(msg.players);
     case 'world_state': return text(msg.world) && worldState(msg);
     case 'markers_updated': return text(msg.world) && markers(msg.markers);
-    case 'map_updated': return text(msg.world) && text(msg.etag) && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(msg.etag) &&
+    case 'map_updated': return text(msg.world) && strongTag(msg.etag) &&
       typeof msg.generation === 'number' && Number.isSafeInteger(msg.generation) && msg.generation >= 0 &&
-      Array.isArray(msg.superChunks) && msg.superChunks.every((p: unknown) => Array.isArray(p) && p.length === 2 && p.every(int32));
+      Array.isArray(msg.superChunks) && msg.superChunks.every((p: unknown) => Array.isArray(p) && p.length === 2 && p.every(int32)) &&
+      (msg.shards === undefined || (Array.isArray(msg.shards) && msg.shards.every(validMeta))) && (msg.paletteEtag === undefined || strongTag(msg.paletteEtag));
     default: return false;
   }
 }
@@ -190,7 +193,7 @@ export class LiveSocket {
         this.handlers.markers?.(msg.world, msg.markers);
         break;
       case 'map_updated':
-        this.handlers.mapUpdated?.(msg.world, msg.etag, msg.generation, msg.superChunks);
+        this.handlers.mapUpdated?.(msg.world, msg.etag, msg.generation, msg.superChunks, msg.shards, msg.paletteEtag);
         break;
     }
   }

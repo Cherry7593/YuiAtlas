@@ -1,5 +1,13 @@
-/** Snapshot-pinned VMAP reader (§5): direct packets need only coordinates; Range fallback shares a lazy directory. */
-import { HttpError, type FetchFn } from './api';
+/**
+ * Snapshot-pinned VMAP reader (§5): direct packets need only coordinates; Range fallback shares a lazy directory.
+ * Sharded worlds (§5.7) are read shard by shard: a manifest, one shared palette, and per-shard coordinate lists
+ * loaded on demand around the views passed to `planShards`.
+ */
+import { HttpError, type FetchFn, type ShardMeta } from './api';
+import {
+  SHARD_MAX_COUNT, ShardTable, inShard, parseManifest, shardKey, shardOf, strongTag,
+  type ShardManifest, type ShardState, type ShardView,
+} from './shards';
 import {
   HEADER_SIZE, LOD_LEVELS, MAX_BLOCK, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
   type VmapEntry, type VmapHeader, type VmapPalette,
@@ -43,7 +51,14 @@ export interface SnapshotChange {
   kind: 'open' | 'reset' | 'partial';
   superChunks: [number, number][];
   snapshot: number;
+  /** Pinned snapshot ETag (sharded worlds: the world ETag). */
   etag: string;
+  /**
+   * Sharded worlds only: this shard's coordinate list was (re)loaded, evicted or removed, so everything displayed
+   * inside it is invalid from `snapshot` on (`superChunks` is then empty). A partial change without `shard` and
+   * without `superChunks` is a palette extension: append-only, every previously fetched frame stays decodable.
+   */
+  shard?: { x: number; z: number };
 }
 
 export type ClientState = 'idle' | 'opening' | 'ready' | 'missing' | 'error';
@@ -61,6 +76,16 @@ export interface VmapClientOptions {
    * 204 = no such frame; 404 = old server (falls back to Range reads); 412 = stale snapshot.
    */
   frameUrl?: string | null;
+  /** Shard manifest route (§5.7.1). Default: `…/shards` next to a `…/map.vmap` URL; null disables sharded reads. */
+  shardsUrl?: string | null;
+  /** Shared palette route of sharded worlds (§5.7.2). Default: `…/palette` next to a `…/map.vmap` URL. */
+  paletteUrl?: string | null;
+  /** Dimension id (0 overworld, 1 nether, 2 end) from `/meta`; sharded worlds have no VMAP header to read it from. */
+  dimension?: number;
+  /** Concurrent shard coordinate loads (default 4). */
+  shardConcurrency?: number;
+  /** Loaded shards kept outside every view, least recently used first out (default 32). */
+  shardCache?: number;
   concurrency?: number;
   retries?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -121,8 +146,18 @@ export function frameKey(lod: number, scX: number, scZ: number): string {
   return `${lod}:${scX}:${scZ}`;
 }
 
+/** Waits for `p` but gives up as soon as `signal` aborts. */
+function abortable<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new CancelledError());
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new CancelledError());
+    signal.addEventListener('abort', abort, { once: true });
+    p.then(v => { signal.removeEventListener('abort', abort); resolve(v); },
+      (e: unknown) => { signal.removeEventListener('abort', abort); reject(e instanceof Error ? e : new Error(String(e))); });
+  });
+}
+
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const strongTag = (s: string | null): s is string => s !== null && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(s);
 const transient = (status: number) => [429, 502, 503, 504].includes(status);
 const checked = (signal: AbortSignal) => { if (signal.aborted) throw new CancelledError(); };
 const coordKey = (x: number, z: number) => `${x}:${z}`;
@@ -307,11 +342,32 @@ export class VmapClient {
   // Do not send a rejected offset/size again under the same ETag, even after rereading the header.
   private rejectedTag: string | null = null;
   private readonly rejectedRanges = new Set<string>();
-  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0, coords: 0 };
+  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0, coords: 0, manifest: 0, shardCoords: 0 };
   readonly indexUrl: string | null;
   readonly macroUrl: string | null;
   readonly coordsUrl: string | null;
   readonly frameUrl: string | null;
+  readonly shardsUrl: string | null;
+  readonly paletteUrl: string | null;
+  /** `/shards` availability: null = not tried yet, false after a 404 or an unusable answer (unsharded world, old server). */
+  shardsSupported: boolean | null = null;
+  /** Installed palette ETag of a sharded world (null for single-file snapshots, whose palette is pinned by `etag`). */
+  paletteEtag: string | null = null;
+  /** Non-null exactly while a sharded snapshot is pinned. */
+  private table: ShardTable | null = null;
+  private views: ShardView[] = [];
+  /** Caller clock of the last `planShards` (retry backoff is measured on it). */
+  private clock = 0;
+  private scheduling = false;
+  private rescheduled = false;
+  private resyncing: Promise<void> | null = null;
+  private resyncAbort: AbortController | null = null;
+  // Deltas received while GET /shards is in flight win over that response (including deletions).
+  private manifestDelta: { keys: Set<string>; palette: boolean } | null = null;
+  private paletteLoad: { etag: string; abort: AbortController; promise: Promise<void> } | null = null;
+  private readonly dimensionHint: number;
+  private readonly shardConcurrency: number;
+  private readonly shardCache: number;
   /** `/frame` availability: null = not tried yet, false after a 404 or an unusable answer (old server). */
   frameSupported: boolean | null = null;
   private urlPin = false;
@@ -334,13 +390,32 @@ export class VmapClient {
     if (!Number.isSafeInteger(this.concurrency) || this.concurrency < 1 || !Number.isSafeInteger(this.retries) || this.retries < 0)
       throw new RangeError('invalid VMAP request limits');
     this.sleep = opts.sleep ?? defaultSleep;
+    this.shardConcurrency = opts.shardConcurrency ?? 4;
+    this.shardCache = opts.shardCache ?? 32;
+    if (!Number.isSafeInteger(this.shardConcurrency) || this.shardConcurrency < 1 || !Number.isSafeInteger(this.shardCache) || this.shardCache < 0)
+      throw new RangeError('invalid shard limits');
+    this.dimensionHint = opts.dimension ?? 0;
     const sibling = (name: string) => /\/map\.vmap(?=$|[?#])/.test(url) ? url.replace(/\/map\.vmap(?=$|[?#])/, `/${name}`) : null;
     this.indexUrl = opts.indexUrl !== undefined ? opts.indexUrl : sibling('index');
     this.macroUrl = opts.macroUrl !== undefined ? opts.macroUrl : sibling('macro');
     this.coordsUrl = opts.coordsUrl !== undefined ? opts.coordsUrl : sibling('coords');
     this.frameUrl = opts.frameUrl !== undefined ? opts.frameUrl : sibling('frame');
+    this.shardsUrl = opts.shardsUrl !== undefined ? opts.shardsUrl : sibling('shards');
+    this.paletteUrl = opts.paletteUrl !== undefined ? opts.paletteUrl : sibling('palette');
     if (!this.macroUrl) this.macroSupported = false;
     if (!this.frameUrl) this.frameSupported = false;
+    // Sharded reads need the manifest, the palette, per-shard coordinates and direct frames.
+    if (!this.shardsUrl || !this.paletteUrl || !this.coordsUrl || !this.frameUrl) this.shardsSupported = false;
+  }
+
+  /** True while a sharded snapshot (§5.7) is pinned: no header/directory, coordinates arrive shard by shard. */
+  get sharded(): boolean {
+    return this.table !== null;
+  }
+
+  /** Dimension of the pinned snapshot: the VMAP header's, or the `/meta` hint for sharded worlds; -1 when unknown. */
+  get dimension(): number {
+    return this.header?.dimension ?? (this.table ? this.dimensionHint : -1);
   }
 
   /** Fires after a new snapshot is pinned (never for a failed refresh). */
@@ -358,17 +433,29 @@ export class VmapClient {
     return subscribe(this.invalidListeners, cb);
   }
 
-  /** Superchunk coordinates of the pinned snapshot (LOD0 directory order); available without the directory. */
+  /**
+   * Superchunk coordinates of the pinned snapshot (LOD0 directory order); available without the directory.
+   * Sharded worlds: the coordinates of the currently loaded shards only (see `planShards`).
+   */
   superChunks(): [number, number][] {
+    if (this.table) return this.table.coords();
     const c = this.coords;
     const out: [number, number][] = new Array(c.length / 2);
     for (let i = 0; i < out.length; i++) out[i] = [c[2 * i]!, c[2 * i + 1]!];
     return out;
   }
 
-  /** Number of superchunks in the pinned snapshot (0 while not ready). */
+  /**
+   * Sharded worlds: the loaded coordinate list of shard (x, z) (interleaved `x0, z0, …`, sorted; read-only), or
+   * undefined when it is not loaded, evicted or gone. Always undefined for single-file snapshots.
+   */
+  shardCoords(x: number, z: number): Int32Array | undefined {
+    return this.table?.at(x, z)?.coords ?? undefined;
+  }
+
+  /** Number of superchunks in the pinned snapshot (0 while not ready); sharded worlds: the manifest total. */
   get superChunkCount(): number {
-    return this.coords.length / 2;
+    return this.table ? this.table.total : this.coords.length / 2;
   }
 
   /** Directory entry, or undefined when absent or while a lazy directory is not loaded yet. */
@@ -379,7 +466,10 @@ export class VmapClient {
   /** Whether the pinned snapshot has `(lod, scX, scZ)`, answered from the coordinate list. */
   private hasFrame(lod: number, scX: number, scZ: number): boolean {
     if (!Number.isInteger(lod) || lod < 0 || lod >= LOD_LEVELS) return false;
-    const c = this.coords;
+    const shard = this.table?.forSuperChunk(scX, scZ);
+    if (this.table && !shard) return false;
+    const c = shard ? shard.coords : this.coords;
+    if (!c) return false;
     let lo = 0, hi = c.length / 2 - 1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
@@ -391,22 +481,81 @@ export class VmapClient {
     return false;
   }
 
+  /** Sharded worlds never reset globally: any reopen re-reads the manifest and refreshes only changed shards. */
   open(kind: SnapshotChange['kind'] = 'open', superChunks: [number, number][] = []): Promise<void> {
     if (kind === 'open' && this.refresh) return this.refresh.result.promise;
+    if (this.table) return this.resync();
     return this.reload(kind === 'open' && this.snapshot > 0 ? 'reset' : kind, superChunks, null);
   }
 
   /** Capture before fetching /meta. A later WS change or disposal takes precedence over its response. */
   metaReconciler(): (etag: string) => Promise<void> {
-    const epoch = this.snapshot, state = this.state;
+    const epoch = this.snapshot, state = this.state, table = this.table, seq = table?.seq ?? 0;
     return async etag => {
-      if (this.disposed || this.snapshot !== epoch || this.state !== state) return;
+      if (this.disposed || this.state !== state || this.table !== table) return;
+      if (table) {
+        // Shard loads move `snapshot` constantly; only a WS update or manifest since the capture supersedes /meta.
+        if (table.seq === seq && state === 'ready' && etag !== this.etag) await this.resync();
+        return;
+      }
+      if (this.snapshot !== epoch) return;
       if (state === 'error' || (state === 'ready' && etag !== this.etag)) await this.open('reset');
     };
   }
 
+  /** Legacy `map_updated` (no shard list). On a sharded world it re-reads the manifest instead of resetting. */
   mapUpdated(etag: string, superChunks: [number, number][], publications?: Iterable<string>): Promise<void> {
+    if (this.table) return this.resync();
     return this.reload(superChunks.length ? 'partial' : 'reset', superChunks, etag, false, publications);
+  }
+
+  /**
+   * Sharded `map_updated`: `shards` lists only the affected shards (a zero count removes one). Loaded shards keep
+   * their old coordinates until the new list is ready; then one `shard` change is emitted per shard. A newer
+   * `paletteEtag` installs the new palette before any changed shard is announced. Not sharded: a full reset.
+   */
+  async updateShards(etag: string, shards: readonly ShardMeta[], paletteEtag?: string): Promise<void> {
+    if (this.disposed) throw new CancelledError();
+    if (this.refresh) await this.refresh.result.promise;
+    const table = this.table;
+    if (!table) return this.mapUpdated(etag, []);
+    if (this.manifestDelta) {
+      for (const s of shards) this.manifestDelta.keys.add(shardKey(s.x, s.z));
+      if (paletteEtag) this.manifestDelta.palette = true;
+    }
+    ++table.seq;
+    this.etag = etag;
+    const palette = paletteEtag && paletteEtag !== this.paletteEtag ? this.wantPalette(paletteEtag) : null;
+    this.applyShards(table.update(shards));
+    this.scheduleShards();
+    if (palette) {
+      await palette.catch((e: unknown) => {
+        if (e instanceof CancelledError || this.table !== table) return;
+        return this.resync(); // 412 (palette grew again), 404 or a transient failure: re-read the manifest
+      });
+    }
+  }
+
+  /**
+   * A frame referenced a palette id beyond the installed palette: re-read the manifest and install its palette.
+   * Single flight (joins a running manifest refresh). Single-file snapshots pin their palette: nothing to do.
+   */
+  refreshPalette(): Promise<void> {
+    if (this.disposed) return Promise.reject(new CancelledError());
+    if (!this.table) return Promise.resolve();
+    return this.resync();
+  }
+
+  /**
+   * Sharded worlds: the circles (block units) whose shards should be loaded. Shards load nearest first with bounded
+   * concurrency and retry backoff (measured on `now`); loaded shards outside every view are evicted LRU beyond the
+   * cache size. Each load or eviction emits a `shard` change. Ignored (but remembered) for single-file snapshots.
+   */
+  planShards(views: readonly ShardView[], now: number): void {
+    if (this.disposed) return;
+    this.views = views.map(v => ({ x: v.x, z: v.z, radius: v.radius }));
+    if (Number.isFinite(now)) this.clock = now;
+    this.scheduleShards();
   }
 
   private reload(kind: SnapshotChange['kind'], chunks: [number, number][], target: string | null, recheck = false, publications?: Iterable<string>): Promise<void> {
@@ -469,6 +618,13 @@ export class VmapClient {
 
   private async load(batch: Refresh, signal: AbortSignal): Promise<void> {
     try {
+      // Opens and full resets ask for a shard manifest first; a 404 (old server, unsharded world) falls through.
+      if (batch.kind !== 'partial' && this.shardsSupported !== false) {
+        const manifest = await this.fetchManifest(signal);
+        checked(signal);
+        if (manifest && await this.openSharded(batch, manifest, signal)) return;
+        checked(signal);
+      }
       let next: Snapshot;
       for (let changes = 0; ; changes++) {
         try {
@@ -521,6 +677,323 @@ export class VmapClient {
     this.coords = NO_COORDS;
     this.palette = null;
     this.length = 0n;
+    this.leaveShards();
+  }
+
+  /** Forgets the sharded snapshot and cancels all of its IO (manifest, palette, coordinate loads). */
+  private leaveShards(): void {
+    const table = this.table;
+    this.table = null;
+    this.paletteEtag = null;
+    this.manifestDelta = null;
+    this.resyncAbort?.abort();
+    this.resyncAbort = null;
+    this.resyncing = null;
+    this.paletteLoad?.abort.abort();
+    this.paletteLoad = null;
+    if (table) for (const s of table.loading) s.load?.abort();
+  }
+
+  private emit(change: SnapshotChange): void {
+    for (const cb of [...this.listeners]) cb(change);
+  }
+
+  /** `GET /shards`: the manifest, or null when the route/world is not sharded (404). */
+  private async fetchManifest(signal: AbortSignal): Promise<ShardManifest | null> {
+    const url = this.shardsUrl;
+    if (!url) return null;
+    for (let attempt = 0; ; attempt++) {
+      checked(signal);
+      this.stats.manifest++;
+      let r: Response | undefined;
+      let delay = Math.min(8000, 400 * 2 ** (attempt + 1));
+      try {
+        try { r = await this.fetchFn(url, { cache: 'no-cache', signal }); }
+        catch (e) { throw new HttpError(503, `shards fetch failed: ${e}`); }
+        checked(signal);
+        if (r.status === 404) { this.shardsSupported = false; return null; }
+        if (r.status !== 200) {
+          const retry = Number(r.headers.get('Retry-After'));
+          if (retry > 0) delay = Math.min(10, retry) * 1000;
+          throw new HttpError(r.status, `shards: expected 200, got ${r.status}`);
+        }
+        const manifest = parseManifest(await r.json());
+        checked(signal);
+        if (!manifest) throw new HttpError(200, 'invalid shard manifest');
+        this.shardsSupported = true;
+        this.urlPin = r.headers.get('X-YuiAtlas-If-Match') === 'v';
+        return manifest;
+      } catch (e) {
+        checked(signal);
+        if (!(e instanceof HttpError) || !(e.status === 429 || e.status >= 500) || attempt >= this.retries) throw e;
+      } finally {
+        if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
+      }
+      await this.backoff(delay, signal);
+    }
+  }
+
+  /** `GET /palette` pinned to `tag`: 8-byte LE `[rawSize, crc32]` header plus one Zstd frame. 412 → StaleSnapshotError. */
+  private async fetchPalette(tag: string, signal: AbortSignal): Promise<VmapPalette> {
+    this.stats.palette++;
+    const res = await this.getPinned(versioned(this.paletteUrl!, tag), tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette');
+    if (res.status === 412) throw new StaleSnapshotError('palette changed (412)');
+    const body = res.bytes;
+    if (!body || body.length <= 8) throw new HttpError(res.status, `palette: unusable ${res.status} response`);
+    const v = new DataView(body.buffer, body.byteOffset, 8);
+    return decodePalette(unpack(body.subarray(8), v.getUint32(4, true), v.getUint32(0, true)));
+  }
+
+  /** Pins a sharded snapshot: manifest + palette. Returns false when the world stopped being sharded meanwhile. */
+  private async openSharded(batch: Refresh, first: ShardManifest, signal: AbortSignal): Promise<boolean> {
+    let manifest = first;
+    let palette!: VmapPalette;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        palette = await this.fetchPalette(manifest.paletteEtag, signal);
+        checked(signal);
+        break;
+      } catch (e) {
+        checked(signal);
+        if (!(e instanceof StaleSnapshotError) || attempt >= 1) throw e;
+        this.stats.stale++;
+        const next = await this.fetchManifest(signal);
+        checked(signal);
+        if (!next) return false;
+        manifest = next;
+      }
+    }
+    this.table = new ShardTable(manifest.shards);
+    this.etag = manifest.worldEtag;
+    this.paletteEtag = manifest.paletteEtag;
+    this.palette = palette;
+    this.state = 'ready';
+    this.lastError = null;
+    this.refresh = null;
+    this.emit({ kind: batch.kind === 'open' ? 'open' : 'reset', superChunks: [], snapshot: this.snapshot, etag: manifest.worldEtag });
+    batch.result.resolve();
+    this.scheduleShards();
+    return true;
+  }
+
+  /**
+   * Single-flight manifest refresh (WS gap, legacy WS event, /meta mismatch, 412/404 on a shard route, unknown
+   * palette id). Concurrent requests join the same read. Never a global reset, unless the manifest
+   * itself is gone (404): then the world is rebuilt through the single-file protocol.
+   */
+  private resync(): Promise<void> {
+    if (this.disposed) return Promise.reject(new CancelledError());
+    const table = this.table;
+    if (!table) return this.refresh?.result.promise ?? Promise.resolve();
+    if (this.resyncing) return this.resyncing;
+    const abort = this.resyncAbort = new AbortController();
+    const run = async (): Promise<void> => {
+      try {
+        for (let attempt = 0; ; attempt++) {
+          const since = table.seq;
+          const delta = this.manifestDelta = { keys: new Set<string>(), palette: false };
+          const m = await this.fetchManifest(abort.signal);
+          checked(abort.signal);
+          this.manifestDelta = null;
+          if (!m) {
+            if (table.seq !== since) { this.shardsSupported = true; return; }
+            await this.reload('reset', [], null); return;
+          }
+          if (table.seq === since) this.etag = m.worldEtag;
+          ++table.seq;
+          this.applyShards(table.update(m.shards, true, delta.keys));
+          if (delta.palette) return;
+          try {
+            await this.wantPalette(m.paletteEtag);
+            return;
+          } catch (e) {
+            checked(abort.signal);
+            if (e instanceof CancelledError && since + 1 !== table.seq) return;
+            if (!(e instanceof StaleSnapshotError) || attempt >= 1) throw e;
+          }
+        }
+      } finally {
+        if (this.resyncAbort === abort) {
+          this.resyncing = null;
+          this.manifestDelta = null;
+          this.resyncAbort = null;
+          // Shards whose routes answered 412 may retry now: either their ETag moved on or the server agrees again.
+          for (const s of table.values()) s.stale = null;
+          this.scheduleShards();
+        }
+      }
+    };
+    return this.resyncing = run();
+  }
+
+  private applyShards({ changed, removed }: ReturnType<ShardTable['update']>): void {
+    for (const s of changed) this.shardChanged(s);
+    for (const s of removed) this.dropShard(s, true);
+  }
+
+  /**
+   * Installs the palette `tag` (single flight per tag; a newer tag supersedes an older load). Append-only: a palette
+   * shorter than the installed one is a late stale answer and is ignored. Emits a partial change without `shard`.
+   */
+  private wantPalette(tag: string): Promise<void> {
+    if (tag === this.paletteEtag) return Promise.resolve();
+    if (this.paletteLoad?.etag === tag) return this.paletteLoad.promise;
+    this.paletteLoad?.abort.abort();
+    const abort = new AbortController();
+    const table = this.table;
+    const promise = (async () => {
+      try {
+        const next = await this.fetchPalette(tag, abort.signal);
+        checked(abort.signal);
+        if (this.table !== table) throw new CancelledError();
+        const cur = this.palette;
+        if (cur && (next.blockStates.length < cur.blockStates.length || next.biomes.length < cur.biomes.length)) return;
+        this.palette = next;
+        this.paletteEtag = tag;
+        ++this.snapshot;
+        this.emit({ kind: 'partial', superChunks: [], snapshot: this.snapshot, etag: this.etag ?? tag });
+      } finally {
+        if (this.paletteLoad?.abort === abort) this.paletteLoad = null;
+      }
+    })();
+    this.paletteLoad = { etag: tag, abort, promise };
+    return promise;
+  }
+
+  private shardCurrent(s: ShardState, etag: string): boolean {
+    return !this.disposed && this.table !== null && this.table.get(s.key) === s && s.etag === etag;
+  }
+
+  private abortLoad(s: ShardState): void {
+    s.load?.abort();
+    this.endLoad(s);
+  }
+
+  private endLoad(s: ShardState): void {
+    s.load = null;
+    s.loading = null;
+    this.table?.loading.delete(s);
+  }
+
+  /** One shard event: everything displayed inside the shard is invalid from the new `snapshot` on. */
+  private shardEvent(s: ShardState): void {
+    ++this.snapshot;
+    this.emit({ kind: 'partial', superChunks: [], snapshot: this.snapshot, etag: this.etag!, shard: { x: s.x, z: s.z } });
+  }
+
+  /** The shard ETag moved on: its old load and frame attempts can never succeed. Old coordinates stay until reload. */
+  private shardChanged(s: ShardState): void {
+    this.abortLoad(s);
+    s.failures = 0;
+    s.retryAt = -Infinity;
+    s.stale = null;
+    for (const q of this.queue.values()) {
+      if (q.abort && shardOf(q.scX) === s.x && shardOf(q.scZ) === s.z) {
+        q.abort.abort();
+        q.abort = null; // re-pinned by pump() once the new coordinates are in
+      }
+    }
+  }
+
+  /** Evicts (or, with `remove`, deletes) a shard; emits its event when coordinates were loaded. */
+  private dropShard(s: ShardState, remove: boolean): void {
+    const table = this.table;
+    if (!table) return;
+    this.abortLoad(s);
+    const had = s.coords !== null;
+    if (had) table.setCoords(s, null, null);
+    if (remove) {
+      table.remove(s);
+      for (const q of this.queue.values()) {
+        if (q.abort && shardOf(q.scX) === s.x && shardOf(q.scZ) === s.z) { q.abort.abort(); q.abort = null; }
+      }
+    }
+    if (had) this.shardEvent(s);
+  }
+
+  private scheduleShards(): void {
+    if (this.disposed || !this.table || this.state !== 'ready') return;
+    if (this.scheduling) { this.rescheduled = true; return; }
+    this.scheduling = true;
+    try {
+      for (let pass = 0; pass < 4 && this.table; pass++) {
+        this.rescheduled = false;
+        this.planOnce(this.table);
+        if (!this.rescheduled) break;
+      }
+    } finally {
+      this.scheduling = false;
+    }
+    this.pump();
+  }
+
+  private planOnce(table: ShardTable): void {
+    const now = this.clock;
+    const wanted = table.wanted(this.views);
+    for (const s of wanted.keys()) s.used = now;
+    // Out of view: stop loading; an outdated list is evicted rather than refreshed.
+    for (const s of [...table.loading]) if (!wanted.has(s)) this.abortLoad(s);
+    for (const s of [...table.loaded]) if (!wanted.has(s) && s.loadedEtag !== s.etag && this.table === table) this.dropShard(s, false);
+    const todo = [...wanted].filter(([s]) => !s.load && s.loadedEtag !== s.etag && s.retryAt <= now && s.stale !== s.etag)
+      .sort((a, b) => a[1] - b[1]);
+    for (const [s] of todo) {
+      if (table.loading.size >= this.shardConcurrency || this.table !== table) break;
+      this.loadShard(table, s);
+    }
+    const idle = [...table.loaded].filter(s => !wanted.has(s));
+    if (idle.length > this.shardCache) {
+      idle.sort((a, b) => a.used - b.used);
+      for (const s of idle.slice(0, idle.length - this.shardCache)) if (this.table === table) this.dropShard(s, false);
+    }
+  }
+
+  /** Loads the coordinate list of `s.etag` (`/coords?sx=&sz=`); the previous list stays until it is installed. */
+  private loadShard(table: ShardTable, s: ShardState): void {
+    const etag = s.etag;
+    const abort = s.load = new AbortController();
+    const signal = abort.signal;
+    table.loading.add(s);
+    this.stats.shardCoords++;
+    s.loading = (async () => {
+      try {
+        const url = versioned(this.coordsUrl!, etag, `sx=${s.x}&sz=${s.z}`);
+        const res = await this.getPinned(url, etag, 8 + 8 * SHARD_MAX_COUNT, signal, () => this.shardCurrent(s, etag), 'coords');
+        checked(signal);
+        if (!this.shardCurrent(s, etag)) return;
+        if (res.status === 204) {
+          this.manifestDelta?.keys.add(s.key);
+          this.dropShard(s, true);
+          this.scheduleShards(); return;
+        }
+        if (res.status === 412 || res.status === 404) throw new StaleSnapshotError();
+        const coords = res.bytes && decodeCoords(res.bytes, s.count);
+        if (!coords || !inShard(coords, s.x, s.z)) throw new HttpError(res.status, `invalid coordinate list for shard ${s.key}`);
+        // New content may use palette ids that are still loading: the palette change is announced first.
+        while (this.paletteLoad) await abortable(this.paletteLoad.promise.catch(() => {}), signal);
+        checked(signal);
+        if (!this.shardCurrent(s, etag)) return;
+        this.endLoad(s);
+        s.failures = 0;
+        s.retryAt = -Infinity;
+        s.stale = null;
+        table.setCoords(s, coords, etag);
+        this.shardEvent(s);
+      } catch (e) {
+        if (signal.aborted) return;
+        if (s.load === abort) this.endLoad(s);
+        s.failures++;
+        s.retryAt = this.clock + Math.min(30_000, 1000 * 2 ** (s.failures - 1));
+        if (e instanceof StaleSnapshotError && this.shardCurrent(s, etag)) {
+          this.stats.stale++;
+          s.stale = etag;
+          void this.resync().catch(() => {});
+        }
+      } finally {
+        if (!signal.aborted) {
+          this.scheduleShards();
+        }
+      }
+    })();
   }
 
   private async loadOnce(signal: AbortSignal, batch: Refresh): Promise<Snapshot> {
@@ -731,54 +1204,73 @@ export class VmapClient {
     if (![2, 3, 4].includes(lod) || ![8, 16].includes(span) || !Number.isSafeInteger(mx) || !Number.isSafeInteger(mz) ||
         mx < -(2 ** 31) || mx >= 2 ** 31 || mz < -(2 ** 31) || mz >= 2 ** 31) throw new RangeError('invalid macro tile');
     if (this.state !== 'ready' || !this.etag) throw new StaleSnapshotError('snapshot not ready');
+    if (this.table) return this.fetchShardMacro(this.table, lod, mx, mz, span, signal ?? new AbortController().signal);
     const etag = this.etag, snapshot = this.snapshot;
     const url = versioned(this.macroUrl, etag, `lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`);
     const body = await this.packet('macro', url, etag, snapshot, signal ?? new AbortController().signal);
     return body ? { lod, span, mx, mz, bytes: body.buffer, etag, snapshot } : null;
   }
 
-  /** Both optional packet routes share retry, version checks and capability detection.
-   * null = no frame (204); undefined = unsupported, use the directory/Range path. */
-  private async packet(route: 'frame' | 'macro', url: string, etag: string, snapshot: number, signal: AbortSignal) {
-    const flag = route === 'macro' ? 'macroSupported' : 'frameSupported';
-    const max = route === 'macro' ? MACRO_MAX_BYTES : MAX_BLOCK + 8;
-    const current = () => !this.disposed && this.snapshot === snapshot && this.etag === etag;
+  /**
+   * A macro tile lies in exactly one shard: pin it only to that shard's ETag, never the world ETag. 412/404 refresh the manifest (never a global reset) and reject with StaleSnapshotError.
+   * `snapshot` is the client snapshot when the request started.
+   */
+  private async fetchShardMacro(table: ShardTable, lod: number, mx: number, mz: number, span: number, signal: AbortSignal): Promise<MacroData> {
+    const key = shardKey(shardOf(mx * span), shardOf(mz * span));
+    let s = table.get(key);
+    // Do not fetch against a pin that is about to retire: wait for the shard's coordinates or the manifest.
+    if (s?.loading) await abortable(s.loading.catch(() => {}), signal);
+    if (s && s.stale === s.etag && this.resyncing) await abortable(this.resyncing.catch(() => {}), signal);
+    checked(signal);
+    if (this.table !== table || this.state !== 'ready') throw new StaleSnapshotError();
+    s = table.get(key);
+    if (!s) throw new StaleSnapshotError('macro shard no longer exists');
+    const etag = s.etag, snapshot = this.snapshot;
+    const current = () => this.shardCurrent(s, etag);
+    const url = versioned(this.macroUrl!, etag, `lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`);
+    const res = await this.getPinned(url, etag, MACRO_MAX_BYTES, signal, current, 'macro', () => { this.stats.macro++; });
+    if (res.status === 412 || res.status === 404) {
+      this.stats.stale++;
+      s.stale = etag;
+      void this.resync().catch(() => {});
+      throw new StaleSnapshotError(`macro tile of shard ${key} changed (${res.status})`);
+    }
+    if (!res.bytes) throw new HttpError(res.status, `macro: unexpected ${res.status} on a sharded world`);
+    this.macroSupported = true;
+    return { lod, span, mx, mz, bytes: res.bytes.buffer, etag, snapshot };
+  }
+
+  /**
+   * One pinned GET with transient retries. 204/400/404/405/412/501, and a 200 for another ETag, are returned
+   * without a body for the caller to interpret; a 200 for `etag` carries its bytes. Throws StaleSnapshotError
+   * as soon as `current()` turns false.
+   */
+  private async getPinned(url: string, etag: string, max: number, signal: AbortSignal, current: () => boolean, label: string,
+    onAttempt?: () => void): Promise<{ status: number; tag: string | null; bytes: Uint8Array<ArrayBuffer> | null }> {
     for (let attempt = 0; ; attempt++) {
       checked(signal);
-      if (route === 'macro') this.stats.macro++;
+      onAttempt?.();
       let r: Response | undefined;
       let delay = Math.min(8000, 400 * 2 ** (attempt + 1));
       try {
         try { r = await this.pinnedFetch(url, etag, signal); }
-        catch (e) { throw new HttpError(503, `${route} fetch failed: ${e}`); }
+        catch (e) { throw new HttpError(503, `${label} fetch failed: ${e}`); }
         checked(signal);
         if (!current()) throw new StaleSnapshotError();
-        if (r.status === 412) {
-          const prev = this.packetRejected[route];
-          if (prev?.etag === etag && prev.snapshot !== snapshot) { this[flag] = false; return undefined; }
-          this.packetRejected[route] = { etag, snapshot };
-          if (route === 'macro') { this.stats.stale++; void this.open('reset').catch(() => {}); }
-          throw new StaleSnapshotError(); // queued /frame requests are re-pinned by start()
-        }
-        const absent = route === 'frame' && r.status === 204;
-        if ([400, 404, 405, 501].includes(r.status) || ((absent || r.status === 200) && r.headers.get('ETag') !== etag)) {
-          this[flag] = false;
-          return undefined;
-        }
-        if (absent) { this[flag] = true; return null; }
+        const tag = r.headers.get('ETag');
+        if ([204, 400, 404, 405, 412, 501].includes(r.status) || (r.status === 200 && tag !== etag)) return { status: r.status, tag, bytes: null };
         if (r.status !== 200) {
           const retry = Number(r.headers.get('Retry-After'));
           if (retry > 0) delay = Math.min(10, retry) * 1000;
-          throw new HttpError(r.status, `${route}: expected 200, got ${r.status}`);
+          throw new HttpError(r.status, `${label}: expected 200, got ${r.status}`);
         }
         const cl = r.headers.get('Content-Length'), coding = r.headers.get('Content-Encoding');
-        if (cl !== null && (!/^\d+$/.test(cl) || Number(cl) > max)) throw new HttpError(413, `${route} response too large`);
+        if (cl !== null && (!coding || coding === 'identity') && (!/^\d+$/.test(cl) || Number(cl) > max)) throw new HttpError(413, `${label} response too large`);
         const bytes = cl !== null && (!coding || coding === 'identity')
           ? await exactBody(r, Number(cl), signal) : await boundedBody(r, max, signal);
         checked(signal);
         if (!current()) throw new StaleSnapshotError();
-        this[flag] = true;
-        return bytes;
+        return { status: 200, tag, bytes };
       } catch (e) {
         checked(signal);
         if (!(e instanceof HttpError) || !transient(e.status) || attempt >= this.retries) throw e;
@@ -789,10 +1281,46 @@ export class VmapClient {
     }
   }
 
+  /** Both optional packet routes share retry, version checks and capability detection.
+   * null = no frame (204); undefined = unsupported, use the directory/Range path. */
+  private async packet(route: 'frame' | 'macro', url: string, etag: string, snapshot: number, signal: AbortSignal) {
+    const flag = route === 'macro' ? 'macroSupported' : 'frameSupported';
+    const max = route === 'macro' ? MACRO_MAX_BYTES : MAX_BLOCK + 8;
+    const current = () => !this.disposed && this.snapshot === snapshot && this.etag === etag;
+    const res = await this.getPinned(url, etag, max, signal, current, route, route === 'macro' ? () => { this.stats.macro++; } : undefined);
+    if (res.status === 412) {
+      const prev = this.packetRejected[route];
+      if (prev?.etag === etag && prev.snapshot !== snapshot) { this[flag] = false; return undefined; }
+      this.packetRejected[route] = { etag, snapshot };
+      if (route === 'macro') { this.stats.stale++; void this.open('reset').catch(() => {}); }
+      throw new StaleSnapshotError(); // queued /frame requests are re-pinned by start()
+    }
+    if (res.bytes) { this[flag] = true; return res.bytes; }
+    if (route === 'frame' && res.status === 204 && res.tag === etag) { this[flag] = true; return null; }
+    if (route === 'macro' && res.status === 204) throw new HttpError(204, 'macro: expected 200, got 204');
+    this[flag] = false;
+    return undefined;
+  }
+
   private async fetchFrame(q: QueuedRequest, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null | undefined> {
     const url = versioned(this.frameUrl!, etag, `lod=${q.lod}&x=${q.scX}&z=${q.scZ}`);
     const body = await this.packet('frame', url, etag, snapshot, signal);
     if (!body) return body;
+    return this.frameData(q, body, etag, snapshot);
+  }
+
+  /** Sharded frame pinned to the shard ETag. 412/404 → StaleSnapshotError (the caller refreshes the manifest). */
+  private async fetchShardFrame(q: QueuedRequest, s: ShardState, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null> {
+    const url = versioned(this.frameUrl!, etag, `lod=${q.lod}&x=${q.scX}&z=${q.scZ}`);
+    const res = await this.getPinned(url, etag, MAX_BLOCK + 8, signal, () => this.shardCurrent(s, etag), 'frame');
+    if (res.status === 204) return null;
+    if (res.status === 412 || res.status === 404) throw new StaleSnapshotError(`shard ${s.key} changed (${res.status})`);
+    if (!res.bytes) throw new HttpError(res.status, `frame: unexpected ${res.status} on a sharded world`);
+    this.frameSupported = true;
+    return this.frameData(q, res.bytes, etag, snapshot);
+  }
+
+  private frameData(q: QueuedRequest, body: Uint8Array<ArrayBuffer>, etag: string, snapshot: number): FrameData {
     if (body.length <= 8) throw new HttpError(200, 'short frame body');
     const v = new DataView(body.buffer, body.byteOffset, 8);
     const uncompressedSize = v.getUint32(0, true), crc32 = v.getUint32(4, true);
@@ -822,6 +1350,7 @@ export class VmapClient {
   }
 
   get inFlight(): number { return this.active; }
+  get loadingShardCoords(): boolean { return !!this.table?.loading.size; }
 
   private failQueue(err: Error): void {
     for (const q of this.queue.values()) {
@@ -834,7 +1363,7 @@ export class VmapClient {
   private pump(): void {
     if (this.dirLoad) return;
     const direct = this.frameUrl !== null && this.frameSupported !== false;
-    if (this.state === 'ready' && !this.directoryLoaded && !direct) {
+    if (!this.table && this.state === 'ready' && !this.directoryLoaded && !direct) {
       // Lazy snapshot: absent frames resolve from the coordinate list; the rest wait for one shared load.
       let waiting = false;
       for (const q of this.queue.values()) {
@@ -850,27 +1379,34 @@ export class VmapClient {
     }
     while (this.state === 'ready' && this.active < this.concurrency) {
       let best: QueuedRequest | null = null;
-      for (const q of this.queue.values()) if (!q.abort && (!best || q.priority < best.priority)) best = q;
+      let shard: ShardState | undefined;
+      for (const q of this.queue.values()) {
+        if (q.abort || (best && q.priority >= best.priority)) continue;
+        const s = this.table?.forSuperChunk(q.scX, q.scZ);
+        if (s && (s.load || s.stale === s.etag)) continue;
+        best = q;
+        shard = s;
+      }
       if (!best) return;
-      // Direct frames need no directory: the coordinate list already says whether a frame exists.
-      const entry = this.find(best.lod, best.scX, best.scZ);
-      if (direct ? !this.hasFrame(best.lod, best.scX, best.scZ) : !entry) {
+      const entry = direct ? undefined : this.find(best.lod, best.scX, best.scZ);
+      if (direct || this.table ? !this.hasFrame(best.lod, best.scX, best.scZ) : !entry) {
         this.queue.delete(best.key);
         best.result.resolve(null);
-      } else void this.start(best, direct ? undefined : entry);
+      } else void this.start(best, entry, shard);
     }
   }
 
-  private async start(q: QueuedRequest, entry: VmapEntry | undefined): Promise<void> {
+  private async start(q: QueuedRequest, entry?: VmapEntry, shard?: ShardState): Promise<void> {
     const controller = q.abort = new AbortController();
     const signal = controller.signal;
-    const etag = this.etag!;
+    const etag = shard?.etag ?? this.etag!;
     const snapshot = this.snapshot;
     this.active++;
     this.stats.frames++;
     try {
       let frame: FrameData | null | undefined;
-      if (entry) {
+      if (shard) frame = await this.fetchShardFrame(q, shard, etag, snapshot, signal);
+      else if (entry) {
         const { bytes } = await this.range(entry.dataOffset, entry.compressedSize, etag, this.length, signal);
         frame = { entry, bytes: bytes.buffer, etag, snapshot };
       } else frame = await this.fetchFrame(q, etag, snapshot, signal);
@@ -883,11 +1419,17 @@ export class VmapClient {
       const err = e instanceof Error ? e : new Error(String(e));
       if (err instanceof StaleSnapshotError || err instanceof RangeRejected) {
         // A concurrent refresh already retired this snapshot: its rebuild serves the request; never reset the new one.
-        if (this.snapshot !== snapshot || this.etag !== etag) { q.abort = null; return; }
+        if (shard ? !this.shardCurrent(shard, etag) : this.snapshot !== snapshot || this.etag !== etag) { q.abort = null; return; }
         this.stats.stale++;
         if (++q.reloads > 8) {
           this.queue.delete(q.key);
           q.result.reject(err);
+        }
+        if (shard) {
+          q.abort = null;
+          shard.stale = etag;
+          void this.resync().catch(() => {});
+          return;
         }
         // 416 alone does not establish a new snapshot. Recheck the header; the rejected range
         // stays blocked if the tag is unchanged, otherwise classify() forces a full reset.

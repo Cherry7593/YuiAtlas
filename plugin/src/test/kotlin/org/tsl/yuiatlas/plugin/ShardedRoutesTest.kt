@@ -232,6 +232,26 @@ class ShardedRoutesTest {
         assertEquals(404, get(p, "/api/v1/worlds/nowhere/shards").statusCode())
     }
 
+    @Test fun `shards and palette announce X-YuiAtlas-If-Match v on 200 304 412 and HEAD`() {
+        val store = newStore()
+        store.putAll(listOf(sc(0, 0)), 1L)
+        val (_, p) = serve(store)
+        val m = manifest(p)
+        for ((path, tag) in listOf(Routes.SHARDS to m.worldEtag, Routes.PALETTE to m.paletteEtag)) {
+            assertEquals("v", ok(get(p, path), "GET $path").header("x-yuiatlas-if-match"), "200 $path")
+            assertEquals("v", ok(p.exchange("HEAD", path), "HEAD $path").header("x-yuiatlas-if-match"), "HEAD $path")
+            val nm = get(p, path, mapOf("If-None-Match" to tag))
+            assertEquals(304, nm.statusCode())
+            assertEquals("v", nm.header("x-yuiatlas-if-match"), "304 $path")
+            val st = get(p, path, ifMatch("\"old\""))
+            assertEquals(412, st.statusCode())
+            assertEquals("v", st.header("x-yuiatlas-if-match"), "412 $path")
+            // 宣告后 v=...&if-match=v 作强前置条件：版本不符必 412，相符 200
+            assertEquals(200, get(p, "$path?v=${tag.removeSurrounding("\"")}&if-match=v").statusCode())
+            assertEquals(412, get(p, "$path?v=old&if-match=v").statusCode())
+        }
+    }
+
     // ------------------------------------------------------------ update isolation
 
     @Test fun `updating shard B keeps shard A pinned coords macro and frame 200 and immutable`() {
