@@ -8,6 +8,9 @@ import { WorldStream } from './stream/worldStream';
 import { MeshWorkerPool } from './worker/pool';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
 import { Hud } from './ui/hud';
+import { createBridge, loadExtensions } from './ext/bridge';
+import { LayerStore } from './ext/layers';
+import { ExtOverlay } from './ext/overlay';
 
 const EMPTY = '该世界暂无地图数据，可在游戏内执行 /yuiatlas render all 开始生成';
 const NO_PACK = '尚未加载原版资源包，当前以纯色方块预览';
@@ -98,11 +101,45 @@ async function start() {
     pendingUpdate = mergeUpdate(pendingUpdate, id, etag, coords, shards, paletteEtag);
     flushMapUpdate();
   };
-  const syncLive = () => { if (world) hud.live(live.players, live.markers.get(world.id) ?? [], world.id); };
+  const syncLive = () => { if (world) hud.live(live.players, live.markers.get(world.id) ?? [], world.id, overlay.listed()); };
+  // Plugin marker sets (server, per world) and page-local client layers; see docs/http-api-v1.md §9.
+  const layers = new LayerStore(api.base);
+  const overlay = new ExtOverlay(layers, syncLive);
+  // One request in flight per world; notifications during it cause exactly one follow-up fetch, so a
+  // slow link under a steady stream of updates still applies results. A world switch supersedes it.
+  let setsSeq = 0, setsBusy: string | null = null, setsAgain = false;
+  const loadMarkerSets = async (id: string) => {
+    if (setsBusy === id) { setsAgain = true; return; }
+    const seq = ++setsSeq;
+    setsBusy = id; setsAgain = false;
+    try {
+      const json = await api.markerSets(id);
+      if (seq === setsSeq && !stopped) layers.setServer(id, json);
+    } catch (err) {
+      // Older servers and static hosting have no such route: no extension layers.
+      if (!(err instanceof HttpError && err.status === 404)) console.warn('YuiAtlas', err);
+    } finally {
+      if (seq === setsSeq) {
+        setsBusy = null;
+        if (setsAgain && !stopped && world?.id === id) void loadMarkerSets(id);
+      }
+    }
+  };
+  const ext = createBridge({
+    camera, layers,
+    world: () => world?.id ?? null,
+    worlds: () => worlds,
+    select: id => select(id, false),
+    project: p => renderer.project(p),
+    overlayRoot: () => overlay.root,
+  });
   const live = new LiveSocket(api.liveUrl(), {
     status: s => hud.status(s), players: syncLive, markers: syncLive,
+    markerSets: id => { if (world?.id === id) void loadMarkerSets(id); },
     snapshot: missed => {
       syncLive();
+      // The first page load fetched before the socket existed: every snapshot re-validates (cheap 304).
+      if (world) void loadMarkerSets(world.id);
       if (missed) client?.open('reset').catch(report);
       void scheduleMeta();
     },
@@ -110,10 +147,19 @@ async function start() {
   });
 
   function select(id: string, initial: boolean) {
+    const before = world?.id ?? null;
+    switchWorld(id, initial);
+    // Notify only once the camera and streams belong to the new world (listeners may flyTo or select again).
+    if ((world?.id ?? null) !== before) ext.emit('worldChanged', world?.id ?? null);
+  }
+
+  function switchWorld(id: string, initial: boolean) {
     clearPendingUpdate(); applying = null; firstView = true;
     stream?.dispose(); client?.dispose(); stream = undefined; client = undefined;
     world = worlds.find(w => w.id === id) ?? worlds[0];
     hud.worlds(worlds, world?.id ?? '');
+    layers.setWorld(world?.id ?? null);
+    if (world) void loadMarkerSets(world.id);
     if (!world) { message = EMPTY; notices(); return; }
     message = ''; syncLive(); notices();
     const useLink = initial && (!link.world || link.world === world.id);
@@ -194,9 +240,12 @@ async function start() {
   try { await refresh(true); } catch (err) { stop(); throw err; }
   if (stopped) return;
   live.start();
+  window.yuiAtlas = ext.bridge;
+  ext.emit('ready');
+  void loadExtensions(api.fetchFn, api.base, document);
   // Resource-pack replacements don't necessarily publish a new map frame.
   timer = window.setInterval(scheduleMeta, 30_000);
-  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0;
+  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0, lastPose = '';
   const empty = new Set<string>();
   const hudStats = () => stream?.hudStats ?? { macro: 0, detail: 0 };
   const tick = (now: number) => {
@@ -221,7 +270,12 @@ async function start() {
       canvas.dataset.shadowPasses = String(s.shadowPasses); canvas.dataset.chunks = String(s.chunks);
       canvas.dataset.macroChunks = String(s.macroChunks);
     }
+    overlay.update(camera, renderer.clip, renderer.project);
     hud.update(dt, fps, hudStats, renderer.project);
+    if (ext.listening('cameraMove')) {
+      const pose = `${camera.mode},${camera.eye().join()},${camera.yaw},${camera.pitch}`;
+      if (pose !== lastPose) { lastPose = pose; ext.emit('cameraMove', ext.bridge.getCamera()); }
+    }
     if (world && now - lastLink > 750) {
       lastLink = now;
       const url = buildDeepLink(base, world.id, ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()));

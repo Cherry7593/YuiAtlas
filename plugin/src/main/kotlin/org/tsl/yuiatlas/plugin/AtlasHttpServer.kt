@@ -339,6 +339,8 @@ class AtlasHttpServer(
             path == listOf("resources", "baked.json") -> serveBaked(ex)
             path.size == 3 && path[0] == "resources" && path[1] == "atlas" -> serveAtlas(ex, path[2])
             path.size >= 3 && path[0] == "worlds" && path[1].isNotEmpty() -> routeWorld(ex, path[1], path.subList(2, path.size))
+            path == listOf("ext", "manifest.json") -> sendJson(ex, api.extManifest(), CACHE_REVALIDATE, etag = true)
+            path.size >= 3 && path[0] == "ext" -> serveExtAsset(ex, path[1], path.subList(2, path.size))
             else -> sendError(ex, 404)
         }
     }
@@ -357,7 +359,35 @@ class AtlasHttpServer(
             "frame" -> serveFrame(ex, world)
             "shards" -> serveManifest(ex, world)
             "palette" -> servePalette(ex, world)
+            "marker-sets" -> serveMarkerSets(ex, world)
             else -> sendError(ex, 404)
+        }
+    }
+
+    // ---------------------------------------------------------------- 插件扩展
+
+    /** 扩展标记图层：JSON、强 ETag（正文摘要）、`no-cache`，可协商 gzip（按 ETag 缓存压缩结果） */
+    private fun serveMarkerSets(ex: Exchange, world: String) {
+        ex.vary += "Accept-Encoding"
+        val body = api.markerSets(world) ?: return sendError(ex, 404)
+        val v = validate(ex, listOf(body.etag), CACHE_REVALIDATE, identity = false) ?: return
+        val head = v.head(200).set("Content-Type", body.contentType)
+        if (!acceptsGzip(ex)) return send(ex, head, body.bytes)
+        val gz = derived.getOrBuild("msets\u0000$world", body.etag, ::bytesWeight) { HttpEncoding.gzip(body.bytes) }
+        send(ex, head.set("Content-Encoding", "gzip"), gz)
+    }
+
+    /**
+     * 扩展静态资源 `/api/v1/ext/{namespace}/{path…}`：命名空间与每个路径段都必须是安全 ASCII（`.`、`..`、空段、
+     * 隐藏文件一律 404，绝不触碰文件系统）。按注册的类型输出，强 ETag，`no-cache`，不支持 Range。
+     */
+    private fun serveExtAsset(ex: Exchange, namespace: String, path: List<String>) {
+        // 段已逐个解码：段内的 %2F 不得被当成分隔符拼出别名
+        if (path.any { '/' in it }) return sendError(ex, 404)
+        val asset = api.extAsset(namespace, path.joinToString("/")) ?: return sendError(ex, 404)
+        val bytes = asset.bytes
+        serveRanged(ex, bytes.size.toLong(), asset.etag, asset.contentType, CACHE_REVALIDATE, null, ranges = false) { offset, n ->
+            bytes.copyOfRange(offset.toInt(), offset.toInt() + n)
         }
     }
 

@@ -35,6 +35,9 @@
 | `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；会协商 gzip（另一条是 `/index`） |
 | `GET`/`HEAD` | `/api/v1/resources/atlas/{i}.png?v={resourcesHash}` | 无 | 一年，`immutable` | 无损 PNG 图集页，见 4.4 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/marker-sets` | 无 | `no-cache` + 强 ETag | 插件注册的标记图层，可 gzip，见 9.2 |
+| `GET`/`HEAD` | `/api/v1/ext/manifest.json` | 无 | `no-cache` + 强 ETag | 网页扩展清单，见 9.3 |
+| `GET`/`HEAD` | `/api/v1/ext/{namespace}/{path…}` | 无 | `no-cache` + 强 ETag | 插件注册的网页扩展资源，见 9.3 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/index` | 无 | `no-cache` + 强 ETag | 同一快照的目录区间原字节，可 gzip，不支持 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/coords` | 无 | `no-cache` + 强 ETag | 同一快照的 LOD0 超区块坐标差分紧凑列表（YCR1），可 gzip，不支持 Range；分片世界可加 `?sx=&sz=` 只取一个分片，见 5.7 |
@@ -542,6 +545,14 @@ ETag: "…"
 
 `markers` 是该世界的完整新列表，整体替换。
 
+**marker_sets_updated**（插件改动了该世界的标记图层，见第 9 节）：
+
+```json
+{"type": "marker_sets_updated", "world": "world"}
+```
+
+不带内容，客户端按需重新 `GET /api/v1/worlds/{world}/marker-sets`（带条件请求即可）。服务端把同一世界约 250 ms 内的连续改动合并为一条；只对已启用的世界推送。断线重连后的 `snapshot` 不含图层，客户端应自行重新拉取当前世界。
+
 ### 6.2 保活、慢消费者、必须重连
 
 - 读空闲约 30 秒发 ping；客户端应按 RFC 回 pong（浏览器通常自动回）。连续约 75 秒没有任何入站帧则服务端发 `1001` / `idle timeout`。
@@ -571,6 +582,92 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 只有 `baked.json`、`/index` 与 `/coords` 可能是 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
+- 只有 `baked.json`、`/index`、`/coords` 与 `/marker-sets` 可能是 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
 - 分片世界里，世界 ETag、分片 ETag 和调色板 ETag 是三个不同的校验器；只有 `/frame`、`/macro` 同时接受分片与世界 ETag，其余路由只认自己那一个。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。
+
+## 9. 插件扩展
+
+其他服务端插件可以往地图里加标记图层、往地图页注入脚本与样式。HTTP 依旧只读：内容只能由服务端插件经 Java/Kotlin API 写入，网页和外部客户端无法改动。
+
+### 9.1 服务端 API
+
+YuiAtlas 启用时把 `org.tsl.yuiatlas.api.YuiAtlasApi` 注册进 Bukkit `ServicesManager`，停用时注销（`unregisterAll`）并清空全部注册内容。附属插件在 `plugin.yml` 里 `depend`（或 `softdepend`）`YuiAtlas`，然后：
+
+```kotlin
+val atlas = server.servicesManager.load(YuiAtlasApi::class.java) ?: return
+val road = LineMarker("r1", "中央大道", null, listOf(Point3d(0.0, 64.0, 0.0), Point3d(200.0, 64.0, 0.0)), "#f0a030")
+// id, label, owner, toggleable, defaultHidden, sorting, markers
+atlas.putMarkerSet("world", "roads", MarkerSetSpec("roads", "道路", "yuiroad", true, false, 0, mapOf("r1" to road)))
+```
+
+- 方法全部线程安全、不阻塞，可在任意异步或区域线程调用。注册内容只在内存里，`/yuiatlas reload` 不清空，服务器重启后由附属插件重新注册。附属插件停用时应调用 `clearMarkerSetsByOwner(owner)` 与 `unregisterWebExtension(namespace)`。
+- `worldIds()`：当前启用的世界 id；`publicUrl()`：配置的 `web.public-url`（无末尾 `/`），未配置为 `null`。
+- `putMarkerSet(world, setId, set)` 整体替换一个图层（内容不变时不推送）；`removeMarkerSet`；`clearMarkerSetsByOwner(owner)` 清掉所有世界里该 owner 的图层。可以给尚未启用的世界登记图层，但只有启用的世界能通过 HTTP 读到、收到推送。
+- 校验失败抛 `IllegalArgumentException`，超出容量（每世界 256 个图层、每图层 20000 个标记 / 200000 个点、扩展资源单个 4 MiB / 合计 64 MiB）抛 `IllegalStateException`：
+  - `setId`、标记 id、`owner`：1..128 个 ASCII 字母数字或 `_ . : -`，首字符为字母数字；`markers` 的键必须等于标记 id。
+  - `label` 单行、1..128 字符；`detail` 最多 4000 字符，可含换行。网页端一律当纯文本显示。
+  - 颜色只接受 `#RGB`、`#RRGGBB`、`#RRGGBBAA`、`rgba(r, g, b, a)`（r/g/b 为 0..255 整数，a 为 0..1）。
+  - `iconUrl` 只接受 `data:image/svg+xml;base64,…`、`data:image/png;base64,…`（最长 64 KiB）或本服务的扩展资源路径 `/api/v1/ext/{namespace}/{path}`；拒绝 `javascript:`、`http(s):`、协议相对地址和其他任何形式。
+  - 坐标有限；`0 ≤ minDistance ≤ maxDistance`（`maxDistance` 可为正无穷）；`alpha`、`fillAlpha` 在 0..1；`lineWidth` 在 (0, 64]；折线至少 2 点，多边形至少 3 点；`maxY` 为空或 ≥ `minY`；`iconAnchorX/Y` 在 0..512。
+- 网页扩展：`registerWebAsset(namespace, path, contentType, bytes)` 注册资源；命名空间为 1..64 个 ASCII 字母数字或 `_ -`；路径为 1..16 段、以 `/` 分隔，每段 1..128 个 ASCII 字母数字或 `_ . -` 且首字符为字母数字或 `_`（因此不会出现 `.`、`..`、空段或隐藏文件）。类型白名单：`text/javascript`（`application/javascript` 同义）、`text/css`、`application/json`、`text/plain`、`image/png|svg+xml|webp|jpeg|gif`、`font/woff2|woff`、`application/wasm`、`application/octet-stream`，参数只允许 `charset=utf-8`。`registerWebScript` / `registerWebStyle` 只能登记已注册且类型分别为 JavaScript / CSS 的资源。`unregisterWebExtension(namespace)` 移除该命名空间的全部资源与登记。
+- 发布 Jar 里的 Kotlin 运行时已重定位，公共 API 对调用方（Java 或 Kotlin）而言是普通 Java 类：只能按位置传参、不能用具名参数，构造器提供 `@JvmOverloads` 生成的尾部默认参数重载（如上例 `LineMarker` 省略了 `alpha` 之后的参数）；要设置中间的参数，就把它之前的参数全部写出。
+
+### 9.2 `GET /api/v1/worlds/{world}/marker-sets`
+
+未知世界 `404`。已知世界没有图层时 `200` 且正文 `[]`。`Cache-Control: no-cache`，强 ETag 为正文 UTF-8 字节 SHA-256 前 32 个十六进制字符；条件请求与 `v=` 同 5.6；接受 gzip 时 `Content-Encoding: gzip`（ETag 不变），`Vary: Accept-Encoding`，不支持 Range。
+
+正文是按 `(sorting, id)` 升序的图层数组：
+
+```json
+[
+  {
+    "id": "roads", "label": "道路", "owner": "yuiroad", "toggleable": true, "defaultHidden": false, "sorting": 0,
+    "markers": [
+      {"type": "poi", "id": "p1", "label": "车站", "detail": null, "x": 10.5, "y": 64.0, "z": -3.0,
+       "iconUrl": "/api/v1/ext/yuiroad/icons/station.svg", "iconAnchorX": 16, "iconAnchorY": 16,
+       "minDistance": 0.0, "maxDistance": 2000.0, "listed": true},
+      {"type": "line", "id": "r1", "label": "中央大道", "detail": null, "points": [[0.0, 64.0, 0.0], [200.0, 64.0, 0.0]],
+       "color": "#f0a030", "alpha": 1.0, "lineWidth": 2.0, "depthTest": false, "minDistance": 0.0, "maxDistance": null, "listed": true},
+      {"type": "shape", "id": "z1", "label": "主城", "detail": "多行\n说明", "polygon": [[0.0, 0.0], [64.0, 0.0], [64.0, 64.0]],
+       "minY": 60.0, "maxY": 90.0, "lineColor": "#ffffff", "fillColor": "rgba(80, 160, 255, 0.5)", "fillAlpha": 0.25,
+       "lineWidth": 2.0, "depthTest": false, "minDistance": 0.0, "maxDistance": null, "listed": false}
+    ]
+  }
+]
+```
+
+- 标记按注册顺序排列；`type` 为 `poi` | `line` | `shape`，未知类型应忽略。
+- `maxDistance` 为 `null` 表示不限远。距离裁切用相机眼点到标记的距离：兴趣点取其坐标，折线与多边形取外包盒上的最近点。
+- `points` 为 `[x, y, z]`，`polygon` 为水平面上的 `[x, z]`，位于 `minY`；`maxY` 非空时画成立体框（底面、顶面与竖边）。
+- `depthTest` 为兼容 BlueMap 而保留：当前网页矢量层始终叠加在地形之上。
+- `listed: true` 的标记出现在侧边栏「查找 · 地标」列表里（可搜索、点击定位）。
+
+### 9.3 网页扩展资源
+
+`GET /api/v1/ext/manifest.json`：`no-cache` + 强 ETag（同 `/meta`），按注册顺序列出要自动加载的资源路径（站内绝对路径）：
+
+```json
+{"scripts": ["/api/v1/ext/yuiroad/search.js"], "styles": ["/api/v1/ext/yuiroad/search.css"]}
+```
+
+`GET /api/v1/ext/{namespace}/{path…}`：返回注册时的字节，`Content-Type` 为规范化后的注册类型（文本类带 `; charset=utf-8`），强 ETag 为内容摘要，`Cache-Control: no-cache`，`If-Match` 不符 `412`、`If-None-Match` 命中 `304`，不支持 Range。命名空间或任一路径段不合法（含 `.`、`..`、空段、隐藏文件、`\`，不论是否百分号编码）以及未注册的资源一律 `404`；这些路由只查内存注册表，从不访问文件系统。
+
+地图页在 `window.yuiAtlas` 就绪后请求清单（`404`、非 JSON 或网络错误时静默跳过，例如纯静态托管），只接受 `/api/v1/ext/` 前缀且解析后与页面同源的条目，相对页面基址解析（兼容子路径反向代理），先插入样式再按顺序插入脚本（经典脚本、`async = false`），同一地址每页只插入一次。
+
+### 9.4 前端桥接 `window.yuiAtlas`
+
+扩展脚本运行在地图页内，通过冻结的 `window.yuiAtlas` 对象（`version: 1`）与地图交互：
+
+| 成员 | 说明 |
+|---|---|
+| `getWorld(): string \| null` / `getWorlds(): WorldMeta[]` | 当前世界 id / 世界列表（同 `/meta` 的 `worlds`） |
+| `getCamera()` | `{ mode, x, y, z, yaw, pitch, distance }`：`mode` 为 `orbit` \| `top` \| `fly`；坐标为环绕焦点（飞行模式为眼点）；`yaw`、`pitch` 为角度（度），`yaw` 0 朝北（-Z）、顺时针为正 |
+| `flyTo(x, y, z, distance?)` | 平滑飞到某点；坐标非有限数抛 `TypeError` |
+| `selectWorld(worldId)` | 切换到已知世界，未知 id 忽略 |
+| `project(x, y, z): [number, number] \| null` | 世界坐标 → 视口 CSS 像素，不在画面内为 `null` |
+| `addClientLayer(id, spec)` / `removeClientLayer(id)` | 纯前端图层：`spec` 与 9.2 的图层结构相同（`id` 取参数，`markers` 可为数组或按 id 的对象，可选 `world` 限定世界），校验规则同服务端，非法标记被丢弃；绝不被 `marker_sets_updated` 覆盖 |
+| `on(event, listener): () => void` | 事件：`ready`（参数为桥接对象；晚订阅也会异步收到一次）、`worldChanged`（新世界 id）、`cameraMove`（同 `getCamera()`，相机变化的帧才发）。返回取消订阅函数；监听器抛错只记日志 |
+| `getOverlayRoot(): HTMLElement` | 铺满地图视口、自身不拦截指针的容器，挂扩展按钮与浮层；其直接子元素可接收点击 |
+
+侧边栏「图层」在存在可开关（`toggleable`）图层时多出对应开关，没有时不显示；开关状态在图层刷新与切换世界后保留。兴趣点点击弹出纯文本详情（`textContent`），折线与多边形画在地图上方的高 DPI 二维画布上，按距离裁切。

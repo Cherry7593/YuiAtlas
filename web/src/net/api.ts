@@ -63,7 +63,8 @@ export type LiveMessage =
   | { type: 'players'; players: Player[] }
   | ({ type: 'world_state'; world: string } & WorldState)
   | { type: 'map_updated'; world: string; etag: string; generation: number; superChunks: [number, number][]; shards?: ShardMeta[]; paletteEtag?: string }
-  | { type: 'markers_updated'; world: string; markers: Marker[] };
+  | { type: 'markers_updated'; world: string; markers: Marker[] }
+  | { type: 'marker_sets_updated'; world: string };
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -97,6 +98,11 @@ export class Api {
 
   markers(world: string): Promise<Marker[]> {
     return getJson<Marker[]>(this.fetchFn, apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/markers`));
+  }
+
+  /** Extension marker sets (raw JSON; validated by `ext/markerSets`). 404 for unknown worlds and older servers. */
+  markerSets(world: string): Promise<unknown> {
+    return getJson<unknown>(this.fetchFn, apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/marker-sets`));
   }
 
   players(): Promise<Player[]> {

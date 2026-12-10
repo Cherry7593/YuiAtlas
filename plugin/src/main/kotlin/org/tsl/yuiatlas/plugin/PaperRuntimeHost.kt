@@ -159,7 +159,7 @@ internal class GenerationLifecycle<T : Any>(
  * overlap: the previous instance is fully closed (port released, stores flushed) before the next one
  * is built. All construction and startup IO happens on that thread.
  */
-class PaperRuntimeHost(private val plugin: YuiAtlasPlugin) {
+class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extensions: AtlasExtensions) {
     private val generations = AtomicLong()
     private val lifecycle = GenerationLifecycle<ActiveAtlas>("YuiAtlas-Lifecycle", ::closeGeneration)
 
@@ -221,6 +221,7 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin) {
                 vanilla = config.resources.vanillaJar,
                 packs = config.resources.resourcePacks,
                 warn = warn,
+                extensions = extensions,
             )
             val web = config.web
             runtime.start(web.bind, web.port, web.corsOrigins, web.apiToken, web.staticOverrideDir, web.enabled)

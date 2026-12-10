@@ -9,9 +9,17 @@ import org.bukkit.plugin.java.JavaPlugin
 class YuiAtlasPlugin : JavaPlugin() {
     private var host: PaperRuntimeHost? = null
     private var live: PaperLiveCollector? = null
+    private var extensions: AtlasExtensions? = null
 
     override fun onEnable() {
-        val host = PaperRuntimeHost(this).also { this.host = it }
+        // The public API outlives runtime generations (/yuiatlas reload) and is registered before
+        // dependent plugins enable, so they can find it in their own onEnable.
+        val extensions = AtlasExtensions(
+            worlds = { this.host?.active?.worlds?.worlds?.keys ?: emptySet() },
+            url = { this.host?.active?.config?.web?.publicUrl },
+        ).also { this.extensions = it }
+        AtlasServices.register(server.servicesManager, this, extensions)
+        val host = PaperRuntimeHost(this, extensions).also { this.host = it }
         val commands = PaperCommands(this, host)
         getCommand("yuiatlas")?.let {
             it.setExecutor(commands)
@@ -31,6 +39,9 @@ class YuiAtlasPlugin : JavaPlugin() {
     }
 
     override fun onDisable() {
+        // Unregister first: no other plugin may keep a reference into this class loader after disable.
+        AtlasServices.unregister(server.servicesManager, this, extensions)
+        extensions = null
         live?.stop()
         live = null
         host?.shutdown()

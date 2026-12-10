@@ -122,7 +122,7 @@ export class Hud {
     if (el.textContent !== text) el.textContent = text;
   }
 
-  live(players: Player[], markers: Marker[], world: string): void { this.places.live(players, markers, world); }
+  live(players: Player[], markers: Marker[], world: string, listed: readonly Marker[] = []): void { this.places.live(players, markers, world, listed); }
 
   notice(kind: string, text: string): void {
     const el = byId('notice'); el.dataset.kind = kind; el.textContent = text; el.hidden = !text;

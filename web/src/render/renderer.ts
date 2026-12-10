@@ -29,6 +29,8 @@ export interface Renderer {
   remove(key: string): void;
   draw(camera: Camera, settings: RenderSettings, visible: Set<string>): void;
   project(p: Vec3): [number, number] | null;
+  /** Clip-space position (view-projection of the last drawn frame) without frustum culling; null before the first frame. */
+  clip(p: Vec3): [number, number, number, number] | null;
   dispose(): void;
 }
 
@@ -372,6 +374,10 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
         const [x, y, z, w] = transformPoint(vp, [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]]);
         if (!(w > 0 && Math.abs(x) <= w && Math.abs(y) <= w && Math.abs(z) <= w)) return null;
         return [(x / w + 1) * cssW / 2, (1 - y / w) * cssH / 2];
+      },
+      clip(p) {
+        if (!eye || dead) return null;
+        return transformPoint(vp, [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]]);
       },
       dispose() {
         if (dead) return;

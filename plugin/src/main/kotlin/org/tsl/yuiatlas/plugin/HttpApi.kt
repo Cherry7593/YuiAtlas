@@ -11,4 +11,16 @@ interface AtlasApi {
     fun markers(world: String): String?
     fun map(world: String): WorldMapStore?
     fun baked(): BakedAsset
+
+    /** Registered marker sets of a configured world (JSON array); null for an unknown world. */
+    fun markerSets(world: String): ExtensionBody? = null
+
+    /** `/api/v1/ext/manifest.json` body. */
+    fun extManifest(): String = """{"scripts":[],"styles":[]}"""
+
+    /** A registered web extension asset, or null. */
+    fun extAsset(namespace: String, path: String): ExtensionBody? = null
 }
+
+/** An immutable response body with its quoted strong ETag and Content-Type header value. */
+class ExtensionBody(val bytes: ByteArray, val etag: String, val contentType: String)

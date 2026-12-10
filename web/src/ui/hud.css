@@ -128,6 +128,20 @@ h2 { font-size: 11px; font-weight: 650; letter-spacing: .14em; color: var(--mute
 .pin.marker { padding-left: 7px; color: #fff0d7; border-color: #edc68e77; }
 .pin.marker::before { content: '◆'; color: #eac289; font-size: 9px; }
 
+/* ── Extension layers (plugin marker sets, third-party overlay) ────────── */
+.ext-layer, .ext-overlay, .ext-pins, .ext-vectors { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.ext-layer, .ext-overlay { overflow: hidden; }
+.ext-overlay > * { pointer-events: auto; }
+.ext-poi { position: absolute; left: 0; top: 0; min-width: 0; min-height: 0; padding: 0; border-radius: 0; pointer-events: auto; }
+.ext-poi:not(:disabled):hover, .ext-poi:not(:disabled):active { background: none; }
+.ext-poi img { display: block; max-width: 64px; max-height: 64px; pointer-events: none; }
+.ext-dot { display: block; width: 14px; height: 14px; border: 2px solid #132320; border-radius: 50%; background: #eac289; box-shadow: 0 0 0 1px #edc68e88; }
+.ext-popup { left: 0; top: 0; width: max-content; max-width: min(280px, 72vw); padding: 9px 34px 10px 12px; font-size: 13px; pointer-events: auto; }
+.ext-popup strong { display: block; overflow-wrap: anywhere; }
+.ext-popup p { margin-top: 3px; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
+.ext-popup .close { position: absolute; top: 2px; right: 2px; min-height: 30px; min-width: 30px; }
+.ext-layers { margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--line); }
+
 /* ── Transient messages, hint, zoom ────────────────────────────────────── */
 .notice, .toast, noscript { left: 50%; transform: translateX(-50%); padding: 9px 16px; width: max-content; max-width: min(430px, 88%); overflow-wrap: anywhere; text-align: center; }
 .notice, noscript { top: calc(var(--top) + var(--bar) + var(--gap)); }

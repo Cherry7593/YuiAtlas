@@ -3,7 +3,8 @@ import type { Vec3 } from '../render/math';
 
 type Kind = 'player' | 'marker';
 /** `yaw` is the Minecraft body yaw in degrees (0 = south/+Z, 90 = west/−X); null for markers. */
-type Place = { key: string; kind: Kind; name: string; search: string; point: Vec3; yaw: number | null; color: string };
+/** `pinned`: false for extension markers, which the extension layer draws itself (they are only indexed here). */
+type Place = { key: string; kind: Kind; name: string; search: string; point: Vec3; yaw: number | null; color: string; pinned: boolean };
 type Pin = { el: HTMLSpanElement; name: HTMLSpanElement; dir: HTMLElement | null };
 const PAGE = 50, MAX_PINS = 120, DEG = Math.PI / 180;
 const EMPTY: Record<Kind, string> = { player: '当前暂无在线玩家', marker: '当前世界还没有地标' };
@@ -70,16 +71,17 @@ export class Places {
 
   private get open(): boolean { return this.panel.dataset.open !== 'false'; }
 
-  live(players: Player[], markers: Marker[], world: string): void {
+  live(players: Player[], markers: Marker[], world: string, listed: readonly Marker[] = []): void {
     this.entries.clear(); this.groups = { player: [], marker: [] };
-    const add = (kind: Kind, id: string, name: string, point: Vec3, yaw: number | null) => {
+    const add = (kind: Kind, id: string, name: string, point: Vec3, yaw: number | null, pinned = true) => {
       const key = `${kind}:${id}`;
       if (this.entries.has(key) || !point.every(Number.isFinite)) return;
-      const entry: Place = { key, kind, name, search: name.toLocaleLowerCase(), point, yaw: yaw !== null && Number.isFinite(yaw) ? yaw : null, color: avatarColor(id) };
+      const entry: Place = { key, kind, name, search: name.toLocaleLowerCase(), point, yaw: yaw !== null && Number.isFinite(yaw) ? yaw : null, color: avatarColor(id), pinned };
       this.entries.set(key, entry); this.groups[kind].push(entry);
     };
     for (const p of players) if (p.world === world) add('player', p.uuid, p.name, [p.x, p.y, p.z], p.yaw);
     for (const m of markers) add('marker', m.id, m.label, [m.x, m.y, m.z], null);
+    for (const m of listed) add('marker', m.id, m.label, [m.x, m.y, m.z], null, false);
     this.dirty = true;
     setText(document.getElementById('players-count')!, String(this.groups.player.length));
     setText(document.getElementById('markers-count')!, String(this.groups.marker.length));
@@ -142,7 +144,7 @@ export class Places {
   project(center: Vec3, project: (p: Vec3) => [number, number] | null, cameraYaw = 0): void {
     // Do not create thousands of label nodes for a marker-heavy world. Keep all entries in the index.
     if (this.dirty || (!this.lastCenter || Math.hypot(center[0] - this.lastCenter[0], center[2] - this.lastCenter[2]) > 24) && this.entries.size > MAX_PINS) {
-      const pool = [...(this.showPlayers.checked ? this.groups.player : []), ...(this.showMarkers.checked ? this.groups.marker : [])];
+      const pool = [...(this.showPlayers.checked ? this.groups.player : []), ...(this.showMarkers.checked ? this.groups.marker : [])].filter(p => p.pinned);
       const distance = (p: Place) => (p.point[0] - center[0]) ** 2 + (p.point[2] - center[2]) ** 2;
       if (pool.length > MAX_PINS) pool.sort((a, b) => distance(a) - distance(b));
       this.candidates = pool.slice(0, MAX_PINS); this.lastCenter = [...center]; this.dirty = false;

@@ -28,7 +28,8 @@ private data class Weather(val time: Long, val raining: Boolean, val thundering:
 class AtlasRuntime(data: Path, private val version: String, private val serverName: String,
                    private val worlds: Map<String, AtlasWorld>, threads: Int, flushSeconds: Long, compactRatio: Double,
                    capture: (String, Int, Int) -> CompletableFuture<ChunkData?>, vanilla: Path?, packs: List<Path>,
-                   private val warn: (String) -> Unit) : AtlasApi, AutoCloseable {
+                   private val warn: (String) -> Unit,
+                   private val extensions: AtlasExtensions = AtlasExtensions()) : AtlasApi, AutoCloseable {
     private val json = com.google.gson.GsonBuilder().serializeNulls().create()
     private val resources = BakedResourceManager(data, vanilla, packs, warn)
     private val states = ConcurrentHashMap.newKeySet<String>()
@@ -41,6 +42,9 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("YuiAtlas-resources").factory())
     val markerStore: MarkerStore = MarkerStore(data.resolve("markers.json"), ::markersChanged)
     val pipeline = MapPipeline(worlds, threads, flushSeconds, compactRatio, capture, ::published, warn)
+    /** Worlds with a pending `marker_sets_updated`: bursts of API writes within [MARKER_SETS_DEBOUNCE_MS] become one push. */
+    private val pendingSets = ConcurrentHashMap.newKeySet<String>()
+    private val onMarkerSets: (String) -> Unit = ::markerSetsChanged
     val wsCount get() = http?.wsCount ?: 0
     val localPort get() = http?.localPort ?: -1
 
@@ -50,6 +54,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         }
         resources.refresh(states.toSet())
         if (enabled) http = AtlasHttpServer(bind, port, cors, token, staticDir, this).also { it.start() }
+        extensions.attach(onMarkerSets)
         pipeline.start()
         packWatch.scheduleWithFixedDelay({
             try { resources.refresh(states.toSet()) } catch (e: Exception) { warn("Resource refresh failed: ${e.javaClass.simpleName}") }
@@ -104,6 +109,17 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         http?.takeIf { it.wsCount > 0 }?.broadcast(json.toJson(mapOf("type" to type, *fields)))
     }
     private fun markersChanged(world: String) = emit("markers_updated", "world" to world, "markers" to markerStore.list(world))
+    private fun markerSetsChanged(world: String) {
+        if (world !in worlds || !pendingSets.add(world)) return
+        try {
+            packWatch.schedule({
+                pendingSets.remove(world)
+                emit("marker_sets_updated", "world" to world)
+            }, MARKER_SETS_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            pendingSets.remove(world) // closing
+        }
+    }
     fun updatePlayers(players: List<LivePlayer>) {
         val next = players.filter { it.world in worlds }.sortedBy { it.uuid }
         if (next != online) { online = next; emit("players", "players" to next) }
@@ -117,6 +133,9 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     override fun baked() = resources.current()
     override fun map(world: String) = worlds[world]?.store
     override fun markers(world: String) = worlds[world]?.let { json.toJson(markerStore.list(world)) }
+    override fun markerSets(world: String) = if (world in worlds) extensions.markerSets.body(world) else null
+    override fun extManifest() = extensions.web.manifest()
+    override fun extAsset(namespace: String, path: String) = extensions.web.asset(namespace, path)
     override fun players(): String = json.toJson(online)
     override fun meta(): String = json.toJson(mapOf("version" to version, "serverName" to serverName,
         "resourcesHash" to baked().hash, "worlds" to worldStats(), "onlinePlayers" to online.size,
@@ -131,6 +150,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
 
     /** Bounded; every executor is shut down even if an earlier step throws or the wait is interrupted. */
     override fun close() {
+        extensions.detach(onMarkerSets)
         try {
             http?.close()
         } finally {
@@ -146,5 +166,9 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
                 }
             }
         }
+    }
+
+    private companion object {
+        const val MARKER_SETS_DEBOUNCE_MS = 250L
     }
 }

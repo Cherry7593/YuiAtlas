@@ -1,0 +1,190 @@
+/**
+ * DOM side of extension layers: a DPR-synced vector canvas and POI pins stacked right above the map
+ * canvas, a plain-text popup, the 图层 toggles in the side panel and a safe root for third-party UI.
+ * Work happens only when the camera pose, viewport or layer data changed since the last frame.
+ */
+import type { Marker } from '../net/api';
+import type { Camera } from '../render/camera';
+import type { Vec3 } from '../render/math';
+import type { LayerStore } from './layers';
+import { anchorOf, inRange, type PoiMarker, type VectorMarker } from './markerSets';
+import { drawVectors, type Clip } from './vectorLayer';
+
+/** At most this many POI elements are placed per frame (distance culling normally keeps far fewer). */
+const MAX_PINS = 400;
+const DOT_ANCHOR = 7;
+
+function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
+  const n = document.createElement(tag); n.className = className; return n;
+}
+
+type Pin = { el: HTMLButtonElement; marker: PoiMarker };
+type Toggle = { row: HTMLLabelElement; name: HTMLSpanElement; input: HTMLInputElement };
+
+export class ExtOverlay {
+  /** Container for third-party buttons and panels (`window.yuiAtlas.getOverlayRoot()`). */
+  readonly root = node('div', 'ext-overlay');
+  private layer = node('div', 'ext-layer');
+  private canvas = node('canvas', 'ext-vectors');
+  private ctx = this.canvas.getContext('2d');
+  private pinLayer = node('div', 'ext-pins');
+  private popup = node('div', 'ext-popup glass');
+  private popupTitle = node('strong', '');
+  private popupDetail = node('p', '');
+  private toggles: HTMLElement;
+  private toggleRows = new Map<string, Toggle>();
+  private pins = new Map<string, Pin>();
+  private pois: { key: string; m: PoiMarker }[] = [];
+  private vectors: VectorMarker[] = [];
+  private listedPlaces: Marker[] = [];
+  private openKey: string | null = null;
+  private openMarker: PoiMarker | null = null;
+  private openPoint: Vec3 | null = null;
+  private version = -1;
+  private sig = '';
+  private painted = false;
+
+  constructor(private readonly store: LayerStore, private readonly listedChanged: () => void) {
+    const map = document.getElementById('map')!;
+    this.root.id = 'ext-overlay';
+    this.canvas.setAttribute('aria-hidden', 'true');
+    this.popup.setAttribute('role', 'dialog');
+    this.popup.hidden = true;
+    const close = node('button', 'close');
+    close.type = 'button'; close.textContent = '×'; close.setAttribute('aria-label', '关闭');
+    close.onclick = () => this.close();
+    this.popup.append(this.popupTitle, this.popupDetail, close);
+    this.pinLayer.append(this.popup);
+    this.layer.append(this.canvas, this.pinLayer);
+    map.after(this.layer);
+    (document.getElementById('pins') ?? this.layer).after(this.root);
+    this.toggles = document.getElementById('ext-layers')!;
+    map.addEventListener('pointerdown', () => this.close());
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); });
+  }
+
+  /** Listed markers of visible layers, in the shape of the 查找 · 地标 index (not pinned there). */
+  listed(): Marker[] { return this.listedPlaces; }
+
+  update(camera: Camera, clip: Clip, project: (p: Vec3) => [number, number] | null): void {
+    if (this.store.version !== this.version) this.rebuild();
+    const w = this.layer.clientWidth, h = this.layer.clientHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const eye = camera.eye();
+    const sig = `${eye.join()},${camera.yaw},${camera.pitch},${camera.fov},${w},${h},${dpr},${this.version}`;
+    if (sig === this.sig) return;
+    this.sig = sig;
+    this.paint(eye, clip, w, h, dpr);
+    this.place(eye, project, w, h);
+  }
+
+  private rebuild(): void {
+    this.version = this.store.version;
+    const layers = this.store.layers();
+    const pois: { key: string; m: PoiMarker }[] = [], vectors: VectorMarker[] = [], listed: Marker[] = [];
+    for (const l of layers) {
+      if (!l.visible) continue;
+      for (const m of l.set.markers) {
+        const key = `${l.key}/${m.id}`;
+        if (m.type === 'poi') pois.push({ key, m }); else vectors.push(m);
+        if (m.listed) { const [x, y, z] = anchorOf(m); listed.push({ id: `ext:${key}`, label: m.label, x, y, z }); }
+      }
+    }
+    this.pois = pois; this.vectors = vectors; this.listedPlaces = listed;
+    const live = new Map(pois.map(p => [p.key, p.m]));
+    for (const [key, pin] of this.pins) if (live.get(key) !== pin.marker) { pin.el.remove(); this.pins.delete(key); }
+    if (this.openKey) {
+      const m = live.get(this.openKey);
+      if (!m) this.close(); else if (m !== this.openMarker) this.open(this.openKey, m);
+    }
+    this.renderToggles();
+    this.listedChanged();
+  }
+
+  private renderToggles(): void {
+    const list = this.store.layers().filter(l => l.set.toggleable);
+    const keys = new Set(list.map(l => l.key));
+    for (const [key, t] of this.toggleRows) if (!keys.has(key)) { t.row.remove(); this.toggleRows.delete(key); }
+    list.forEach((l, i) => {
+      let t = this.toggleRows.get(l.key);
+      if (!t) {
+        const row = node('label', 'switch'), name = node('span', ''), input = node('input', '');
+        input.type = 'checkbox'; input.setAttribute('role', 'switch');
+        const key = l.key;
+        input.onchange = () => this.store.setVisible(key, input.checked);
+        row.append(name, input);
+        t = { row, name, input };
+        this.toggleRows.set(l.key, t);
+      }
+      if (t.name.textContent !== l.set.label) t.name.textContent = l.set.label;
+      t.input.checked = l.visible;
+      if (this.toggles.children[i] !== t.row) this.toggles.insertBefore(t.row, this.toggles.children[i] ?? null);
+    });
+    this.toggles.hidden = !list.length;
+  }
+
+  private paint(eye: Vec3, clip: Clip, w: number, h: number, dpr: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const visible = this.vectors.filter(m => inRange(m, eye));
+    const pw = Math.max(1, Math.round(w * dpr)), ph = Math.max(1, Math.round(h * dpr));
+    if (!visible.length) {
+      if (this.painted) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, this.canvas.width, this.canvas.height); this.painted = false; }
+      return;
+    }
+    if (this.canvas.width !== pw) this.canvas.width = pw;
+    if (this.canvas.height !== ph) this.canvas.height = ph;
+    drawVectors(ctx, visible, clip, w, h, dpr);
+    this.painted = true;
+  }
+
+  private place(eye: Vec3, project: (p: Vec3) => [number, number] | null, w: number, h: number): void {
+    const shown = new Set<string>();
+    for (const { key, m } of this.pois) {
+      if (shown.size >= MAX_PINS) break;
+      if (!inRange(m, eye)) continue;
+      const pos = project([m.x, m.y, m.z]);
+      if (!pos || pos[0] < -64 || pos[1] < -64 || pos[0] > w + 64 || pos[1] > h + 64) continue;
+      const pin = this.pins.get(key) ?? this.pin(key, m);
+      const ax = m.iconUrl ? m.iconAnchorX : DOT_ANCHOR, ay = m.iconUrl ? m.iconAnchorY : DOT_ANCHOR;
+      const t = `translate(${Math.round(pos[0] - ax)}px,${Math.round(pos[1] - ay)}px)`;
+      if (pin.el.style.transform !== t) pin.el.style.transform = t;
+      shown.add(key);
+    }
+    // Off-screen pins are dropped, so the DOM never holds more than MAX_PINS of them.
+    for (const [key, pin] of this.pins) if (!shown.has(key)) { pin.el.remove(); this.pins.delete(key); }
+    if (this.openPoint) {
+      const pos = project(this.openPoint);
+      this.popup.hidden = !pos;
+      if (pos) this.popup.style.transform = `translate(${Math.round(pos[0])}px,${Math.round(pos[1])}px) translate(-50%,calc(-100% - 14px))`;
+    }
+  }
+
+  private pin(key: string, m: PoiMarker): Pin {
+    const el = node('button', 'ext-poi');
+    el.type = 'button'; el.tabIndex = -1; el.title = m.label; el.setAttribute('aria-label', m.label);
+    if (m.iconUrl) {
+      const img = node('img', '');
+      img.alt = ''; img.draggable = false; img.decoding = 'async'; img.referrerPolicy = 'no-referrer'; img.src = m.iconUrl;
+      el.append(img);
+    } else el.append(node('i', 'ext-dot'));
+    el.onclick = e => { e.stopPropagation(); this.open(key, m); };
+    this.pinLayer.insertBefore(el, this.popup);
+    const pin = { el, marker: m };
+    this.pins.set(key, pin);
+    return pin;
+  }
+
+  private open(key: string, m: PoiMarker): void {
+    this.openMarker = m;
+    this.popupTitle.textContent = m.label;
+    this.popupDetail.textContent = m.detail ?? '';
+    this.popupDetail.hidden = !m.detail;
+    this.openKey = key; this.openPoint = anchorOf(m); this.sig = '';
+    this.popup.hidden = false;
+  }
+
+  private close(): void {
+    if (!this.openKey) return;
+    this.openKey = null; this.openMarker = null; this.openPoint = null; this.popup.hidden = true;
+  }
+}

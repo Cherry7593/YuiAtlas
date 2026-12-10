@@ -1,0 +1,164 @@
+/**
+ * Extension marker sets (docs/http-api-v1.md §9): wire types, defensive parsing and distance culling.
+ * Server JSON and `window.yuiAtlas.addClientLayer` input go through the same validation, so every
+ * string that reaches the DOM is plain text and every URL is a same-origin extension path or an image data URL.
+ */
+import { apiUrl } from '../net/api';
+import type { Vec3 } from '../render/math';
+
+interface Base { id: string; label: string; detail: string | null; minDistance: number; maxDistance: number; listed: boolean }
+export interface PoiMarker extends Base { type: 'poi'; x: number; y: number; z: number; iconUrl: string | null; iconAnchorX: number; iconAnchorY: number }
+/** `box` is the world bounding box [minX, minY, minZ, maxX, maxY, maxZ] used for distance culling. */
+export interface LineMarker extends Base { type: 'line'; points: Vec3[]; color: string; alpha: number; lineWidth: number; depthTest: boolean; box: number[] }
+export interface ShapeMarker extends Base {
+  type: 'shape'; polygon: [number, number][]; minY: number; maxY: number | null;
+  lineColor: string; fillColor: string; fillAlpha: number; lineWidth: number; depthTest: boolean; box: number[];
+}
+export type MapMarker = PoiMarker | LineMarker | ShapeMarker;
+export type VectorMarker = LineMarker | ShapeMarker;
+
+export interface MarkerSet {
+  id: string; label: string; owner: string; toggleable: boolean; defaultHidden: boolean; sorting: number;
+  markers: MapMarker[];
+  /** Client layers only: restrict to one world id (null = every world). */
+  world: string | null;
+}
+
+/** `addClientLayer` input: the wire shape with optional fields; `markers` may be an array or an id-keyed record. */
+export interface MarkerSetSpec {
+  label: string; toggleable?: boolean; defaultHidden?: boolean; sorting?: number; world?: string | null;
+  markers: unknown[] | Record<string, unknown>;
+}
+
+export const KEY = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+export const EXT_PATH = /^\/api\/v1\/ext\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}){1,16}$/;
+const DATA_ICON = /^data:image\/(?:svg\+xml|png);base64,[A-Za-z0-9+/]+={0,2}$/;
+const HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const RGBA = /^rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(0|1|0?\.\d{1,6}|1\.0{1,6})\s*\)$/;
+const MAX_MARKERS = 20_000, MAX_POINTS = 200_000, MAX_LABEL = 128, MAX_DETAIL = 4000, MAX_ICON = 64 * 1024;
+
+const record = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x);
+const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+const text = (x: unknown, max: number, multiline = false): x is string => typeof x === 'string' && x.length <= max &&
+  !(multiline ? /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/ : /[\u0000-\u001f\u007f-\u009f]/).test(x);
+const unit = (x: unknown, fallback: number) => x === undefined ? fallback : num(x) && x >= 0 && x <= 1 ? x : NaN;
+const width = (x: unknown) => x === undefined ? 2 : num(x) && x > 0 && x <= 64 ? x : NaN;
+
+export function isColor(v: unknown): v is string {
+  if (typeof v !== 'string') return false;
+  if (HEX.test(v)) return true;
+  const m = RGBA.exec(v);
+  return !!m && [m[1], m[2], m[3]].every(c => Number(c) <= 255);
+}
+
+/** Resolved icon URL, or null when unsafe: only image data URLs and same-origin `/api/v1/ext/…` paths. */
+export function safeIconUrl(url: unknown, base: string): string | null {
+  if (typeof url !== 'string' || url.length > MAX_ICON) return null;
+  if (DATA_ICON.test(url)) return url;
+  return EXT_PATH.test(url) ? apiUrl(base, url) : null;
+}
+
+function bbox(points: readonly (readonly number[])[]): number[] {
+  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (const p of points) for (let i = 0; i < 3; i++) { b[i] = Math.min(b[i]!, p[i]!); b[i + 3] = Math.max(b[i + 3]!, p[i]!); }
+  return b;
+}
+
+/** One marker, or null when any field is invalid. */
+export function parseMarker(raw: unknown, base: string): MapMarker | null {
+  if (!record(raw) || typeof raw.id !== 'string' || !KEY.test(raw.id) || !text(raw.label, MAX_LABEL) || !raw.label.trim()) return null;
+  const detail = raw.detail ?? null;
+  if (detail !== null && !text(detail, MAX_DETAIL, true)) return null;
+  const minDistance = raw.minDistance ?? 0, maxDistance = raw.maxDistance ?? Infinity;
+  if (!num(minDistance) || minDistance < 0 || typeof maxDistance !== 'number' || Number.isNaN(maxDistance) || maxDistance < minDistance) return null;
+  const base0 = { id: raw.id, label: raw.label, detail, minDistance, maxDistance, listed: raw.listed !== false };
+  switch (raw.type) {
+    case 'poi': {
+      const { x, y, z } = raw;
+      if (!num(x) || !num(y) || !num(z)) return null;
+      const iconUrl = raw.iconUrl == null ? null : safeIconUrl(raw.iconUrl, base);
+      if (raw.iconUrl != null && iconUrl === null) return null;
+      const ax = raw.iconAnchorX ?? 16, ay = raw.iconAnchorY ?? 16;
+      if (!Number.isInteger(ax) || !Number.isInteger(ay) || (ax as number) < 0 || (ay as number) < 0 || (ax as number) > 512 || (ay as number) > 512) return null;
+      return { ...base0, type: 'poi', x, y, z, iconUrl, iconAnchorX: ax as number, iconAnchorY: ay as number };
+    }
+    case 'line': {
+      const pts = raw.points;
+      if (!Array.isArray(pts) || pts.length < 2 || pts.length > MAX_POINTS ||
+        !pts.every(p => Array.isArray(p) && p.length === 3 && p.every(num)) || !isColor(raw.color)) return null;
+      const alpha = unit(raw.alpha, 1), lineWidth = width(raw.lineWidth);
+      if (Number.isNaN(alpha) || Number.isNaN(lineWidth)) return null;
+      const points = pts.map(p => [p[0], p[1], p[2]] as Vec3);
+      return { ...base0, type: 'line', points, color: raw.color, alpha, lineWidth, depthTest: raw.depthTest === true, box: bbox(points) };
+    }
+    case 'shape': {
+      const poly = raw.polygon, minY = raw.minY, maxY = raw.maxY ?? null;
+      if (!Array.isArray(poly) || poly.length < 3 || poly.length > MAX_POINTS ||
+        !poly.every(p => Array.isArray(p) && p.length === 2 && p.every(num)) || !num(minY) ||
+        (maxY !== null && !(num(maxY) && maxY >= minY)) || !isColor(raw.lineColor) || !isColor(raw.fillColor)) return null;
+      const fillAlpha = unit(raw.fillAlpha, 0.25), lineWidth = width(raw.lineWidth);
+      if (Number.isNaN(fillAlpha) || Number.isNaN(lineWidth)) return null;
+      const polygon = poly.map(p => [p[0], p[1]] as [number, number]);
+      const box = bbox(polygon.map(([x, z]) => [x, minY, z]));
+      box[4] = maxY ?? minY;
+      return { ...base0, type: 'shape', polygon, minY, maxY, lineColor: raw.lineColor, fillColor: raw.fillColor, fillAlpha, lineWidth, depthTest: raw.depthTest === true, box };
+    }
+    default: return null;
+  }
+}
+
+/** A set with its invalid markers dropped, or null when the set itself is malformed. */
+export function parseMarkerSet(raw: unknown, base: string): MarkerSet | null {
+  if (!record(raw) || typeof raw.id !== 'string' || !KEY.test(raw.id) || !text(raw.label, MAX_LABEL)) return null;
+  const list = Array.isArray(raw.markers) ? raw.markers : record(raw.markers) ? Object.values(raw.markers) : null;
+  if (!list || list.length > MAX_MARKERS) return null;
+  const markers: MapMarker[] = [], seen = new Set<string>();
+  let points = 0;
+  for (const m of list) {
+    const parsed = parseMarker(m, base);
+    if (!parsed || seen.has(parsed.id)) continue;
+    points += parsed.type === 'line' ? parsed.points.length : parsed.type === 'shape' ? parsed.polygon.length : 1;
+    if (points > MAX_POINTS) break;
+    seen.add(parsed.id); markers.push(parsed);
+  }
+  const sorting = raw.sorting ?? 0;
+  return {
+    id: raw.id, label: raw.label, owner: typeof raw.owner === 'string' && KEY.test(raw.owner) ? raw.owner : '',
+    toggleable: raw.toggleable !== false, defaultHidden: raw.defaultHidden === true,
+    sorting: Number.isSafeInteger(sorting) ? sorting as number : 0, markers,
+    world: typeof raw.world === 'string' && raw.world ? raw.world : null,
+  };
+}
+
+/** `GET /api/v1/worlds/{world}/marker-sets` body; malformed sets are skipped. */
+export function parseMarkerSets(json: unknown, base: string): MarkerSet[] {
+  if (!Array.isArray(json)) return [];
+  const out: MarkerSet[] = [], seen = new Set<string>();
+  for (const raw of json) {
+    const set = parseMarkerSet(raw, base);
+    if (set && !seen.has(set.id)) { seen.add(set.id); out.push({ ...set, world: null }); }
+  }
+  return out;
+}
+
+/** Camera eye → marker distance: the point itself, or the nearest point of a line/shape bounding box. */
+export function markerDistance(m: MapMarker, eye: Vec3): number {
+  if (m.type === 'poi') return Math.hypot(m.x - eye[0], m.y - eye[1], m.z - eye[2]);
+  const b = m.box;
+  const d = (i: number) => Math.max(b[i]! - eye[i]!, 0, eye[i]! - b[i + 3]!);
+  return Math.hypot(d(0), d(1), d(2));
+}
+
+export function inRange(m: MapMarker, eye: Vec3): boolean {
+  const d = markerDistance(m, eye);
+  return d >= m.minDistance && d <= m.maxDistance;
+}
+
+/** Representative point (popup anchor, search result): the POI, a line's middle vertex, a shape's vertex centroid on top. */
+export function anchorOf(m: MapMarker): Vec3 {
+  if (m.type === 'poi') return [m.x, m.y, m.z];
+  if (m.type === 'line') return m.points[m.points.length >> 1]!;
+  let x = 0, z = 0;
+  for (const p of m.polygon) { x += p[0]; z += p[1]; }
+  return [x / m.polygon.length, m.maxY ?? m.minY, z / m.polygon.length];
+}
