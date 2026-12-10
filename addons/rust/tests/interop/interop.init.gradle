@@ -1,0 +1,59 @@
+// Temporary Gradle init script for the Rust <-> Kotlin interop oracle (see ../../TESTING.md).
+// It never edits the repository: it only adds the oracle test source directory (a temp copy made by run_interop.py)
+// to :core's test source set for THIS invocation and redirects the test task's outputs into a temp directory.
+//
+// Environment (set by run_interop.py):
+//   YUIATLAS_INTEROP_ORACLE_DIR  directory holding RustInteropOracleTest.kt
+//   YUIATLAS_INTEROP_MANIFEST    manifest.json (worlds / steps)
+//   YUIATLAS_INTEROP_REPORT      report.json written by the oracle
+//   YUIATLAS_INTEROP_OUT         scratch directory for test results/reports/java.io.tmpdir
+//   YUIATLAS_INTEROP_ISOLATE_BUILD=1  also redirect :core's whole build directory into YUIATLAS_INTEROP_OUT (cold build)
+def oracleDir = System.getenv('YUIATLAS_INTEROP_ORACLE_DIR')
+def manifest = System.getenv('YUIATLAS_INTEROP_MANIFEST')
+def report = System.getenv('YUIATLAS_INTEROP_REPORT')
+def outDir = System.getenv('YUIATLAS_INTEROP_OUT')
+def isolate = System.getenv('YUIATLAS_INTEROP_ISOLATE_BUILD') == '1'
+if (!oracleDir || !manifest || !report || !outDir) {
+    throw new GradleException('YUIATLAS_INTEROP_* environment variables are required; run addons/rust/tests/interop/run_interop.sh')
+}
+
+gradle.beforeProject { p ->
+    if (isolate && p.path == ':core') {
+        p.layout.buildDirectory.set(new File(outDir, 'core-build'))
+    }
+}
+
+allprojects {
+    if (path == ':core') {
+        afterEvaluate { p ->
+            def testSet = p.extensions.getByName('sourceSets').getByName('test')
+            def kotlinExt = testSet.extensions.findByName('kotlin')
+            if (kotlinExt != null) kotlinExt.srcDir(oracleDir) else testSet.java.srcDir(oracleDir)
+
+            p.tasks.named('test').configure { t ->
+                t.filter.includeTestsMatching('org.tsl.yuiatlas.core.interop.RustInteropOracleTest')
+                t.filter.failOnNoMatchingTests = true
+                t.systemProperty('yuiatlas.interop.manifest', manifest)
+                t.systemProperty('yuiatlas.interop.report', report)
+                t.systemProperty('java.io.tmpdir', new File(outDir, 'tmp').absolutePath)
+                t.systemProperty('junit.jupiter.execution.timeout.default', '1800 s')
+                t.maxParallelForks = 1
+                t.maxHeapSize = '3g'
+                t.doFirst { new File(outDir, 'tmp').mkdirs() }
+                // always run: the oracle reads files Gradle does not know about
+                t.outputs.upToDateWhen { false }
+                t.outputs.cacheIf { false }
+                t.inputs.property('yuiatlasInteropNonce', String.valueOf(System.nanoTime()))
+                t.reports.html.outputLocation.set(new File(outDir, 'reports/html'))
+                t.reports.junitXml.outputLocation.set(new File(outDir, 'reports/xml'))
+                t.binaryResultsDirectory.set(new File(outDir, 'results/binary'))
+                t.testLogging {
+                    showStandardStreams = true
+                    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                    events(org.gradle.api.tasks.testing.logging.TestLogEvent.PASSED,
+                           org.gradle.api.tasks.testing.logging.TestLogEvent.FAILED)
+                }
+            }
+        }
+    }
+}
