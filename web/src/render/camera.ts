@@ -77,28 +77,48 @@ export class Camera {
   /** Reference ground height for orbit/top modes so exiting high-altitude flight returns to the map. */
   private groundY = 64;
 
-  /** Unit look direction. yaw 0 looks toward -Z (north), positive yaw turns toward +X... (clockwise from above). */
-  forward(): Vec3 {
+  /**
+   * Unit look direction. yaw 0 looks toward -Z (north), positive yaw turns toward +X... (clockwise from above).
+   * `forward`, `eye` and `focus` fill and return `out` when given (per-frame callers pass a scratch vector and
+   * allocate nothing); without it they return a fresh array as before.
+   */
+  forward(out?: Vec3): Vec3 {
     const cp = Math.cos(this.pitch);
-    return [Math.sin(this.yaw) * cp, Math.sin(this.pitch), -Math.cos(this.yaw) * cp];
+    const x = Math.sin(this.yaw) * cp, y = Math.sin(this.pitch), z = -Math.cos(this.yaw) * cp;
+    if (!out) return [x, y, z];
+    out[0] = x; out[1] = y; out[2] = z;
+    return out;
   }
 
   right(): Vec3 {
     return [Math.cos(this.yaw), 0, Math.sin(this.yaw)];
   }
 
-  eye(): Vec3 {
-    if (this.mode === 'fly') return [...this.flyPos];
-    const f = this.forward();
-    return [this.target[0] - f[0] * this.distance, this.target[1] - f[1] * this.distance, this.target[2] - f[2] * this.distance];
+  eye(out?: Vec3): Vec3 {
+    const o: Vec3 = out ?? [0, 0, 0];
+    if (this.mode === 'fly') {
+      o[0] = this.flyPos[0]; o[1] = this.flyPos[1]; o[2] = this.flyPos[2];
+      return o;
+    }
+    const cp = Math.cos(this.pitch), d = this.distance;
+    o[0] = this.target[0] - Math.sin(this.yaw) * cp * d;
+    o[1] = this.target[1] - Math.sin(this.pitch) * d;
+    o[2] = this.target[2] - -Math.cos(this.yaw) * cp * d;
+    return o;
   }
 
   /** Point the camera "looks at" (orbit target, or a point ahead while flying). */
-  focus(): Vec3 {
-    if (this.mode !== 'fly') return [...this.target];
-    const f = this.forward();
-    const d = 48;
-    return [this.flyPos[0] + f[0] * d, this.flyPos[1] + f[1] * d, this.flyPos[2] + f[2] * d];
+  focus(out?: Vec3): Vec3 {
+    const o: Vec3 = out ?? [0, 0, 0];
+    if (this.mode !== 'fly') {
+      o[0] = this.target[0]; o[1] = this.target[1]; o[2] = this.target[2];
+      return o;
+    }
+    const cp = Math.cos(this.pitch), d = 48;
+    o[0] = this.flyPos[0] + Math.sin(this.yaw) * cp * d;
+    o[1] = this.flyPos[1] + Math.sin(this.pitch) * d;
+    o[2] = this.flyPos[2] + -Math.cos(this.yaw) * cp * d;
+    return o;
   }
 
   get animating(): boolean {

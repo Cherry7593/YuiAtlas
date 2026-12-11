@@ -15,7 +15,20 @@
 
 export const TILE_CACHE_NAME = 'yuiatlas-tiles-v1';
 export const TILE_CACHE_L1_BYTES = 48 * 1024 * 1024;
+/** L1 budgets of low-memory devices (`navigator.deviceMemory` <= 4 GiB / <= 2 GiB). The persistent L2 is unchanged. */
+export const TILE_CACHE_L1_BYTES_MID = 24 * 1024 * 1024;
+export const TILE_CACHE_L1_BYTES_LOW = 16 * 1024 * 1024;
 export const TILE_CACHE_L2_ENTRIES = 1200;
+
+/**
+ * L1 byte budget for a device with `memoryGb` GiB of RAM (undefined when the browser does not tell: the full
+ * 48 MiB). Low-memory devices keep fewer compressed tiles in the JS heap; evicted ones are re-read from the
+ * Cache API (disk) instead of the network, so panning back stays cheap.
+ */
+export function tileCacheBytesFor(memoryGb: number | undefined): number {
+  if (memoryGb === undefined || !(memoryGb > 0)) return TILE_CACHE_L1_BYTES;
+  return memoryGb <= 2 ? TILE_CACHE_L1_BYTES_LOW : memoryGb <= 4 ? TILE_CACHE_L1_BYTES_MID : TILE_CACHE_L1_BYTES;
+}
 /** An L2 trim keeps this fraction of `maxEntries`, so the next ones stay rare. */
 const TRIM_KEEP = 0.9;
 /** A write refused by the storage (quota) drops this fraction of the oldest entries, whatever their count. */

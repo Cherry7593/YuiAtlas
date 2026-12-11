@@ -52,6 +52,9 @@ export const MAIN_VS =
   /* glsl */ `
 uniform mat4 uViewProj;
 uniform mat4 uShadowMat;
+/** Shared with the fragment stage: the shadow projection is only worth computing where it is sampled. */
+uniform float uShadowOn;
+uniform float uMacro;
 out vec2 vUV;
 flat out vec4 vTileAB;
 flat out vec2 vTileC;
@@ -72,8 +75,14 @@ void main() {
   vColor = aColor;
   vLight = aLight;
   vEmission = vertexEmission();
-  vec3 n = dirNormal(vFlags & 7);
-  vShadowPos = uShadowMat * vec4(rel + n * 0.04, 1.0);
+  // The fragment stage reads vShadowPos only for shadowed detail geometry (never with shadows off or on macro
+  // tiles), so every other vertex skips the normal offset and the 4×4 transform.
+  if (uShadowOn > 0.5 && uMacro < 0.5) {
+    vec3 n = dirNormal(vFlags & 7);
+    vShadowPos = uShadowMat * vec4(rel + n * 0.04, 1.0);
+  } else {
+    vShadowPos = vec4(0.0, 0.0, 0.0, 1.0);
+  }
 }
 `;
 
@@ -168,7 +177,9 @@ float shadowFactor(vec3 n) {
   vec3 p = vShadowPos.xyz / vShadowPos.w * 0.5 + 0.5;
   if (p.x <= 0.001 || p.x >= 0.999 || p.y <= 0.001 || p.y >= 0.999 || p.z <= 0.0 || p.z >= 1.0) return 1.0;
   float ndl = max(dot(n, uSunDir), 0.0);
-  float bias = 0.00006 + 0.00018 * (1.0 - ndl);
+  // Depth error grows with the texel footprint: scale the bias by it (exactly 1.0 for the 2048² ultra map,
+  // 2.0 for the 1024² fancy map), so the smaller map shows no acne on slopes.
+  float bias = (0.00006 + 0.00018 * (1.0 - ndl)) * (uShadowTexel * 2048.0);
   float z = p.z - bias;
   float s = 0.0;
   if (uShadowOn > 1.5) {
@@ -284,6 +295,8 @@ export const SHADOW_VS =
   COMMON_VS +
   /* glsl */ `
 uniform mat4 uShadowMat;
+/** Shared with the fragment stage: 0 = solid casters (depth only), 1 = cut-out casters (alpha tested). */
+uniform int uPass;
 out vec2 vUV;
 flat out vec4 vTileAB;
 flat out vec2 vTileC;
@@ -292,8 +305,16 @@ flat out int vFlags;
 void main() {
   gl_Position = uShadowMat * vec4(vertexPos() + uOffset, 1.0);
   vFlags = vertexFlags();
-  vUV = vertexUV(vFlags, vTileAB, vTileC);
-  vLayer = aLayer;
+  if (uPass == 1) {
+    vUV = vertexUV(vFlags, vTileAB, vTileC);
+    vLayer = aLayer;
+  } else {
+    // Solid casters never sample a texture: skip the uv decode and its two affine-table fetches per vertex.
+    vUV = vec2(0.0);
+    vTileAB = vec4(0.0);
+    vTileC = vec2(0.0);
+    vLayer = 0.0;
+  }
 }
 `;
 

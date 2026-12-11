@@ -131,10 +131,14 @@ describe('YMCR v1 decoder', () => {
 describe('meshMacroLodN', () => {
   const sides = (m: MeshResult) => {
     const view = new DataView(m.solid.vertices);
-    const quads: { dir: number; xs: number[]; zs: number[]; ys: number[] }[] = [];
+    const quads: { dir: number; xs: number[]; zs: number[]; ys: number[]; area: number }[] = [];
     for (let q = 0; q < m.solid.quads; q++) {
       const vs = [0, 1, 2, 3].map(k => decodeVertex(view, (q * 4 + k) * VERTEX_BYTES, m.yBase));
-      quads.push({ dir: vs[0]!.flags & 7, xs: vs.map(v => v.x), zs: vs.map(v => v.z), ys: vs.map(v => v.y) });
+      // Horizontal area of the two triangles (0, 1, 2) (0, 2, 3), in packed units²: a merged flat region may be a
+      // single big quad or a fan of quads, so tops are compared by the ground they cover, not by their count.
+      const tri = (a: number, b: number, c: number) =>
+        Math.abs((vs[b]!.x - vs[a]!.x) * (vs[c]!.z - vs[a]!.z) - (vs[b]!.z - vs[a]!.z) * (vs[c]!.x - vs[a]!.x)) / 2;
+      quads.push({ dir: vs[0]!.flags & 7, xs: vs.map(v => v.x), zs: vs.map(v => v.z), ys: vs.map(v => v.y), area: tri(0, 1, 2) + tri(0, 2, 3) });
     }
     return quads;
   };
@@ -147,20 +151,23 @@ describe('meshMacroLodN', () => {
     const quads = sides(m);
     const tops = quads.filter(q => q.dir === Dir.UP);
     const walls = quads.filter(q => q.dir !== Dir.UP);
-    expect(tops).toHaveLength(128 * 128);
-    // Flat terrain: only the 4 × 128 outer border skirts, nothing between superchunks.
-    expect(walls).toHaveLength(4 * 128);
+    // Flat terrain: every superchunk footprint is one flat region, so the 128 × 128 cells draw as 8 × 8 tops of
+    // 64 blocks (one quad per cell before), still covering the whole 64 × 64-unit tile...
+    expect(tops).toHaveLength(8 * 8);
+    expect(tops.reduce((n, q) => n + q.area, 0)).toBe(64 * 64);
+    // ...and only the outer border skirts remain (one per region side: 4 × 8), nothing between superchunks.
+    expect(walls).toHaveLength(4 * 8);
     for (const w of walls) {
       const onBorder = w.xs.every(x => x === 0) || w.xs.every(x => x === 64) || w.zs.every(z => z === 0) || w.zs.every(z => z === 64);
       expect(onBorder).toBe(true);
     }
     // 64 separate meshes would also wall every superchunk border.
     const separate = grids.reduce((n, g) => n + meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 }).solid.quads, 0);
-    expect(separate).toBe(64 * (256 + 64));
+    expect(separate).toBe(64 * (1 + 4)); // one top and four border skirts each
     expect(m.solid.quads).toBeLessThan(separate);
-    // Packed units span the whole 512-block tile: a top quad is 4 blocks = 0.5 unit, heights stay in blocks.
+    // Packed units span the whole 512-block tile: a region top is 64 blocks = 8 units, heights stay in blocks.
     const t = tops[0]!;
-    expect(Math.max(...t.xs) - Math.min(...t.xs)).toBe(0.5);
+    expect(Math.max(...t.xs) - Math.min(...t.xs)).toBe(8);
     expect(new Set(t.ys)).toEqual(new Set([71]));
     expect(m.cutout.quads + m.translucent.quads).toBe(0);
   });
@@ -175,9 +182,11 @@ describe('meshMacroLodN', () => {
     const east = sides(m).filter(q => q.dir === Dir.EAST);
     // At x = 64 blocks (8 units): a 10-block step down, not a 38-block border skirt.
     const step = east.filter(q => q.xs.every(x => x === 8));
-    expect(step).toHaveLength(4);
+    // Both superchunks are flat regions: the step between them is one wall along the whole shared side.
+    expect(step).toHaveLength(1);
+    expect([Math.min(...step[0]!.zs), Math.max(...step[0]!.zs)]).toEqual([0, 8]);
     for (const q of step) expect([Math.min(...q.ys), Math.max(...q.ys)]).toEqual([61, 71]);
-    // Beside the missing (2, 0): the fixed-depth skirt seals the hole.
+    // Beside the missing (2, 0): the fixed-depth skirt seals the hole (per cell: nothing shares that side).
     const hole = east.filter(q => q.xs.every(x => x === 16));
     expect(hole).toHaveLength(4);
     for (const q of hole) expect(Math.min(...q.ys)).toBe(61 - 38);
@@ -255,7 +264,8 @@ describe('meshMacroLodN', () => {
     expect(quads.filter(q => q.dir === Dir.DOWN)).toHaveLength(8);
     // Ground continues under the deck at 61 with no step against the surrounding terrain.
     const groundTops = quads.filter(q => q.dir === Dir.UP && q.ys.every(y => y === 61));
-    expect(groundTops).toHaveLength(32);
+    // Both superchunks stay fully covered at 61: 2 × (8 × 8) units, whatever mix of cells and merged regions.
+    expect(groundTops.reduce((n, q) => n + q.area, 0)).toBe(2 * 8 * 8);
     expect(quads.some(q => q.dir >= 2 && Math.max(...q.ys) === 61 && !q.zs.every(z => z === 0 || z === 8) && !q.xs.every(x => x === 0 || x === 16))).toBe(false);
   });
 });

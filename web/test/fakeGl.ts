@@ -6,7 +6,11 @@ export interface FakeGl {
   reset(): void;
 }
 
-export function fakeGl(opts: { maxLayers?: number } = {}): FakeGl {
+/** GL enum values of EXT_texture_filter_anisotropic (only reported with `opts.anisotropy`). */
+export const ANISOTROPY_EXT = { TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff } as const;
+
+/** `anisotropy`: hardware maximum of EXT_texture_filter_anisotropic; absent = extension unavailable (the default). */
+export function fakeGl(opts: { maxLayers?: number; anisotropy?: number } = {}): FakeGl {
   const calls: { name: string; args: unknown[] }[] = [];
   const consts = new Map<string, number>();
   let ids = 0;
@@ -21,9 +25,11 @@ export function fakeGl(opts: { maxLayers?: number } = {}): FakeGl {
     createFramebuffer: obj('framebuffer'), createBuffer: obj('buffer'), createVertexArray: obj('vao'),
     getShaderParameter: () => true, getProgramParameter: () => true,
     checkFramebufferStatus: () => constant('FRAMEBUFFER_COMPLETE'),
-    getParameter: (k: number) => k === constant('MAX_ARRAY_TEXTURE_LAYERS') ? opts.maxLayers ?? 2048 : 16384,
+    getParameter: (k: number) => k === constant('MAX_ARRAY_TEXTURE_LAYERS') ? opts.maxLayers ?? 2048
+      : k === ANISOTROPY_EXT.MAX_TEXTURE_MAX_ANISOTROPY_EXT && opts.anisotropy !== undefined ? opts.anisotropy : 16384,
     getUniformLocation: (_p: unknown, name: string) => ({ name }),
-    getExtension: () => null, isContextLost: () => false,
+    getExtension: (name: string) => name === 'EXT_texture_filter_anisotropic' && opts.anisotropy !== undefined ? ANISOTROPY_EXT : null,
+    isContextLost: () => false,
     drawingBufferWidth: 800, drawingBufferHeight: 600,
   };
   const gl = new Proxy({}, {

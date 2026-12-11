@@ -41,7 +41,9 @@ export class ExtOverlay {
   private openMarker: PoiMarker | null = null;
   private openPoint: Vec3 | null = null;
   private version = -1;
-  private sig = '';
+  /** View the overlay was last painted for (eye xyz, yaw, pitch, fov, w, h, dpr, store version); NaN = repaint. */
+  private readonly shown = new Float64Array(10).fill(NaN);
+  private readonly eye: Vec3 = [0, 0, 0];
   private painted = false;
 
   constructor(private readonly store: LayerStore, private readonly listedChanged: () => void) {
@@ -69,10 +71,12 @@ export class ExtOverlay {
   update(camera: Camera, clip: Clip, project: (p: Vec3) => [number, number] | null): void {
     if (this.store.version !== this.version) this.rebuild();
     const w = this.layer.clientWidth, h = this.layer.clientHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const eye = camera.eye();
-    const sig = `${eye.join()},${camera.yaw},${camera.pitch},${camera.fov},${w},${h},${dpr},${this.version}`;
-    if (sig === this.sig) return;
-    this.sig = sig;
+    // Compared field by field every frame: no signature string, no eye array while the view is still.
+    const eye = camera.eye(this.eye), s = this.shown;
+    if (eye[0] === s[0] && eye[1] === s[1] && eye[2] === s[2] && camera.yaw === s[3] && camera.pitch === s[4] &&
+        camera.fov === s[5] && w === s[6] && h === s[7] && dpr === s[8] && this.version === s[9]) return;
+    s[0] = eye[0]; s[1] = eye[1]; s[2] = eye[2]; s[3] = camera.yaw; s[4] = camera.pitch; s[5] = camera.fov;
+    s[6] = w; s[7] = h; s[8] = dpr; s[9] = this.version;
     this.paint(eye, clip, w, h, dpr);
     this.place(eye, project, w, h);
   }
@@ -180,7 +184,7 @@ export class ExtOverlay {
     this.popupTitle.textContent = m.label;
     this.popupDetail.textContent = m.detail ?? '';
     this.popupDetail.hidden = !m.detail;
-    this.openKey = key; this.openPoint = anchorOf(m); this.sig = '';
+    this.openKey = key; this.openPoint = anchorOf(m); this.shown[0] = NaN;
     this.popup.hidden = false;
   }
 

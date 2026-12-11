@@ -27,7 +27,10 @@ export interface ChunkBuffer {
   yBase: number;
   minY: number;
   maxY: number;
-  /** Per-frame scratch: view depth used to order translucent chunks (no Map lookups in the sort). */
+  /**
+   * Per-frame scratch sort key (no Map lookups in the sort): first the eye distance that orders the opaque passes
+   * front to back, then the view depth that orders translucent chunks back to front.
+   */
   sortDepth: number;
   /** Per-frame scratch: Bayer crossfade window [fadeMin, fadeMax) in 0..16, and fog-emerge factor 0..1. */
   fadeMin: number;
@@ -67,6 +70,8 @@ export function bindVertexLayout(gl: GL): void {
 export class Geometry {
   private readonly shared: WebGLBuffer;
   private capacity = 0;
+  /** One sort workspace for every translucent layer of this renderer (sorting is serial on the main thread). */
+  readonly sortScratch = new SortScratch();
   constructor(private readonly gl: GL) {
     const buffer = gl.createBuffer();
     if (!buffer) throw new Error('无法创建索引缓冲');
@@ -141,7 +146,7 @@ export class Geometry {
     bindVertexLayout(gl);
     gl.bindVertexArray(null);
     const layer: LayerBuffer = { vao, vertices, indices: dynamic, quads: n, runs };
-    if (dynamic) layer.sort = makeSorter(gl, vao, data, pages, runs);
+    if (dynamic) layer.sort = makeSorter(gl, vao, data, pages, runs, this.sortScratch);
     return layer;
   }
 
@@ -166,7 +171,7 @@ export class Geometry {
       this.gl.deleteBuffer(l.indices);
     }
   }
-  dispose(): void { this.gl.deleteBuffer(this.shared); }
+  dispose(): void { this.gl.deleteBuffer(this.shared); this.sortScratch.release(); }
 }
 
 /** Quad centres (superchunk-relative) decoded from the packed positions. */
@@ -189,26 +194,75 @@ export function quadCenters(data: Uint8Array, n: number): Float32Array {
   return centers;
 }
 
+const SORT_BUCKETS = 512;
+const SORT_COS_THRESHOLD = 0.992; // ~7.2 degrees
+
+/**
+ * Workspace of the translucent sorters. A sort only needs these arrays while it runs and sorts never overlap
+ * (main thread, one layer at a time), so every layer borrows the same ones instead of keeping its own copy:
+ * 34 of the former 48 bytes per translucent quad of JS heap were this scratch. Grows by powers of two to the
+ * largest layer seen; `release` (renderer disposal) returns the memory.
+ */
+export class SortScratch {
+  depths = new Float32Array(0);
+  bucketOf = new Uint16Array(0);
+  order = new Uint32Array(0);
+  elements = new Uint32Array(0);
+  readonly counts = new Uint32Array(SORT_BUCKETS);
+  cursor = new Uint32Array(0);
+
+  /** Quads the per-quad arrays currently hold. */
+  get capacity(): number { return this.depths.length; }
+
+  /** Bytes held by the workspace (diagnostics and regression tests). */
+  get bytes(): number {
+    return this.depths.byteLength + this.bucketOf.byteLength + this.order.byteLength + this.elements.byteLength +
+      this.counts.byteLength + this.cursor.byteLength;
+  }
+
+  /** Makes room for a layer of `quads` quads; `multiPage` layers also need the placement order and page cursors. */
+  reserve(quads: number, multiPage: boolean, pages: number): void {
+    if (quads > this.depths.length) {
+      const cap = 2 ** Math.ceil(Math.log2(Math.max(256, quads)));
+      this.depths = new Float32Array(cap);
+      this.bucketOf = new Uint16Array(cap);
+      this.elements = new Uint32Array(cap * 6);
+    }
+    if (multiPage && this.order.length < this.depths.length) this.order = new Uint32Array(this.depths.length);
+    if (pages > this.cursor.length) this.cursor = new Uint32Array(pages);
+  }
+
+  release(): void {
+    this.depths = new Float32Array(0);
+    this.bucketOf = new Uint16Array(0);
+    this.order = new Uint32Array(0);
+    this.elements = new Uint32Array(0);
+    this.cursor = new Uint32Array(0);
+  }
+}
+
+/** Fallback workspace for sorters created outside a `Geometry` (tests, tools). */
+const sharedScratch = new SortScratch();
+
 /**
  * Back-to-front sorter for one translucent layer. Uses an O(n) 512-bucket counting sort (zero JS
  * comparator callbacks, zero per-sort heap allocations), quantizes rotation by ~7.2° (dot ≥ 0.992),
  * updates the GPU index buffer in place via `bufferSubData`, and supports a per-frame re-sort budget
  * so rotating the camera stays as smooth as panning.
+ *
+ * The layer itself only keeps its read-only quad centres (12 bytes per quad), plus one page id per quad when it
+ * really spans several texture pages; every working array is borrowed from `scratch` for the duration of a sort.
  */
-const SORT_BUCKETS = 512;
-const SORT_COS_THRESHOLD = 0.992; // ~7.2 degrees
-
-export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[]): (forward: Vec3, budget?: { left: number }) => void {
+export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[],
+  scratch: SortScratch = sharedScratch): (forward: Vec3, budget?: { left: number }) => void {
   const n = pages.length;
   const centers = quadCenters(data, n);
-  const depths = new Float32Array(n);
-  const bucketOf = new Uint16Array(n);
-  const counts = new Uint32Array(SORT_BUCKETS);
-  const order = new Uint32Array(n), elements = new Uint32Array(n * 6);
   runs.sort((a, b) => a.page - b.page);
-  const cursor = new Uint32Array(runs[runs.length - 1]!.page + 1);
+  const pageCount = runs[runs.length - 1]!.page + 1;
   let first = 0;
   for (const run of runs) { run.first = first; first += run.count; }
+  // A single-page layer (the normal case: water, ice and glass share one array page) needs no per-quad page id.
+  const pageOf = runs.length > 1 ? pages : null;
   let hasSorted = false;
   let lastFx = 0, lastFy = 0, lastFz = 0;
   return (f, budget) => {
@@ -222,6 +276,8 @@ export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array
     }
     hasSorted = true;
     lastFx = f[0]; lastFy = f[1]; lastFz = f[2];
+    scratch.reserve(n, pageOf !== null, pageOf ? pageCount : 0);
+    const { depths, bucketOf, counts, elements } = scratch;
     let minD = Infinity, maxD = -Infinity;
     for (let i = 0; i < n; i++) {
       const d = centers[i * 3]! * f[0] + centers[i * 3 + 1]! * f[1] + centers[i * 3 + 2]! * f[2];
@@ -230,8 +286,11 @@ export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array
       if (d > maxD) maxD = d;
     }
     const span = maxD - minD;
+    // Without page buckets the sorted position is final: write the indices straight away.
+    const order = pageOf ? scratch.order : null;
     if (span <= 1e-5) {
-      for (let i = 0; i < n; i++) order[i] = i;
+      if (order) for (let i = 0; i < n; i++) order[i] = i;
+      else for (let i = 0; i < n; i++) indices(elements, i * 6, i);
     } else {
       counts.fill(0);
       const inv = (SORT_BUCKETS - 1) / span;
@@ -252,16 +311,21 @@ export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array
         const b = bucketOf[i]!;
         const dst = counts[b]!;
         counts[b] = dst + 1;
-        order[dst] = i;
+        if (order) order[dst] = i;
+        else indices(elements, dst * 6, i);
       }
     }
-    for (const run of runs) cursor[run.page] = run.first;
-    for (let i = 0; i < n; i++) {
-      const q = order[i]!, s = pages[q]!;
-      indices(elements, cursor[s]!++ * 6, q);
+    if (order && pageOf) {
+      const cursor = scratch.cursor;
+      for (const run of runs) cursor[run.page] = run.first;
+      for (let i = 0; i < n; i++) {
+        const q = order[i]!, s = pageOf[q]!;
+        indices(elements, cursor[s]!++ * 6, q);
+      }
     }
     gl.bindVertexArray(vao);
-    if (typeof gl.bufferSubData === 'function') gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, elements);
-    else gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.DYNAMIC_DRAW);
+    // The workspace is larger than this layer: upload exactly its n quads (WebGL2 srcOffset / length overloads).
+    if (typeof gl.bufferSubData === 'function') gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, elements, 0, n * 6);
+    else gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.DYNAMIC_DRAW, 0, n * 6);
   };
 }

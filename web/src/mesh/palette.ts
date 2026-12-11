@@ -20,7 +20,18 @@ export interface MeshResources {
 
 export function meshResources(c: CompiledResources): MeshResources {
   const byName = new Map<string, CompiledBlock>();
-  c.blockNames.forEach((n, i) => byName.set(n, c.blocks[i]!));
+  // A structured clone hands a worker its own copy of every string: the lookup key, `state` and `blockId` of a
+  // block arrive as three separate strings. Point `state` at the key and share one `blockId` per block, so each
+  // worker keeps one string per state instead of three (same text; a no-op for the in-thread fallback).
+  const ids = new Map<string, string>();
+  c.blockNames.forEach((n, i) => {
+    const b = c.blocks[i]!;
+    if (b.state === n) b.state = n;
+    const id = ids.get(b.blockId);
+    if (id === undefined) ids.set(b.blockId, b.blockId);
+    else b.blockId = id;
+    byName.set(n, b);
+  });
   return {
     hasResources: c.hasResources,
     quads: new QuadTable(c.quadF, c.quadI, c.quadT, c.quadTileable, c.quadCount, c.quadAffine, new AffineTable(c.affines, true)),
