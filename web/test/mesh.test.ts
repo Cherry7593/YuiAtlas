@@ -330,4 +330,23 @@ describe('LOD1–4 grid mesh', () => {
     const bldgWall = atDir(quads, Dir.NORTH).find((q) => span(q, 0)[0] === 36 && span(q, 2)[0] === 32)!;
     expect(span(bldgWall, 1)).toEqual([62.875, 101]);
   });
+
+  it('textures interior step walls and applies foot/crevice AO on LOD1–2 for crisp mid-field hills', () => {
+    const { pal, res, stoneLayer } = resources();
+    const g = grid(2, [
+      { x: 0, z: 0, state: STONE, y: 70 },
+      { x: 1, z: 0, state: STONE, y: 64 },
+    ]);
+    const quads = readQuads(meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 }).solid);
+    const stepWall = atDir(quads, Dir.EAST).find((q) => span(q, 0)[0] === 4)!;
+    expect(stepWall[0]!.tex).toBe(stoneLayer);
+    expect((stepWall[0]!.flags & FLAG_TILE) !== 0).toBe(true);
+    // Foot vertices are slightly shaded (ao < 255) while top edge stays bright (ao = 255).
+    const aos = stepWall.map((v) => v.ao).sort((a, b) => a - b);
+    expect(aos[0]).toBeLessThan(255);
+    expect(aos[3]).toBe(255);
+    // Lower cell's top corner adjacent to the taller hill gets crevice AO.
+    const lowTop = atDir(quads, Dir.UP).find((q) => span(q, 0)[0] === 4)!;
+    expect(Math.min(...lowTop.map((v) => v.ao))).toBeLessThan(255);
+  });
 });

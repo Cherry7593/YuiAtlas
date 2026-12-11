@@ -222,6 +222,7 @@ void main() {
 
   float dist = length(vRel);
   float fog = smoothstep(uFog.x, uFog.y, dist);
+  fog *= fog;
   color = mix(color, uFogColor, fog);
   outColor = vec4(color, uPass == 2 ? alpha : 1.0);
 }

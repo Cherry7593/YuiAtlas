@@ -66,14 +66,14 @@ export const VIEW_DISTANCE = 1024;
 export const MAX_RADIUS = 3072;
 export const GPU_BUDGET_BYTES = 256 * 1024 * 1024;
 export const UPLOADS_PER_FRAME = 3;
-/** Detail layer bands while macro tiles are available: LOD0 below 320, LOD1 below 620 blocks (~height 500 at orbit pitch), else macro only. */
-export const DETAIL_RANGES: readonly number[] = [320, 620];
-/** Detail superchunks at most (≈ 6×6 in front of the camera). */
-export const MAX_DETAIL = 36;
-/** Macro bands (eye distance to the tile): LOD2 below 1100 blocks, LOD3 below 2400, LOD4 (span 16) beyond. */
-export const MACRO_LOD_RANGES: readonly number[] = [1100, 2400];
+/** Detail layer bands while macro tiles are available: LOD0 below 420, LOD1 below 640 blocks (keeping the 860-block overview macro-only), else macro only. */
+export const DETAIL_RANGES: readonly number[] = [420, 640];
+/** Detail superchunks at most (wide LOD0 + LOD1 midground ring so distant hills stay crisp). */
+export const MAX_DETAIL = 96;
+/** Macro bands (eye distance to the tile): LOD2 below 1800 blocks, LOD3 below 3600, LOD4 (span 16) beyond. */
+export const MACRO_LOD_RANGES: readonly number[] = [1800, 3600];
 /** Macro candidate radius around the focus at ground level; grows by twice the camera height. */
-export const MACRO_VIEW_DISTANCE = 1600;
+export const MACRO_VIEW_DISTANCE = 2400;
 export const MACRO_MAX_RADIUS = 9000;
 export const MAX_MACRO_TASKS = 6;
 export const MACRO_BUDGET_BYTES = 192 * 1024 * 1024;

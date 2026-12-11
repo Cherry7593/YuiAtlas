@@ -4,7 +4,7 @@
  * show background. Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
  * use the texture's average colour; biome tint and recorded lighting are preserved.
  */
-import { AFFINE_TOP, DIR_AXIS, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
+import { AFFINE_SIDE, AFFINE_TOP, DIR_AXIS, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
 import type { LodGrid } from '../vmap/format';
 import { RECT_ORDER, tintColor } from './lod0';
 import type { MeshResources, PaletteMapping } from './palette';
@@ -117,6 +117,10 @@ interface CellStyle {
   topRgb: number;
   /** Interned tile affine id of the top texture, -1 = flat colour. */
   topAffine: number;
+  sideLayer: number;
+  sideTint: number;
+  /** Interned tile affine id of the side texture for LOD1–2 step walls, -1 = flat colour. */
+  sideAffine: number;
   sideRgb: number;
   flags: number;
   emission: number;
@@ -128,7 +132,7 @@ function cellStyle(state: number, biomeId: number, h: number, pal: PaletteMappin
   const qi = Q.i;
   const b = pal.blocks[state]!;
   const biome = pal.biomes[biomeId];
-  const st: CellStyle = { empty: false, top: h + 1, topLayer: WHITE_LAYER, topRgb: 0x808080, topAffine: -1, sideRgb: 0x707070, flags: 0, emission: 0 };
+  const st: CellStyle = { empty: false, top: h + 1, topLayer: WHITE_LAYER, topRgb: 0x808080, topAffine: -1, sideLayer: WHITE_LAYER, sideTint: 0xffffff, sideAffine: -1, sideRgb: 0x707070, flags: 0, emission: 0 };
   if (b.track === Track.AIR && b.fluid === Fluid.NONE) {
     st.empty = true;
     return st;
@@ -180,11 +184,16 @@ function cellStyle(state: number, biomeId: number, h: number, pal: PaletteMappin
     const tex = qi[side * QI + QI_TEX]!;
     const tint = tintColor(qi[side * QI + QI_TINT_KIND]!, qi[side * QI + QI_TINT_RGB]!, biome);
     st.sideRgb = multiply(res.layerAvg[tex] ?? 0xffffff, tint);
+    if (!b.lodFlat && Q.tileable[side]) {
+      st.sideLayer = tex;
+      st.sideTint = tint;
+      st.sideAffine = AFFINE_SIDE;
+    }
   } else st.sideRgb = st.topRgb;
   return st;
 }
 
-const EMPTY_STYLE: CellStyle = { empty: true, top: 0, topLayer: WHITE_LAYER, topRgb: 0, topAffine: -1, sideRgb: 0, flags: 0, emission: 0 };
+const EMPTY_STYLE: CellStyle = { empty: true, top: 0, topLayer: WHITE_LAYER, topRgb: 0, topAffine: -1, sideLayer: WHITE_LAYER, sideTint: 0xffffff, sideAffine: -1, sideRgb: 0, flags: 0, emission: 0 };
 
 /**
  * Meshes a `w×w` cell field (`step` blocks per cell). Positions are written in mesh units of `scale` blocks
@@ -205,6 +214,8 @@ function meshCells(
   let maxY = -Infinity;
   const inv = 1 / scale, p = [0, 0, 0];
 
+  const topAoCurve = [255, 222, 196, 176];
+  const cornerAo = [255, 255, 255, 255];
   const rect = (
     wr: VertexWriter,
     dir: number,
@@ -220,6 +231,7 @@ function meshCells(
     sky: number,
     blk: number,
     emission: number,
+    aoCorners?: readonly number[],
   ): void => {
     const [sa, ta] = tangentAxes(dir), axis = DIR_AXIS[dir]!;
     const v = wr.beginQuad(), ord = RECT_ORDER[dir]!;
@@ -230,9 +242,23 @@ function meshCells(
       const t = c === 2 || c === 3 ? t1 : t0;
       p[sa] = s;
       p[ta] = t;
+      const ao = aoCorners ? aoCorners[c]! : 255;
       // Flat-colour quads sample the white layer: their uv does not matter. Tiles repeat per world block.
-      wr.vertex(v + k, p[0]! * inv, p[1]!, p[2]! * inv, affine < 0 ? 0 : s, affine < 0 ? 0 : t, affine, layer, rgb, 255, sky, blk, flags | dir, emission);
+      wr.vertex(v + k, p[0]! * inv, p[1]!, p[2]! * inv, affine < 0 ? 0 : s, affine < 0 ? 0 : t, affine, layer, rgb, ao, sky, blk, flags | dir, emission);
     }
+  };
+
+  const sideAo = [196, 196, 255, 255];
+  const wallRect = (
+    dir: number, plane: number, s0: number, s1: number, bottom: number, top: number,
+    st: CellStyle, sky: number, blk: number, interior: boolean,
+  ): void => {
+    const useTex = interior && lod <= 2 && st.sideAffine >= 0 && top - bottom <= 120;
+    const layer = useTex ? st.sideLayer : WHITE_LAYER;
+    const rgb = useTex ? st.sideTint : st.sideRgb;
+    const affine = useTex ? st.sideAffine : -1;
+    const flags = (useTex ? FLAG_TILE : 0) | FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE));
+    rect(writer, dir, plane, s0, s1, bottom, top, layer, rgb, affine, flags, Math.max(0, sky - 17), blk, st.emission * 17, interior && lod <= 2 ? sideAo : undefined);
   };
 
   const floatBase = detectFloatingSpans(w, step, styles);
@@ -240,6 +266,18 @@ function meshCells(
   const groundTopOf = (idx: number): number => {
     const b = floatBase[idx]!;
     return b >= 0 ? styles[b]!.top : styles[idx]!.top;
+  };
+  const computeTopAo = (gx: number, gz: number, top: number): readonly number[] | undefined => {
+    if (lod > 2) return undefined;
+    const higher = (x: number, z: number): number =>
+      x >= 0 && x < w && z >= 0 && z < w && !styles[z * w + x]!.empty && styles[z * w + x]!.top > top + 0.5 ? 1 : 0;
+    // Corner order for dir=1 (UP, tangents x,z): 0=(x0,z0) 1=(x1,z0) 2=(x1,z1) 3=(x0,z1)
+    const xm = higher(gx - 1, gz), xp = higher(gx + 1, gz), zm = higher(gx, gz - 1), zp = higher(gx, gz + 1);
+    cornerAo[0] = topAoCurve[xm + zm + (xm && zm ? 1 : higher(gx - 1, gz - 1))]!;
+    cornerAo[1] = topAoCurve[xp + zm + (xp && zm ? 1 : higher(gx + 1, gz - 1))]!;
+    cornerAo[2] = topAoCurve[xp + zp + (xp && zp ? 1 : higher(gx + 1, gz + 1))]!;
+    cornerAo[3] = topAoCurve[xm + zp + (xm && zp ? 1 : higher(gx - 1, gz + 1))]!;
+    return cornerAo;
   };
 
   for (let gz = 0; gz < w; gz++) {
@@ -254,7 +292,7 @@ function meshCells(
       const z0 = gz * step;
       const top = st.top;
       const baseIdx = floatBase[i]!;
-      rect(writer, 1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17);
+      rect(writer, 1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17, baseIdx >= 0 ? undefined : computeTopAo(gx, gz, top));
       if (top > maxY) maxY = top;
       if (baseIdx >= 0) {
         // Floating linear span (railway / bridge): render a thin deck with underside instead of a full-height wall,
@@ -266,7 +304,8 @@ function meshCells(
           const nx = gx + dv[0];
           const nz = gz + dv[2];
           let bottom: number;
-          if (nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty) bottom = deckBottom;
+          const interior = !(nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty);
+          if (!interior) bottom = deckBottom;
           else {
             const nt = styles[nz * w + nx]!.top;
             if (nt >= top) continue;
@@ -275,7 +314,7 @@ function meshCells(
           if (bottom < minY) minY = bottom;
           const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
           const s0 = dir < 4 ? x0 : z0;
-          rect(writer, dir, plane, s0, s0 + step, bottom, top, WHITE_LAYER, st.sideRgb, -1, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 17), blk, st.emission * 17);
+          wallRect(dir, plane, s0, s0 + step, bottom, top, st, sky, blk, interior);
         }
         const base = styles[baseIdx]!;
         const bLight = lights[baseIdx]!;
@@ -289,7 +328,8 @@ function meshCells(
           const nx = gx + dv[0];
           const nz = gz + dv[2];
           let bottom: number;
-          if (nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty) bottom = bTop - skirt;
+          const interior = !(nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty);
+          if (!interior) bottom = bTop - skirt;
           else {
             const nt = groundTopOf(nz * w + nx);
             if (nt >= bTop) continue;
@@ -298,7 +338,7 @@ function meshCells(
           if (bottom < minY) minY = bottom;
           const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
           const s0 = dir < 4 ? x0 : z0;
-          rect(writer, dir, plane, s0, s0 + step, bottom, bTop, WHITE_LAYER, base.sideRgb, -1, FLAG_OPAQUE | (base.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, bSky - 17), bBlk, base.emission * 17);
+          wallRect(dir, plane, s0, s0 + step, bottom, bTop, base, bSky, bBlk, interior);
         }
         continue;
       }
@@ -308,7 +348,8 @@ function meshCells(
         const nx = gx + dv[0];
         const nz = gz + dv[2];
         let bottom: number;
-        if (nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty) bottom = top - skirt;
+        const interior = !(nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty);
+        if (!interior) bottom = top - skirt;
         else {
           const nt = groundTopOf(nz * w + nx);
           if (nt >= top) continue;
@@ -317,7 +358,7 @@ function meshCells(
         if (bottom < minY) minY = bottom;
         const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
         const s0 = dir < 4 ? x0 : z0;
-        rect(writer, dir, plane, s0, s0 + step, bottom, top, WHITE_LAYER, st.sideRgb, -1, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 17), blk, st.emission * 17);
+        wallRect(dir, plane, s0, s0 + step, bottom, top, st, sky, blk, interior);
       }
       if (top < minY) minY = top;
     }

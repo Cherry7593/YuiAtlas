@@ -283,9 +283,9 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
       gl.uniform3f(main.u('uBlockColor'), 1.0, 0.8, 0.56);
       gl.uniform1f(main.u('uSkyless'), +env.skyless);
       gl.uniform3fv(main.u('uFogColor'), env.horizon);
-      // Overviews (up to 6000 blocks away) keep 2,500-4,000 blocks of landscape clear before the fog closes.
-      const farFog = Math.min(camera.far, focusDistance * 1.6 + (env.skyless ? 420 : settings.raining ? 680 : 1800));
-      gl.uniform2f(main.u('uFog'), farFog * 0.48, farFog);
+      // Voxy-style distant clarity: keep near & mid-field fog-free and push horizon fade far out.
+      const farFog = Math.min(camera.far, focusDistance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
+      gl.uniform2f(main.u('uFog'), farFog * 0.66, farFog);
       gl.uniform1f(main.u('uShadowOn'), +shadows);
       gl.uniform1f(main.u('uShadowTexel'), 1 / SHADOW_SIZE);
       gl.uniform1i(main.u('uTex'), 0);
