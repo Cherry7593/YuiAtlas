@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { decodeVertex, emptyMesh, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, VertexWriter, type MeshResult } from '../src/mesh/vertex';
 import { Camera } from '../src/render/camera';
-import { initRenderer, type RenderSettings } from '../src/render/renderer';
+import { initRenderer, SHADOW_CASTER_THROTTLE_MS, type RenderSettings } from '../src/render/renderer';
 import { Geometry } from '../src/render/webgl2/geometry';
 import { allocateMaterials, animator, mipChain, type Animation } from '../src/render/webgl2/materials';
 import { AFFINE_TOP, type BakedJson } from '../src/resources/baked';
@@ -133,26 +133,32 @@ describe('translucent draw call ceiling', () => {
 });
 
 describe('renderer frame costs', () => {
+  function chunkMesh(x: number, z: number): MeshResult {
+    const w = new VertexWriter(16);
+    for (let q = 0; q < 4; q++) {
+      const v = w.beginQuad();
+      [[0, 0], [0, 64], [64, 64], [64, 0]].forEach(([a, b], k) => w.vertex(v + k, a!, 63 + q, b!, a!, b!, AFFINE_TOP, 0, 0xffffff, 255, 255, 0, FLAG_TILE | 1, 0));
+    }
+    const mesh = emptyMesh(x, z, 0);
+    mesh.solid = { vertices: w.take(), quads: w.quads };
+    mesh.minY = 63; mesh.maxY = 67;
+    return mesh;
+  }
   function scene() {
     const fake = fakeGl();
     const canvas = { clientWidth: 800, clientHeight: 600, width: 0, height: 0 } as unknown as HTMLCanvasElement;
-    const r = initRenderer(canvas, fake.gl);
+    let now = 1000;
+    const r = initRenderer(canvas, fake.gl, { now: () => now });
     const visible = new Set<string>();
     for (let x = -1; x <= 1; x++) for (let z = -1; z <= 1; z++) {
-      const w = new VertexWriter(16);
-      for (let q = 0; q < 4; q++) {
-        const v = w.beginQuad();
-        [[0, 0], [0, 64], [64, 64], [64, 0]].forEach(([a, b], k) => w.vertex(v + k, a!, 63 + q, b!, a!, b!, AFFINE_TOP, 0, 0xffffff, 255, 255, 0, FLAG_TILE | 1, 0));
-      }
-      const mesh = emptyMesh(x, z, 0);
-      mesh.solid = { vertices: w.take(), quads: w.quads };
-      mesh.minY = 63; mesh.maxY = 67;
-      r.put(`${x}:${z}`, mesh);
+      r.put(`${x}:${z}`, chunkMesh(x, z));
       visible.add(`${x}:${z}`);
     }
     const camera = new Camera();
     camera.jumpTo([32, 64, 32], 120);
-    return { fake, r, visible, camera };
+    /** A newly streamed superchunk next to the scene. */
+    const stream = (x: number, z: number) => { r.put(`${x}:${z}`, chunkMesh(x, z)); visible.add(`${x}:${z}`); };
+    return { fake, r, visible, camera, stream, tick: (ms: number) => { now += ms; } };
   }
   const noon: RenderSettings = { time: 6000, dimension: 'overworld', shadows: true, raining: false, quality: 'fancy' };
 
@@ -166,7 +172,7 @@ describe('renderer frame costs', () => {
   });
 
   it('re-renders shadows only when the anchor moves, the sun turns or the casters change', () => {
-    const { r, visible, camera } = scene();
+    const { r, visible, camera, tick } = scene();
     r.draw(camera, noon, visible);
     camera.jumpTo([35, 64, 30], 120); // inside the same 16-block anchor cell
     r.draw(camera, noon, visible);
@@ -178,10 +184,61 @@ describe('renderer frame costs', () => {
     expect(r.stats.shadowPasses).toBe(3);
     r.remove('1:1');
     r.draw(camera, { ...noon, time: 7000 }, visible);
+    expect(r.stats.shadowPasses).toBe(3); // caster-only change: throttled
+    tick(SHADOW_CASTER_THROTTLE_MS);
+    r.draw(camera, { ...noon, time: 7000 }, visible);
     expect(r.stats.shadowPasses).toBe(4);
     r.draw(camera, { ...noon, time: 7000, quality: 'fast' }, visible);
     expect(r.stats.shadowPasses).toBe(4);
     expect(r.stats.shadowDrawCalls).toBe(0);
+  });
+
+  it('throttles caster-only shadow redraws during a streaming burst to one per 150 ms', () => {
+    const { r, visible, camera, stream, tick } = scene();
+    r.draw(camera, noon, visible);
+    expect(r.stats.shadowPasses).toBe(1); // no valid map yet: drawn at once
+    // LOD0 burst: a new caster every 16 ms frame, sun and anchor unchanged
+    const burst = [[2, -2], [2, -1], [2, 0], [2, 1], [2, 2], [-2, -1], [-2, 0], [-2, 1]] as const;
+    for (const [x, z] of burst) {
+      tick(16);
+      stream(x, z);
+      r.draw(camera, noon, visible);
+    }
+    // 8 frames × 16 ms = 128 ms < 150 ms: the cached map is reused throughout
+    expect(r.stats.shadowPasses).toBe(1);
+    tick(22); // 150 ms since the last pass: the pending caster change is applied
+    r.draw(camera, noon, visible);
+    expect(r.stats.shadowPasses).toBe(2);
+    expect(r.stats.shadowDrawCalls).toBe(9 + 8);
+    // nothing changed since: still frames reuse it, however much time passes
+    tick(1000);
+    r.draw(camera, noon, visible);
+    expect(r.stats.shadowPasses).toBe(2);
+    expect(SHADOW_CASTER_THROTTLE_MS).toBe(150);
+  });
+
+  it('still re-renders at once when the sun turns or the anchor moves in the middle of a burst', () => {
+    const { r, visible, camera, stream, tick } = scene();
+    r.draw(camera, noon, visible);
+    tick(16);
+    stream(2, 0);
+    r.draw(camera, { ...noon, time: 7000 }, visible); // sun turned + new caster: immediate
+    expect(r.stats.shadowPasses).toBe(2);
+    tick(16);
+    stream(2, 1);
+    camera.jumpTo([32 + 48, 64, 32], 120); // anchor moved + new caster: immediate
+    r.draw(camera, { ...noon, time: 7000 }, visible);
+    expect(r.stats.shadowPasses).toBe(3);
+    tick(16);
+    stream(2, -1);
+    r.draw(camera, { ...noon, time: 7000 }, visible); // caster-only again: throttled
+    expect(r.stats.shadowPasses).toBe(3);
+    // a lost map (resource reload drops every chunk) is never throttled
+    r.remove('2:-1');
+    tick(1);
+    r.draw(camera, { ...noon, time: 7000, quality: 'fast' }, visible); // shadows off invalidates the map
+    r.draw(camera, { ...noon, time: 7000 }, visible);
+    expect(r.stats.shadowPasses).toBe(4);
   });
 
   it('draws solid shadow casters with one textureless call per superchunk', () => {

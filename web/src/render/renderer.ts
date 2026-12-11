@@ -39,6 +39,11 @@ export const SHADOW_CASTER_RADIUS = 192;
 export const SHADOW_CASTER_MAX_LOD = 1;
 /** The shadow map follows the focus in steps of this many blocks (moves below it reuse the cached map). */
 export const SHADOW_ANCHOR_STEP = 16;
+/**
+ * While only the caster set changes (streaming bursts), the shadow map is re-rendered at most this often. A sun turn,
+ * an anchor move or a missing map still re-render at once.
+ */
+export const SHADOW_CASTER_THROTTLE_MS = 150;
 /** Macro tiles are pushed back in depth so coplanar detail superchunks always win (no z-fighting). */
 export const MACRO_POLYGON_OFFSET: readonly [factor: number, units: number] = [2, 4];
 /** Detail-coverage mask window edge, in superchunks (one uint32 row per z). */
@@ -103,8 +108,14 @@ export function createRenderer(canvas: HTMLCanvasElement): Renderer {
 
 const snap = (v: number) => Math.round(v / SHADOW_ANCHOR_STEP) * SHADOW_ANCHOR_STEP;
 
+export interface RendererOptions {
+  /** Clock for the shadow re-render throttle (default `performance.now`). */
+  now?: () => number;
+}
+
 /** Exposed for tests: any WebGL2-compatible context (including a recording fake). */
-export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
+export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: RendererOptions = {}): Renderer {
+  const clock = options.now ?? (() => performance.now());
   const cleanup: (() => void)[] = [];
   const own = <T extends { dispose(): void }>(obj: T): T => { cleanup.push(() => obj.dispose()); return obj; };
   try {
@@ -127,7 +138,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
     let cssW = 0, cssH = 0;
     const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0 };
     /** What the cached shadow map was rendered for. */
-    const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0 };
+    const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0, at: -Infinity };
     const anchor: Vec3 = [0, 0, 0];
 
     const bindAffines = () => {
@@ -233,8 +244,11 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
         const k = shadowKey;
         const sun = env.sun;
         const turned = 1 - (k.sun[0] * sun[0] + k.sun[1] * sun[1] + k.sun[2] * sun[2]) > SUN_EPSILON;
-        if (!k.valid || turned || k.ax !== anchor[0] || k.ay !== anchor[1] || k.az !== anchor[2] ||
-            k.count !== count || k.sum !== sum || k.mix !== mix) {
+        const moved = k.ax !== anchor[0] || k.ay !== anchor[1] || k.az !== anchor[2];
+        const castersChanged = k.count !== count || k.sum !== sum || k.mix !== mix;
+        const t = castersChanged && k.valid && !turned && !moved ? clock() : 0;
+        // Caster-only changes (tiles streaming in) are throttled; the stale map stays until the next allowed pass.
+        if (!k.valid || turned || moved || (castersChanged && t - k.at >= SHADOW_CASTER_THROTTLE_MS)) {
           // Rendered relative to the anchor, so camera moves within one anchor cell reuse it unchanged.
           gl.bindFramebuffer(gl.FRAMEBUFFER, shadow.fbo);
           gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
@@ -247,7 +261,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
           pass(caster, casters, 1, anchor[0], anchor[1], anchor[2], null, true, true);
           cachedLight = light;
           stats.shadowPasses++;
-          Object.assign(k, { valid: true, ax: anchor[0], ay: anchor[1], az: anchor[2], count, sum, mix });
+          Object.assign(k, { valid: true, ax: anchor[0], ay: anchor[1], az: anchor[2], count, sum, mix, at: clock() });
           k.sun[0] = sun[0]; k.sun[1] = sun[1]; k.sun[2] = sun[2];
         }
         // Main pass vertices are eye-relative: shift them back into the anchor frame of the shadow map.

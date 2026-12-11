@@ -1,11 +1,35 @@
 /**
- * Mesh worker pool: 2–4 dedicated workers (by `navigator.hardwareConcurrency`), least-loaded dispatch,
- * cancellable queued jobs. Falls back to a synchronous in-thread handler when Workers are unavailable
+ * Mesh worker pool: 2–8 dedicated workers (¾ of `navigator.hardwareConcurrency`), least-loaded dispatch.
+ * Each worker runs at most `MAX_INFLIGHT_PER_WORKER` jobs; the rest wait on the main thread in a priority queue
+ * (lower `priority` first, FIFO among equals), so a job aborted while still queued is dropped without ever
+ * reaching a worker mailbox. Falls back to a synchronous in-thread handler when Workers are unavailable
  * (unit tests, exotic embeds).
  */
 import type { CompiledResources } from '../resources/baked';
 import type { MeshResult } from '../mesh/vertex';
+import { CancelledError } from '../net/vmapClient';
 import { MeshHandler, type WorkerRequest, type WorkerResponse } from './handler';
+
+/** Jobs posted to one worker at a time: one running, one ready in its mailbox. */
+export const MAX_INFLIGHT_PER_WORKER = 2;
+
+export interface JobOptions {
+  /** Lower runs first (default 0). */
+  priority?: number;
+  /** Aborting before the job reached a worker removes it from the queue and rejects with `CancelledError`. */
+  signal?: AbortSignal;
+}
+
+interface Waiting {
+  seq: number;
+  priority: number;
+  message: (id: number) => WorkerRequest;
+  transfer: ArrayBuffer;
+  resolve: (r: MeshResult) => void;
+  reject: (e: Error) => void;
+  signal: AbortSignal | undefined;
+  onAbort: (() => void) | null;
+}
 
 export interface MeshJob {
   paletteKey: string;
@@ -75,14 +99,20 @@ export class InlineEndpoint implements Endpoint {
 
 export type WorkerFactory = () => Worker;
 
+/** ¾ of the logical cores, 2..8: 8 cores → 6 workers, 12+ → 8, 2–3 → 2. */
 export function defaultWorkerCount(): number {
   const hc = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-  return Math.max(2, Math.min(4, hc - 1));
+  return Math.max(2, Math.min(8, Math.floor(hc * 0.75)));
 }
 
 export class MeshWorkerPool {
   private readonly endpoints: Endpoint[] = [];
   private readonly pending = new Map<number, { resolve: (r: MeshResult) => void; reject: (e: Error) => void; ep: Endpoint }>();
+  /** Jobs not yet posted to a worker. */
+  private readonly waiting: Waiting[] = [];
+  /** >0 while state is broadcast to every worker: no job may overtake an `init` / `palette` message. */
+  private holdFlush = 0;
+  private nextSeq = 0;
   private nextJob = 1;
   private readonly palettes = new Map<string, { blockStates: string[]; biomes: string[] }>();
   private resources: CompiledResources | null = null;
@@ -107,8 +137,14 @@ export class MeshWorkerPool {
     return this.endpoints.length;
   }
 
+  /** Jobs posted to workers or waiting for one. */
   get inFlight(): number {
-    return this.pending.size;
+    return this.pending.size + this.waiting.length;
+  }
+
+  /** Jobs waiting on the main thread for a worker slot. */
+  get queued(): number {
+    return this.waiting.length;
   }
 
   private attach(ep: Endpoint): void {
@@ -144,7 +180,10 @@ export class MeshWorkerPool {
     ep.busy = 0;
     this.endpoints.splice(idx, 1);
     if (this.disposed) return;
-    if (this.endpoints.length > 0) return; // other healthy endpoints remain
+    if (this.endpoints.length > 0) { // other healthy endpoints remain
+      this.flush();
+      return;
+    }
     const inline = new InlineEndpoint();
     this.attach(inline);
     this.endpoints.push(inline);
@@ -154,11 +193,23 @@ export class MeshWorkerPool {
       /* inline init failed; subsequent mesh jobs reject with an error response */
     }
     for (const [key, p] of this.palettes) inline.post({ type: 'palette', key, blockStates: p.blockStates, biomes: p.biomes });
+    this.flush();
+  }
+
+  /** Posts `msg` to every endpoint before any queued job may be dispatched again. */
+  private broadcast(msg: WorkerRequest): void {
+    this.holdFlush++;
+    try {
+      for (const ep of [...this.endpoints]) this.safePost(ep, msg);
+    } finally {
+      this.holdFlush--;
+    }
+    this.flush();
   }
 
   setResources(res: CompiledResources): void {
     this.resources = res;
-    for (const ep of [...this.endpoints]) this.safePost(ep, { type: 'init', resources: res });
+    this.broadcast({ type: 'init', resources: res });
   }
 
   hasPalette(key: string): boolean {
@@ -167,41 +218,89 @@ export class MeshWorkerPool {
 
   setPalette(key: string, blockStates: string[], biomes: string[]): void {
     this.palettes.set(key, { blockStates, biomes });
-    for (const ep of [...this.endpoints]) this.safePost(ep, { type: 'palette', key, blockStates, biomes });
+    this.broadcast({ type: 'palette', key, blockStates, biomes });
   }
 
   dropPalette(key: string): void {
     if (!this.palettes.delete(key)) return;
-    for (const ep of [...this.endpoints]) this.safePost(ep, { type: 'drop-palette', key });
+    this.broadcast({ type: 'drop-palette', key });
   }
 
-  /** Runs a mesh job on the least busy worker. The compressed buffer is transferred. */
-  mesh(job: MeshJob): Promise<MeshResult> {
-    return this.dispatch(id => ({ type: 'mesh', job: id, ...job }), job.compressed);
+  /** Runs a mesh job on the least busy worker. The compressed buffer is transferred once it is posted. */
+  mesh(job: MeshJob, options?: JobOptions): Promise<MeshResult> {
+    return this.dispatch(id => ({ type: 'mesh', job: id, ...job }), job.compressed, options);
   }
 
   /** Decodes and merges a whole macro tile into one mesh on the least busy worker. The payload is transferred. */
-  macro(job: MacroJob): Promise<MeshResult> {
-    return this.dispatch(id => ({ type: 'macro', job: id, ...job }), job.payload);
+  macro(job: MacroJob, options?: JobOptions): Promise<MeshResult> {
+    return this.dispatch(id => ({ type: 'macro', job: id, ...job }), job.payload, options);
   }
 
-  private dispatch(message: (id: number) => WorkerRequest, transfer: ArrayBuffer): Promise<MeshResult> {
+  private dispatch(message: (id: number) => WorkerRequest, transfer: ArrayBuffer, options: JobOptions = {}): Promise<MeshResult> {
     if (this.disposed) return Promise.reject(new Error('pool disposed'));
     if (!this.resources) return Promise.reject(new Error('resources not set'));
     if (this.endpoints.length === 0) return Promise.reject(new Error('no worker endpoints'));
-    let ep = this.endpoints[0]!;
-    for (const e of this.endpoints) if (e.busy < ep.busy) ep = e;
-    const id = this.nextJob++;
-    ep.busy++;
-    return new Promise<MeshResult>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, ep });
-      try {
-        ep.post(message(id), [transfer]);
-      } catch (e) {
-        this.failEndpoint(ep, e instanceof Error ? e : new Error(String(e)));
-        if (this.pending.delete(id)) reject(e instanceof Error ? e : new Error(String(e)));
+    const { signal } = options;
+    if (signal?.aborted) return Promise.reject(new CancelledError());
+    const priority = Number.isFinite(options.priority) ? options.priority! : 0;
+    const promise = new Promise<MeshResult>((resolve, reject) => {
+      const w: Waiting = { seq: this.nextSeq++, priority, message, transfer, resolve, reject, signal, onAbort: null };
+      if (signal) {
+        w.onAbort = () => {
+          const i = this.waiting.indexOf(w);
+          if (i < 0) return; // already posted: the worker finishes it, the caller discards the result
+          this.waiting.splice(i, 1);
+          w.onAbort = null;
+          reject(new CancelledError());
+        };
+        signal.addEventListener('abort', w.onAbort, { once: true });
       }
+      this.waiting.push(w);
     });
+    this.flush();
+    return promise;
+  }
+
+  /** Least busy endpoint with a free slot, or null when every worker is saturated. */
+  private freeEndpoint(): Endpoint | null {
+    let best: Endpoint | null = null;
+    for (const e of this.endpoints) if (e.busy < MAX_INFLIGHT_PER_WORKER && (!best || e.busy < best.busy)) best = e;
+    return best;
+  }
+
+  /** Index of the most urgent waiting job (lowest priority, then oldest). */
+  private nextWaiting(): number {
+    let best = 0;
+    for (let i = 1; i < this.waiting.length; i++) {
+      const a = this.waiting[i]!, b = this.waiting[best]!;
+      if (a.priority < b.priority || (a.priority === b.priority && a.seq < b.seq)) best = i;
+    }
+    return best;
+  }
+
+  /** Posts waiting jobs, most urgent first, while some worker has a free slot. */
+  private flush(): void {
+    while (!this.disposed && this.holdFlush === 0 && this.waiting.length > 0) {
+      const ep = this.freeEndpoint();
+      if (!ep) return;
+      const [w] = this.waiting.splice(this.nextWaiting(), 1) as [Waiting];
+      if (w.onAbort) {
+        w.signal!.removeEventListener('abort', w.onAbort);
+        w.onAbort = null;
+      }
+      const id = this.nextJob++;
+      ep.busy++;
+      this.pending.set(id, { resolve: w.resolve, reject: w.reject, ep });
+      try {
+        ep.post(w.message(id), [w.transfer]);
+      } catch (e) {
+        const err = e instanceof Error ? e : new Error(String(e));
+        if (this.pending.delete(id)) w.reject(err);
+        ep.busy = Math.max(0, ep.busy - 1);
+        this.failEndpoint(ep, err); // swaps in a fallback and flushes the rest itself
+        return;
+      }
+    }
   }
 
   private onResponse(ep: Endpoint, r: WorkerResponse): void {
@@ -213,6 +312,7 @@ export class MeshWorkerPool {
       this.meanMs = this.meanMs ? this.meanMs * 0.9 + r.ms * 0.1 : r.ms;
       p.resolve(r.result);
     } else p.reject(new Error(r.message));
+    this.flush();
   }
 
   private disposed = false;
@@ -226,5 +326,9 @@ export class MeshWorkerPool {
     }
     for (const p of this.pending.values()) p.reject(new Error('pool disposed'));
     this.pending.clear();
+    for (const w of this.waiting.splice(0)) {
+      if (w.onAbort) w.signal!.removeEventListener('abort', w.onAbort);
+      w.reject(new Error('pool disposed'));
+    }
   }
 }

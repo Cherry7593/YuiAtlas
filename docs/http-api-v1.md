@@ -422,7 +422,7 @@ ETag: "…"
 
 `lod` 为 0..4，`x/z` 为有符号 i32 超区块坐标（十进制格式同 5.5）。非法参数 400。快照存在但无此帧返回 **204**；未知世界或没有此路由为 **404**。成功的 200 正文是小端 `[u32 uncompressedSize, u32 crc32]` 加原 Zstd 帧；CRC32 针对压缩字节。与 `/macro` 相同：identity、无 Range、强 ETag；先检查 If-Match（412），再检查 If-None-Match（304）。客户端遇 404 回退到原目录 + Range，遇 412 重建快照，不因旧快照的并发响应关闭路由。
 
-**版本缓存**：上述 `/coords`、`/index`、`/macro`、`/frame`（以及 5.7 的 `/shards`、`/palette`、`/coords?sx=&sz=`，`v` 取各自的 ETag；分片世界的 `/frame`、`/macro` 可取分片或世界 ETag）均可附加 `v=<完整快照 ETag 去引号>`。与实际服务的快照一致时返回 `public, max-age=3600, immutable, no-transform`，否则保持原来的 no-cache 策略；条件检查不变，412 始终 no-store。若 `map.vmap`（分片世界另有 `/shards`、`/palette`，其 200/304/412/HEAD 响应同样带此头）响应宣告 `X-YuiAtlas-If-Match: v`，客户端可在上述版本 URL 加 `&if-match=v`，将 `v` **作为强 If-Match 前置条件**，版本不同必定 412。此形式避免 Chromium 对显式 If-Match 请求头绕开 HTTP 缓存；未宣告的服务端及所有 Range 读取仍使用标准条件头。
+**版本缓存**：上述 `/coords`、`/index`、`/macro`、`/frame`（以及 5.7 的 `/shards`、`/palette`、`/coords?sx=&sz=`，`v` 取各自的 ETag；分片世界的 `/frame`、`/macro` 可取分片或世界 ETag）均可附加 `v=<完整快照 ETag 去引号>`。与实际服务的快照一致时返回 `public, max-age=604800, immutable, no-transform`（7 天），否则保持原来的 no-cache 策略；条件检查不变，412 始终 no-store。若 `map.vmap`（分片世界另有 `/shards`、`/palette`，其 200/304/412/HEAD 响应同样带此头）响应宣告 `X-YuiAtlas-If-Match: v`，客户端可在上述版本 URL 加 `&if-match=v`，将 `v` **作为强 If-Match 前置条件**，版本不同必定 412。此形式避免 Chromium 对显式 If-Match 请求头绕开 HTTP 缓存；未宣告的服务端及所有 Range 读取仍使用标准条件头。
 
 ### 5.7 分片存储（`ShardedVmapStore`）
 
