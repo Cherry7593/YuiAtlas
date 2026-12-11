@@ -161,6 +161,8 @@ export function meshLod0(
   const vLight = new Uint8Array(total);
   const vBiome = new Uint32Array(total);
   const colTop = new Int32Array(AREA).fill(-2147483648);
+  const colHasWater = new Uint8Array(AREA);
+  let anyPureWater = false;
   const column = (x: number, z: number): number => z * WIDTH + x;
   const key = (x: number, y: number, z: number): number => y * AREA + column(x, z);
   let n = 0;
@@ -176,18 +178,55 @@ export function meshLod0(
       const x = ox + lx;
       const z = oz + lz;
       const y = oy + ly;
+      const stateId = s.states[i]!;
       vx[n] = x;
       vy[n] = y;
       vz[n] = z;
-      vBlock[n] = s.states[i]!;
+      vBlock[n] = stateId;
       vLight[n] = s.lights[i]!;
       vBiome[n] = s.biomes[((ly >> 2) * 4 + (lz >> 2)) * 4 + (lx >> 2)]!;
       grid.set(key(x, y, z), n++);
       const c = column(x, z);
       if (y > colTop[c]!) colTop[c] = y;
+      const blk = blocks[stateId];
+      if (blk && blk.track === Track.FLUID && blk.fluid === Fluid.WATER) {
+        colHasWater[c] = 1;
+        anyPureWater = true;
+      }
     }
   }
   const inside = (x: number, z: number): boolean => x >= 0 && x < WIDTH && z >= 0 && z < WIDTH;
+  // For columns containing a pure water block, sort recorded voxels by Y so unrecorded interior
+  // cells between a water surface and seabed/plants below are recognized as culled internal water.
+  let waterCols: number[][] | null = null;
+  if (anyPureWater) {
+    waterCols = new Array(AREA);
+    for (let i = 0; i < n; i++) {
+      const c = column(vx[i]!, vz[i]!);
+      if (!colHasWater[c]) continue;
+      let list = waterCols[c];
+      if (!list) waterCols[c] = list = [];
+      list.push(i);
+    }
+    for (let c = 0; c < AREA; c++) {
+      const list = waterCols[c];
+      if (list && list.length > 1) list.sort((a, b) => vy[a]! - vy[b]!);
+    }
+  }
+  const isSubmergedWater = (x: number, y: number, z: number): boolean => {
+    if (!waterCols || !inside(x, z)) return false;
+    const list = waterCols[column(x, z)];
+    if (!list || y <= vy[list[0]!]!) return false;
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (vy[list[mid]!]! <= y) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo >= list.length) return false;
+    const above = blocks[vBlock[list[lo]!]!]!;
+    return above.track === Track.FLUID && above.fluid === Fluid.WATER;
+  };
   const voxelAt = (x: number, y: number, z: number): number | undefined =>
     inside(x, z) ? grid.get(key(x, y, z)) : undefined;
   const blockAt = (x: number, y: number, z: number): CompiledBlock | undefined => {
@@ -197,9 +236,10 @@ export function meshLod0(
   const occludes = (x: number, y: number, z: number): number => blockAt(x, y, z)?.opaque ? 1 : 0;
   const fluidAt = (x: number, y: number, z: number): number => {
     const b = blockAt(x, y, z);
+    if (!b) return isSubmergedWater(x, y, z) ? Fluid.WATER : Fluid.NONE;
     // Full solid-shape translucent cubes (ice, glass, ...) sit flush against water: cap and cull the
     // adjacent water face so frozen lakes and aquariums never overdraw water on top of ice/glass.
-    return b && (b.opaque || (b.track === Track.CUBE && b.selfCull)) ? -1 : b?.fluid ?? Fluid.NONE;
+    return b.opaque || (b.track === Track.CUBE && b.selfCull) ? -1 : b.fluid;
   };
 
   /** Use recorded light verbatim; only estimate unrecorded samples. */
@@ -439,7 +479,11 @@ export function meshLod0(
     const emission = water ? 0 : 15;
     for (let d = 0; d < 6; d++) {
       const dv = DIR_VEC[d]!;
-      const nf = fluidAt(x + dv[0], y + dv[1], z + dv[2]);
+      const nx = x + dv[0], ny = y + dv[1], nz = z + dv[2];
+      // Continuous water (still / flowing, not falling waterfalls) must not draw vertical walls on
+      // superchunk borders, or neighbouring ocean tiles stack bright Fresnel seams on every 64-block grid.
+      if (d >= 2 && water && lvl < 8 && !inside(nx, nz)) continue;
+      const nf = fluidAt(nx, ny, nz);
       if (nf === kind || nf < 0) continue;
       // A partial surface can still be visible through the gap under a solid above.
       const quad = -1 - kind * 8 - d;

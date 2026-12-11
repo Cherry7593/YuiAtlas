@@ -23,6 +23,7 @@ const S = {
   halfCull: 10,
   bakedInvis: 11,
   bakedInvisWet: 12,
+  waterFalling: 13,
 } as const;
 const names = [
   'minecraft:air',
@@ -38,6 +39,7 @@ const names = [
   'fixture:half_cull',
   'fixture:invis',
   'fixture:invis_wet',
+  'minecraft:water[level=8]',
 ];
 
 /** Resource-less preview: every state becomes a synthetic flat-colour block. */
@@ -191,6 +193,49 @@ describe('LOD0 water surface culling', () => {
     expect(atDir(water, Dir.UP).map((q) => span(q, 1)[0])).toEqual([2.875]);
     expect(atDir(water, Dir.EAST).map((q) => span(q, 1))).toEqual([[2, 2.875]]);
     expect(atDir(water, Dir.DOWN).map((q) => span(q, 1)[0]).sort()).toEqual([1, 2.875]);
+  });
+
+  it('suppresses superchunk-border walls for continuous water while keeping falling waterfalls', () => {
+    const { pal, res } = noPack();
+    // x=0, z=0 is on both WEST and NORTH superchunk boundaries.
+    const still = readQuads(meshLod0(0, 0, [section([[0, 5, 0, S.water], [1, 5, 0, S.water], [0, 5, 1, S.water], [1, 5, 1, S.water]])], pal, res, opts).translucent);
+    expect(atDir(still, Dir.WEST)).toHaveLength(0);
+    expect(atDir(still, Dir.NORTH)).toHaveLength(0);
+    expect(atDir(still, Dir.UP)).toHaveLength(1);
+    const falling = readQuads(meshLod0(0, 0, [section([[0, 5, 0, S.waterFalling]])], pal, res, opts).translucent);
+    expect(atDir(falling, Dir.WEST)).toHaveLength(1);
+    expect(atDir(falling, Dir.NORTH)).toHaveLength(1);
+  });
+
+  it('recognizes culled internal ocean water so submerged waterlogged plants and sea surface draw no false faces', () => {
+    const { pal, res } = withPack();
+    // 3x3 ocean patch: surface at y=10, culled water y=3..9, seabed stone at y=1, waterlogged plant at center (8,2,8).
+    const voxels: Voxel[] = [];
+    for (let dx = 7; dx <= 9; dx++) for (let dz = 7; dz <= 9; dz++) {
+      voxels.push([dx, 1, dz, S.stone], [dx, 10, dz, S.water]);
+    }
+    voxels.push([8, 2, 8, S.bakedInvisWet]);
+    const water = readQuads(meshLod0(0, 0, [section(voxels)], pal, res, opts).translucent);
+    // Only the surface at y=10.875 should emit top + underside; zero faces around the submerged plant at y=2 or y=10 bottom.
+    expect(atDir(water, Dir.UP).map((q) => span(q, 1)[0])).toEqual([10.875]);
+    expect(atDir(water, Dir.DOWN).map((q) => span(q, 1)[0])).toEqual([10.875]);
+    const centerSides = [Dir.NORTH, Dir.SOUTH, Dir.WEST, Dir.EAST]
+      .flatMap((d) => atDir(water, d))
+      .filter((q) => span(q, 1)[0] < 10);
+    expect(centerSides).toHaveLength(0);
+  });
+
+  it('does not treat an air cave under a riverbed as submerged water', () => {
+    const { pal, res } = withPack();
+    // River at y=10, riverbed stone at y=9, cave air y=3..8, cave floor stone at y=1, cave water pool at y=2.
+    const voxels: Voxel[] = [
+      [8, 1, 8, S.stone],
+      [8, 2, 8, S.water],
+      [8, 9, 8, S.stone],
+      [8, 10, 8, S.water],
+    ];
+    const water = readQuads(meshLod0(0, 0, [section(voxels)], pal, res, opts).translucent);
+    expect(atDir(water, Dir.UP).map((q) => span(q, 1)[0]).sort((a, b) => a - b)).toEqual([2.875, 10.875]);
   });
 });
 
