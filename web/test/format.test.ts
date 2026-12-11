@@ -185,8 +185,49 @@ describe('VMAP LOD payloads', () => {
     { bytes: grid(heights, 2), lod: 4, message: 'block state id out of range' },
     { bytes: grid(heights, 1, 2), lod: 4, message: 'biome id out of range' },
     { bytes: grid(heights).subarray(0, -1), lod: 4, message: 'truncated' },
-    { bytes: join(grid(heights), Uint8Array.of(0)), lod: 4, message: 'trailing bytes' },
+    { bytes: join(grid(heights), Uint8Array.of(0)), lod: 4, message: 'bad LOD underlay magic' },
   ])('rejects grid $message', ({ bytes, lod, message }) => {
     expect(() => decodeLodGrid(bytes, lod, 2, 2)).toThrow(message);
+  });
+});
+
+describe('VMAP LOD1..4 sparse underlay trailer', () => {
+  // Same vector as core PayloadUnderlayTest and addons/rust vmap tests: tops 70, cell 3 = 100, cell 9 = 90.
+  const tops = new Array<number>(16).fill(70);
+  tops[3] = 100;
+  tops[9] = 90;
+  const trailer = Uint8Array.of(0x55, 2, 3, 5, 33, 1, 1, 0xe0, 6, 0, 26, 2, 0, 0x30);
+
+  it('keeps legacy frames free of underlay and decodes the appended records', () => {
+    expect(decodeLodGrid(grid(tops), 4, 3, 2).underlay).toBeUndefined();
+    const out = decodeLodGrid(join(grid(tops), trailer), 4, 3, 2);
+    expect([...out.heights]).toEqual(tops);
+    expect(out.underlay).toEqual([
+      { cell: 3, deckBottom: 95, groundY: 62, groundState: 1, groundBiome: 1, groundLight: 0xe0 },
+      { cell: 9, deckBottom: 90, groundY: 64, groundState: 2, groundBiome: 0, groundLight: 0x30 },
+    ]);
+  });
+
+  const corrupt = (at: number, v: number) => {
+    const t = trailer.slice();
+    t[at] = v;
+    return join(grid(tops), t);
+  };
+  it.each([
+    { bytes: corrupt(0, 0x56), message: 'bad LOD underlay magic' },
+    { bytes: corrupt(1, 0), message: 'LOD underlay count out of range' },
+    { bytes: corrupt(1, 17), message: 'LOD underlay count out of range' },
+    { bytes: corrupt(2, 16), message: 'not strictly increasing' },
+    { bytes: corrupt(8, 0), message: 'not strictly increasing' },
+    { bytes: corrupt(8, 13), message: 'not strictly increasing' },
+    { bytes: corrupt(4, 0), message: 'LOD underlay ground out of range' },
+    { bytes: corrupt(5, 3), message: 'block state id out of range' },
+    { bytes: corrupt(6, 2), message: 'biome id out of range' },
+    { bytes: join(grid(tops), trailer.subarray(0, -1)), message: 'LOD underlay count out of range' },
+    { bytes: join(grid(tops), trailer, Uint8Array.of(0)), message: 'trailing bytes' },
+    { bytes: join(grid(tops), Uint8Array.of(0x55)), message: 'truncated' },
+    { bytes: join(grid(new Array<number>(16).fill(-524288)), Uint8Array.of(0x55, 1, 0, 1, 1, 0, 0, 0)), message: 'LOD underlay deck out of range' },
+  ])('rejects underlay: $message', ({ bytes, message }) => {
+    expect(() => decodeLodGrid(bytes, 4, 3, 2)).toThrow(message);
   });
 });

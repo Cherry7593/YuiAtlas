@@ -151,7 +151,11 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
             require(c.lods.size == 4) { "Expected four LOD grids" }
             groups.getOrPut(key(shardOf(c.scX), shardOf(c.scZ))) { ArrayList() }.add(c)
             for (s in c.sections) { states.addAll(s.states); biomes.addAll(s.biomes) }
-            for (g in c.lods) { states.addAll(g.states); biomes.addAll(g.biomes) }
+            for (g in c.lods) {
+                // Payload.grid order: cell states, then underlay ground states (ascending cell); biomes likewise.
+                states.addAll(g.states); g.underlay.forEach { states.add(it.groundState) }
+                biomes.addAll(g.biomes); g.underlay.forEach { biomes.add(it.groundBiome) }
+            }
         }
         states.addAll(sourceStates)
         val seed = paletteCovering(states, biomes).palette

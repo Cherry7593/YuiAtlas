@@ -11,7 +11,7 @@
 
 pub mod classifier;
 
-use crate::model::{Chunk, Coord, Grid, Name, Section, Surface, SurfaceSection};
+use crate::model::{Chunk, Coord, Grid, Name, Section, Surface, SurfaceSection, Underlay};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,6 +38,8 @@ const NO_FLOOR: i32 = i32::MIN / 4;
 const SOLID_GROUND_THICKNESS: i32 = 4;
 const SUB_SEA_GROUND_THICKNESS: i32 = 3;
 const OPEN_SKY_GAP: i32 = 32;
+/// Minimum open air gap under a LOD representative column for a sparse floating underlay record.
+const MIN_FLOAT_GAP: i32 = 6;
 const SEA_LEVEL: i32 = 62;
 const SUB_SEA_LIT_FLOOR: i32 = SEA_LEVEL - 16;
 const NIBBLE_BYTES: usize = 2048;
@@ -761,6 +763,7 @@ impl<'a> Job<'a> {
             states: Vec::with_capacity(cells),
             biomes: Vec::with_capacity(cells),
             lights: vec![0; cells],
+            underlay: Vec::new(),
         };
         for gz in 0..n {
             for gx in 0..n {
@@ -787,9 +790,65 @@ impl<'a> Job<'a> {
                 g.biomes
                     .push(v.biome(lx, t, lz).unwrap_or(&self.plains).clone());
                 g.lights[i] = self.light(b, t);
+                if let Some((deck, ground)) = self.float_span(b) {
+                    g.underlay.push(Underlay {
+                        cell: i as u32,
+                        deck_bottom: deck,
+                        ground_y: ground,
+                        ground_state: v.state(lx, ground, lz, &self.air),
+                        ground_biome: v.biome(lx, ground, lz).unwrap_or(&self.plains).clone(),
+                        ground_light: self.light(b, ground),
+                    });
+                }
             }
         }
         g
+    }
+
+    /// `(deck_bottom, ground_y)` of a floating column (see the Kotlin `floatDeck` doc), `None` when grounded.
+    fn float_span(&self, c: usize) -> Option<(i32, i32)> {
+        if self.config.dim == DIM_NETHER || self.config.dim == DIM_END || self.top[c] == NONE {
+            return None;
+        }
+        let v = self.view(c)?;
+        let (lx, lz, end) = (lx_of(c), lz_of(c), self.end);
+        let air = |y: i32| v.flags(lx, y, lz, end) & AIR != 0;
+        let mut deck = None;
+        let mut ground = NONE;
+        let mut y = self.top[c] - 1;
+        while y >= v.min_y {
+            if !air(y) {
+                y -= 1;
+                continue;
+            }
+            let hi = y;
+            let mut sky = false;
+            while y >= v.min_y && air(y) {
+                if !sky && v.recorded_sky(lx, y, lz).unwrap_or(0) > 0 {
+                    sky = true;
+                }
+                y -= 1;
+            }
+            if y < v.min_y {
+                break;
+            }
+            let gap = hi - y;
+            let wet = v.flags(lx, y, lz, end) & WATER != 0;
+            let water = wet && y <= SEA_LEVEL;
+            if gap >= MIN_FLOAT_GAP && (sky || (hi >= SEA_LEVEL && (water || gap >= OPEN_SKY_GAP)))
+            {
+                deck.get_or_insert(hi + 1);
+                ground = y;
+                let mut solid = 0;
+                while solid < SOLID_GROUND_THICKNESS && !air(y - solid) {
+                    solid += 1;
+                }
+                if wet || solid >= SOLID_GROUND_THICKNESS {
+                    break;
+                }
+            }
+        }
+        deck.map(|d| (d, ground))
     }
 }
 

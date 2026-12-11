@@ -358,6 +358,120 @@ class SurfaceExtractorTest {
         assertTrue(waterRow.all { (it.light shr 4) == 0 }, "dark section with omitted SkyLight must stay in shadow (0), not 15")
     }
 
+    // ---- LOD1..4 floating underlay ------------------------------------------------------------------
+
+    private val grass = "minecraft:grass_block[snowy=false]"
+    private val rail = "minecraft:rail[shape=east_west,waterlogged=false]"
+    private val leaves = "minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]"
+
+    /** LOD1 cell index of world column (x, z) inside superchunk (0, 0). */
+    private fun cell1(x: Int, z: Int) = (z / 2) * 32 + x / 2
+
+    /** Hollow 20×20 station x,z in 20..39: floor y=100, roof y=106, 5-high interior; ocean (sea y=62) or land below. */
+    private fun stationWorld(sky: Int, ocean: Boolean) =
+        world(ringRange(0), ringRange(0), 0..7, skyLight = NibbleArray.constant(sky)) { x, y, z ->
+            val inside = x in 20..39 && z in 20..39
+            val shell = x == 20 || x == 39 || z == 20 || z == 39
+            when {
+                inside && (y == 100 || y == 106 || (shell && y in 101..105)) -> stone
+                ocean && y in 56..62 -> water
+                !ocean && y == 64 -> grass
+                y <= (if (ocean) 55 else 63) -> stone
+                else -> air
+            }
+        }
+
+    @Test
+    fun `wide floating station over ocean records its deck and the sea beneath with or without sky light`() {
+        for (sky in listOf(15, 0)) {
+            val data = SurfaceExtractor().extract(0, 0, stationWorld(sky, ocean = true))
+            val l1 = lod(data, 1)
+            val i = cell1(30, 30)
+            assertEquals(106, l1.heights[i], "cell top is untouched")
+            assertEquals(stone, l1.states[i])
+            val u = l1.underlay.single { it.cell == i }
+            assertEquals(100, u.deckBottom, "5-high interior is not an open gap; the deck spans floor..roof")
+            assertEquals(62, u.groundY)
+            assertEquals(water, u.groundState)
+            assertEquals(BlockStates.DEFAULT_BIOME, u.groundBiome)
+            assertEquals(sky shl 4, u.groundLight.toInt() and 0xFF)
+            assertEquals(100, l1.underlay.size, "exactly the 10×10 station cells float")
+            assertEquals(l1.underlay.sortedBy { it.cell }, l1.underlay)
+            assertEquals(4, lod(data, 4).underlay.size)
+            assertTrue(lod(data, 4).underlay.all { it.deckBottom == 100 && it.groundY == 62 })
+            assertTrue(l1.underlay.none { it.cell == cell1(10, 10) }, "open ocean is grounded")
+        }
+    }
+
+    @Test
+    fun `wide floating station over land floats with sky light and above the open sky gap without it`() {
+        val lit = lod(SurfaceExtractor().extract(0, 0, stationWorld(15, ocean = false)), 2)
+        val u = lit.underlay.single { it.cell == (30 / 4) * 16 + 30 / 4 }
+        assertEquals(100 to 64, u.deckBottom to u.groundY)
+        assertEquals(grass, u.groundState)
+        // Dark land gap 65..99 = 35 >= OPEN_SKY_GAP still counts as open sky above sea level.
+        val dark = lod(SurfaceExtractor().extract(0, 0, stationWorld(0, ocean = false)), 2)
+        assertEquals(lit.underlay.map { it.cell to it.deckBottom to it.groundY }, dark.underlay.map { it.cell to it.deckBottom to it.groundY })
+    }
+
+    @Test
+    fun `double floating layers keep the sea below a railway that runs under a station`() {
+        val chunks = world(ringRange(0), ringRange(0), 0..7, skyLight = NibbleArray.constant(15)) { x, y, z ->
+            when {
+                x in 20..39 && z in 20..39 && y in 115..120 -> stone
+                z in 28..31 && y == 90 -> rail
+                z in 28..31 && y == 89 -> stone
+                y in 56..62 -> water
+                y <= 55 -> stone
+                else -> air
+            }
+        }
+        val l1 = lod(SurfaceExtractor().extract(0, 0, chunks), 1)
+        val station = l1.underlay.single { it.cell == cell1(30, 30) }
+        assertEquals(Triple(115, 62, water), Triple(station.deckBottom, station.groundY, station.groundState))
+        val beside = l1.underlay.single { it.cell == cell1(30, 22) }
+        assertEquals(115 to 62, beside.deckBottom to beside.groundY)
+        val railway = l1.underlay.single { it.cell == cell1(10, 30) }
+        assertEquals(Triple(89, 62, water), Triple(railway.deckBottom, railway.groundY, railway.groundState))
+        assertEquals(90, l1.heights[cell1(10, 30)])
+    }
+
+    @Test
+    fun `grounded hollow house tower and short tree canopy never float`() {
+        val chunks = world(ringRange(0), ringRange(0), 0..7, skyLight = NibbleArray.constant(0)) { x, y, z ->
+            val house = x in 20..39 && z in 20..39
+            val shell = x == 20 || x == 39 || z == 20 || z == 39
+            when {
+                house && (y == 80 || (shell && y in 64..79)) -> stone // 16-high dark hall, no sky
+                x in 50..53 && z in 50..53 && y <= 200 -> stone // solid skyscraper
+                x in 4..8 && z in 4..8 && y in 67..68 -> leaves // canopy with a 3-block gap
+                x == 6 && z == 6 && y in 64..66 -> "minecraft:oak_log[axis=y]"
+                y <= 63 -> stone
+                else -> air
+            }
+        }
+        val data = SurfaceExtractor().extract(0, 0, chunks)
+        for (g in data.lods) assertTrue(g.underlay.isEmpty(), "no underlay for grounded builds")
+        // Even with sky light, a 3-block canopy gap stays grounded.
+        val lit = world(ringRange(0), ringRange(0), 0..4, skyLight = NibbleArray.constant(15)) { x, y, z ->
+            when {
+                x in 4..8 && z in 4..8 && y in 67..68 -> leaves
+                y <= 63 -> stone
+                else -> air
+            }
+        }
+        for (g in SurfaceExtractor().extract(0, 0, lit).lods) assertTrue(g.underlay.isEmpty())
+    }
+
+    @Test
+    fun `nether and end never carry underlay records`() {
+        assertTrue(SurfaceExtractor(ExtractConfig(dimension = Dimension.NETHER)).extract(0, 0, roofedWorld()).lods.all { it.underlay.isEmpty() })
+        val island = world(ringRange(0), ringRange(0), 0..4) { x, y, z -> if (x in 16..47 && z in 16..47 && y in 50..60) endStone else air }
+        assertTrue(SurfaceExtractor(ExtractConfig(dimension = Dimension.END)).extract(0, 0, island).lods.all { it.underlay.isEmpty() })
+        // The same canopy in the Overworld floats above its ground.
+        assertTrue(SurfaceExtractor().extract(0, 0, roofedWorld()).lods.all { it.underlay.isNotEmpty() })
+    }
+
     // ---- config / culling / light ----------------------------------------------------------------
 
     @Test

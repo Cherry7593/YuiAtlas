@@ -350,3 +350,96 @@ describe('LOD1–4 grid mesh', () => {
     expect(Math.min(...lowTop.map((v) => v.ao))).toBeLessThan(255);
   });
 });
+
+describe('LOD1–4 floating underlay', () => {
+  /** LOD2 (16×16, step 4) ocean at y=62 with a 6×6-cell (24-block) station x,z 4..9: top y=106, deck 100. */
+  function station(extra: (x: number, z: number) => { state: number; y: number } | null = () => null) {
+    const cells: { x: number; z: number; state: number; y: number; light?: number }[] = [];
+    for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
+      const inStation = x >= 4 && x <= 9 && z >= 4 && z <= 9;
+      cells.push({ x, z, ...(extra(x, z) ?? (inStation ? { state: STONE, y: 106, light: 0xf0 } : { state: WATER, y: 62 })) });
+    }
+    const g = grid(2, cells);
+    g.underlay = [];
+    for (let z = 4; z <= 9; z++) for (let x = 4; x <= 9; x++) {
+      g.underlay.push({ cell: z * 16 + x, deckBottom: 100, groundY: 62, groundState: WATER, groundBiome: 0, groundLight: 0xf0 });
+    }
+    return g;
+  }
+  const at = (q: Quad, x: number, z: number) => span(q, 0)[0] === x && span(q, 2)[0] === z;
+  /** Side walls inside the superchunk (border skirts on the x/z = 0 / 64 planes excluded). */
+  const walls = (quads: readonly Quad[]) => quads.filter((q) => q[0]!.dir >= 2
+    && ![0, 2].some((axis) => [0, 64].some((p) => span(q, axis as 0 | 2).every((v) => v === p))));
+
+  it('draws a wide floating station as [deckBottom, top] plus an underside and the real sea beneath', () => {
+    const { pal, res } = resources();
+    const m = meshLodGrid(0, 0, station(), pal, res, { skyDefault: 15 });
+    const quads = readQuads(m.solid);
+    const sides = walls(quads);
+    // Besides the superchunk border skirts, only the station perimeter has walls (6 per side), each exactly
+    // the deck: never down to the sea.
+    expect(sides).toHaveLength(24);
+    expect(walls(quads)).toHaveLength(24);
+    for (const q of sides) expect(span(q, 1)).toEqual([100, 107]);
+    const west = atDir(quads, Dir.WEST).find((q) => at(q, 16, 24))!;
+    expect(span(west, 1)).toEqual([100, 107]);
+    const undersides = atDir(quads, Dir.DOWN);
+    expect(undersides).toHaveLength(36);
+    for (const q of undersides) {
+      expect(span(q, 1)).toEqual([100, 100]);
+      expect(normalY(q)).toBeLessThan(0);
+      expect(q[0]!.sky).toBe(255 - 51);
+    }
+    const under = atDir(quads, Dir.UP).filter((q) => at(q, 24, 24));
+    expect(under.map((q) => span(q, 1)[0]).sort((a, b) => a - b)).toEqual([62.875, 107]);
+    const sea = under.find((q) => span(q, 1)[0] === 62.875)!;
+    for (const v of sea) expect(v).toMatchObject({ tex: res.fluids.waterStill, rgb: waterTint, sky: 255, flags: FLAG_OPAQUE | FLAG_TILE | FLAG_WATER | Dir.UP });
+    expect(m).toMatchObject({ minY: Math.floor(62.875 - 14), maxY: 107 }); // border skirts reach 14 below the sea
+  });
+
+  it('keeps a real grounded tower next to the station connected to the ground around the deck', () => {
+    const { pal, res } = resources();
+    // Grounded skyscraper cell (10, 6) at y=120 right beside the station's east edge, plus a lone tower (13, 13).
+    const g = station((x, z) => (x === 10 && z === 6) || (x === 13 && z === 13) ? { state: STONE, y: 120 } : null);
+    const quads = readQuads(meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 }).solid);
+    const towerWest = atDir(quads, Dir.WEST).filter((q) => at(q, 40, 24)).map((q) => span(q, 1));
+    expect(towerWest.sort((a, b) => a[0] - b[0])).toEqual([[62.875, 100], [107, 121]]);
+    expect(atDir(quads, Dir.EAST).some((q) => at(q, 40, 24))).toBe(false); // station edge is hidden by the tower
+    const lone = atDir(quads, Dir.NORTH).find((q) => at(q, 52, 52))!;
+    expect(span(lone, 1)).toEqual([62.875, 121]);
+  });
+
+  it('keeps the real ground visible under a deck that renders nothing', () => {
+    const { pal, res } = resources();
+    const g = grid(4, [{ x: 1, z: 1, state: AIR, y: 90 }]);
+    g.underlay = [{ cell: 5, deckBottom: 80, groundY: 62, groundState: WATER, groundBiome: 0, groundLight: 0xa0 }];
+    const quads = readQuads(meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 }).solid);
+    const tops = atDir(quads, Dir.UP);
+    expect(tops).toHaveLength(1);
+    expect(span(tops[0]!, 1)).toEqual([62.875, 62.875]);
+    expect(tops[0]![0]).toMatchObject({ tex: res.fluids.waterStill, sky: 170 });
+    expect(atDir(quads, Dir.DOWN)).toEqual([]);
+  });
+
+  it.each([4119, 4195])('keeps both a very high deck (y=%i) and its ground exact in 16-bit vertex heights', (deckTop) => {
+    const { pal, res } = resources();
+    const g = grid(4, [{ x: 0, z: 0, state: STONE, y: deckTop }, { x: 1, z: 0, state: STONE, y: 100 }]);
+    g.underlay = [{ cell: 0, deckBottom: deckTop - 9, groundY: 100, groundState: STONE, groundBiome: 0, groundLight: 0xf0 }];
+    const m = meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 });
+    const view = new DataView(m.solid.vertices);
+    const ys = Array.from({ length: m.solid.quads * 4 }, (_, v) => decodeVertex(view, v * VERTEX_BYTES, m.yBase))
+      .filter((d) => (d.flags & 7) === Dir.UP).map((d) => d.y);
+    expect(new Set(ys)).toEqual(new Set([deckTop + 1, 101]));
+    expect(m).toMatchObject({ maxY: deckTop + 1 });
+  });
+
+  it('prefers real underlay over the legacy bridge heuristic', () => {
+    const { pal, res } = resources();
+    // A narrow 1-cell ridge at z=13 would be floated by the legacy heuristic; with real underlay data it is grounded.
+    const g = station((x, z) => z === 13 && x >= 2 && x <= 10 ? { state: STONE, y: 100 } : null);
+    const quads = readQuads(meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 }).solid);
+    const ridge = atDir(quads, Dir.NORTH).find((q) => at(q, 24, 52))!;
+    expect(span(ridge, 1)).toEqual([62.875, 101]);
+    expect(atDir(quads, Dir.DOWN)).toHaveLength(36);
+  });
+});

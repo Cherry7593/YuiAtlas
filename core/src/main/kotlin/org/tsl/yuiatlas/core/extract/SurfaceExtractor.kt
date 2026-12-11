@@ -280,6 +280,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             val states = ArrayList<String>(n * n)
             val biomes = ArrayList<String>(n * n)
             val lights = ByteArray(n * n)
+            val underlay = ArrayList<LodUnderlay>()
             for (gz in 0 until n) for (gx in 0 until n) {
                 var best = -1
                 for (dz in 0 until cell) for (dx in 0 until cell) {
@@ -298,8 +299,66 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 states.add(v.state(lx, t, lz))
                 biomes.add(v.biome(lx, t, lz))
                 lights[i] = light(best, t)
+                if (floatDeck(best) != NONE) {
+                    val g = groundOf[best]
+                    underlay += LodUnderlay(i, deckOf[best], g, v.state(lx, g, lz), v.biome(lx, g, lz), light(best, g))
+                }
             }
-            return LodGrid(heights, states, biomes, lights)
+            return LodGrid(heights, states, biomes, lights, underlay)
+        }
+
+        private val deckOf = IntArray(G * G) { UNSCANNED }
+        private val groundOf = IntArray(G * G)
+
+        /**
+         * Lowest block Y of the floating deck in column [c] (top `top[c]`), or [NONE] for a grounded column; the
+         * ground / sea surface block beneath is left in [groundOf]. Overworld only; computed lazily (only LOD
+         * representative columns are ever asked).
+         *
+         * Scanning down from `top - 1`, every maximal air run `[lo, hi]` resting on a non-air block `lo - 1 >= minY`
+         * is an open floating gap when `hi - lo + 1 >= MIN_FLOAT_GAP` and (it records sky light `> 0`, or
+         * `hi >= SEA_LEVEL` and (the block below is water at/below sea level or the run spans `>= OPEN_SKY_GAP`)).
+         * The first open gap fixes the deck (`hi + 1`); each further open gap moves the ground down (`lo - 1`), so a
+         * thin railway below a station is never mistaken for the ground. The scan stops at a real surface: water,
+         * or `>= SOLID_GROUND_THICKNESS` consecutive non-air blocks.
+         */
+        private fun floatDeck(c: Int): Int {
+            if (deckOf[c] != UNSCANNED) return deckOf[c]
+            var deck = NONE
+            var ground = NONE
+            val v = view(c)
+            if (config.dimension == Dimension.OVERWORLD && v != null && top[c] != NONE) {
+                val lx = lx(c)
+                val lz = lz(c)
+                var y = top[c] - 1
+                while (y >= v.minY) {
+                    if (v.flags(lx, y, lz) and AIR == 0) { y--; continue }
+                    val hi = y
+                    var sky = false
+                    while (y >= v.minY && v.flags(lx, y, lz) and AIR != 0) {
+                        if (!sky && (v.recordedSkyLight(lx, y, lz) ?: 0) > 0) sky = true
+                        y--
+                    }
+                    if (y < v.minY) break
+                    val gap = hi - y
+                    val water = v.flags(lx, y, lz) and WATER != 0 && y <= SEA_LEVEL
+                    if (gap >= MIN_FLOAT_GAP && (sky || (hi >= SEA_LEVEL && (water || gap >= OPEN_SKY_GAP)))) {
+                        if (deck == NONE) deck = hi + 1
+                        ground = y
+                        if (v.flags(lx, y, lz) and WATER != 0 || solidRun(v, lx, y, lz) >= SOLID_GROUND_THICKNESS) break
+                    }
+                }
+            }
+            deckOf[c] = deck
+            groundOf[c] = ground
+            return deck
+        }
+
+        /** Consecutive non-air blocks from [y] downward, capped at [SOLID_GROUND_THICKNESS]. */
+        private fun solidRun(v: ChunkView, lx: Int, y: Int, lz: Int): Int {
+            var n = 0
+            while (n < SOLID_GROUND_THICKNESS && v.flags(lx, y - n, lz) and AIR == 0) n++
+            return n
         }
 
         private fun col(x: Int, z: Int) = (z + 1) * G + (x + 1)
@@ -395,6 +454,9 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private const val SUB_SEA_GROUND_THICKNESS = 3
         /** Above-sea-level air gap that identifies a thick floating build rather than a closed mountain cave. */
         private const val OPEN_SKY_GAP = 32
+        /** Minimum open air gap under a LOD representative column for a sparse floating underlay record. */
+        private const val MIN_FLOAT_GAP = 6
+        private const val UNSCANNED = Int.MAX_VALUE
         /** Vanilla Overworld sea level: closed deep caverns below this stay culled regardless of height. */
         private const val SEA_LEVEL = 62
         /** Minimum floor Y for block-light rescue; cavities buried under deep ocean trenches stay culled. */

@@ -232,6 +232,31 @@ describe('meshMacroLodN', () => {
     const other = h.handle({ type: 'macro', job: 9, paletteKey: 'p', lod: 2, span: 8, mx: 3, mz: -3, payload: bytes.slice().buffer, skyDefault: 15 })!;
     expect(other.response).toMatchObject({ type: 'error', message: expect.stringMatching(/request/) });
   });
+  it('merges floating underlay across superchunk borders: one continuous deck, real ground beneath', () => {
+    const { pal, res } = resources();
+    // LOD4 (4×4 cells of 16 blocks). Ground stone at 60 everywhere; a deck (top 99, bottom 90) spans the
+    // east column of superchunk (0, 0) and the west column of (1, 0).
+    const grids: (LodGrid | null)[] = new Array(64).fill(null);
+    const a = grid(4, (x) => (x === 3 ? 99 : 60));
+    const b = grid(4, (x) => (x === 0 ? 99 : 60));
+    a.underlay = [0, 1, 2, 3].map(z => ({ cell: z * 4 + 3, deckBottom: 90, groundY: 60, groundState: STONE, groundBiome: 0, groundLight: 0xf0 }));
+    b.underlay = [0, 1, 2, 3].map(z => ({ cell: z * 4, deckBottom: 90, groundY: 60, groundState: STONE, groundBiome: 0, groundLight: 0xf0 }));
+    grids[0] = a;
+    grids[1] = b;
+    const m = meshMacroLodN(4, 8, 0, 0, grids, pal, res, { skyDefault: 15 });
+    const quads = sides(m);
+    // No wall at the superchunk seam (x = 64 blocks = 8 units) between the two deck halves.
+    expect(quads.some(q => (q.dir === Dir.EAST || q.dir === Dir.WEST) && q.xs.every(x => x === 8))).toBe(false);
+    // The deck's outer walls stop at its underside instead of dropping to the ground at 61.
+    const deckWalls = quads.filter(q => (q.dir === Dir.WEST && q.xs.every(x => x === 6)) || (q.dir === Dir.EAST && q.xs.every(x => x === 10)));
+    expect(deckWalls).toHaveLength(8);
+    for (const q of deckWalls) expect([Math.min(...q.ys), Math.max(...q.ys)]).toEqual([90, 100]);
+    expect(quads.filter(q => q.dir === Dir.DOWN)).toHaveLength(8);
+    // Ground continues under the deck at 61 with no step against the surrounding terrain.
+    const groundTops = quads.filter(q => q.dir === Dir.UP && q.ys.every(y => y === 61));
+    expect(groundTops).toHaveLength(32);
+    expect(quads.some(q => q.dir >= 2 && Math.max(...q.ys) === 61 && !q.zs.every(z => z === 0 || z === 8) && !q.xs.every(x => x === 0 || x === 16))).toBe(false);
+  });
 });
 
 describe('dual-layer rendering', () => {

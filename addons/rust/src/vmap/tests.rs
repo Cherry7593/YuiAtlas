@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Grid, Surface, SurfaceSection};
+use crate::model::{Grid, Surface, SurfaceSection, Underlay};
 
 fn nm(s: &str) -> Name {
     Arc::from(s)
@@ -12,6 +12,7 @@ fn grid(lod: usize, top: i32, state: &str) -> Grid {
         states: vec![nm(state); n],
         biomes: vec![nm("minecraft:plains"); n],
         lights: vec![0xf0; n],
+        underlay: Vec::new(),
     }
 }
 
@@ -186,9 +187,10 @@ fn grid_zigzag_vector_and_roundtrip() {
     // 64 → +64 → 128; 63 → -1 → 1; 63 → 0; -1 → -64 → 127; rest 0.
     assert_eq!(&raw[..5], &[0x80, 0x01, 0x01, 0x00, 0x7f]);
     assert_eq!(raw.len(), 5 + 12 + 16 + 16 + 16);
-    let (h, s, b, l) = decode_grid(4, &raw, 1, 1).unwrap();
+    let (h, s, b, l, u) = decode_grid(4, &raw, 1, 1).unwrap();
     assert_eq!(h, g.heights);
     assert_eq!((s, b, l), (vec![0; 16], vec![0; 16], vec![0xf0; 16]));
+    assert!(u.is_empty(), "no trailer means no underlay");
     assert!(decode_grid(4, &raw[..raw.len() - 1], 1, 1).is_err());
     assert!(decode_grid(3, &raw, 1, 1).is_err());
     g.heights[0] = HEIGHT_MAX + 1;
@@ -197,6 +199,130 @@ fn grid_zigzag_vector_and_roundtrip() {
     let mut over = vec![];
     put_v(&mut over, (HEIGHT_MAX as u32 + 1) * 2).unwrap();
     assert!(decode_grid(4, &over, 1, 1).is_err());
+}
+
+fn underlay(cell: u32, deck: i32, ground: i32, state: &str, biome: &str, light: u8) -> Underlay {
+    Underlay {
+        cell,
+        deck_bottom: deck,
+        ground_y: ground,
+        ground_state: nm(state),
+        ground_biome: nm(biome),
+        ground_light: light,
+    }
+}
+
+#[test]
+fn grid_underlay_trailer_vector_roundtrip_and_rejection() {
+    let mut p = Palette::default();
+    let mut g = grid(4, 0, "minecraft:stone");
+    g.heights = vec![70; 16];
+    g.heights[3] = 100;
+    g.heights[9] = 90;
+    let plain = encode_grid(4, &g, &mut p).unwrap();
+    g.underlay = vec![
+        underlay(
+            3,
+            95,
+            62,
+            "minecraft:water[level=0]",
+            "minecraft:ocean",
+            0xe0,
+        ),
+        underlay(
+            9,
+            90,
+            64,
+            "minecraft:grass_block[snowy=false]",
+            "minecraft:plains",
+            0x30,
+        ),
+    ];
+    let raw = encode_grid(4, &g, &mut p).unwrap();
+    assert_eq!(
+        &raw[..plain.len()],
+        &plain[..],
+        "trailer is appended after the 4 columns"
+    );
+    // 'U', count 2; cell 3, thick 5, gap 33, water 1, ocean 1, e0; delta 6, thick 0, gap 26, grass 2, plains 0, 30.
+    assert_eq!(
+        &raw[plain.len()..],
+        &[0x55, 2, 3, 5, 33, 1, 1, 0xe0, 6, 0, 26, 2, 0, 0x30]
+    );
+    assert_eq!(p.state_count(), 3);
+    assert_eq!(p.biome_count(), 2);
+    let (h, _, _, _, u) = decode_grid(4, &raw, 3, 2).unwrap();
+    assert_eq!(h, g.heights);
+    assert_eq!(u, vec![(3, 95, 62, 1, 1, 0xe0), (9, 90, 64, 2, 0, 0x30)]);
+
+    let tail = plain.len();
+    let corrupt = |at: usize, v: u8| {
+        let mut b = raw.clone();
+        b[tail + at] = v;
+        decode_grid(4, &b, 3, 2)
+    };
+    assert!(corrupt(0, 0x56).is_err(), "bad magic");
+    assert!(corrupt(1, 0).is_err(), "zero count");
+    assert!(corrupt(1, 17).is_err(), "count above n");
+    assert!(corrupt(2, 16).is_err(), "cell out of range");
+    assert!(corrupt(8, 0).is_err(), "cell not strictly increasing");
+    assert!(corrupt(8, 13).is_err(), "cell past the grid");
+    assert!(corrupt(4, 0).is_err(), "zero air gap");
+    assert!(corrupt(5, 3).is_err(), "state ID out of range");
+    assert!(corrupt(6, 2).is_err(), "biome ID out of range");
+    assert!(
+        decode_grid(4, &raw[..raw.len() - 1], 3, 2).is_err(),
+        "truncated"
+    );
+    let mut extra = raw.clone();
+    extra.push(0);
+    assert!(decode_grid(4, &extra, 3, 2).is_err(), "trailing bytes");
+    let mut lone = plain.clone();
+    lone.push(0x55);
+    assert!(
+        decode_grid(4, &lone, 3, 2).is_err(),
+        "magic without records"
+    );
+    // Deck below HEIGHT_MIN.
+    let mut low = grid(4, HEIGHT_MIN, "minecraft:stone");
+    low.heights = vec![HEIGHT_MIN; 16];
+    let mut b = encode_grid(4, &low, &mut p).unwrap();
+    b.extend_from_slice(&[0x55, 1, 0, 1, 1, 0, 0, 0]);
+    assert!(decode_grid(4, &b, 3, 2).is_err());
+
+    for bad in [
+        vec![
+            underlay(9, 90, 64, "minecraft:stone", "minecraft:plains", 0),
+            underlay(3, 95, 62, "minecraft:stone", "minecraft:plains", 0),
+        ],
+        vec![underlay(
+            16,
+            60,
+            50,
+            "minecraft:stone",
+            "minecraft:plains",
+            0,
+        )],
+        vec![underlay(
+            0,
+            71,
+            50,
+            "minecraft:stone",
+            "minecraft:plains",
+            0,
+        )],
+        vec![underlay(
+            0,
+            60,
+            60,
+            "minecraft:stone",
+            "minecraft:plains",
+            0,
+        )],
+    ] {
+        g.underlay = bad;
+        assert!(encode_grid(4, &g, &mut p).is_err());
+    }
 }
 
 #[test]

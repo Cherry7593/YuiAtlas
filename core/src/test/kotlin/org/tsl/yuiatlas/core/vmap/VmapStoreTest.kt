@@ -21,6 +21,7 @@ internal fun assertChunk(expected: SuperChunkData, actual: SuperChunkData?) {
     for ((a, b) in expected.lods.zip(actual.lods)) {
         assertContentEquals(a.heights, b.heights); assertEquals(a.states, b.states)
         assertEquals(a.biomes, b.biomes); assertContentEquals(a.lights, b.lights)
+        assertEquals(a.underlay, b.underlay)
     }
 }
 
