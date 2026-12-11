@@ -29,8 +29,22 @@ export interface Materials {
   sliceOf: Uint16Array;
   /** Tile affine table (2 RGBA32F texels per id), sampled with texelFetch in the vertex shaders. */
   affines: WebGLTexture;
+  /** Anisotropic filtering currently set on every page (1 when the extension is missing). */
+  anisotropy: number;
+  /**
+   * Retunes anisotropic filtering of every page in place (a `texParameterf` per page, no re-upload); clamped to
+   * the hardware maximum, a no-op without the extension or when unchanged.
+   */
+  setAnisotropy(level: number): void;
   animate(tick: number): void;
   dispose(): void;
+}
+
+/** Anisotropic filtering taps per quality preset: grazing-angle sharpness against texture bandwidth. */
+export const ANISOTROPY = { ultra: 8, fancy: 4, fast: 2 } as const;
+
+export function anisotropyFor(quality: keyof typeof ANISOTROPY | undefined): number {
+  return ANISOTROPY[quality ?? 'fancy'];
 }
 
 /** Average the first displayed frame, exactly as BakedTexture.averageArgb (transparent RGB is ignored). */
@@ -111,6 +125,8 @@ export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | 
   const pages: Page[] = [];
   const open = new Map<string, number>();
   let affines: WebGLTexture | null = null;
+  let anisotropic: EXT_texture_filter_anisotropic | null = null;
+  let maxAnisotropy = 1;
   const dispose = () => { for (const p of pages) gl.deleteTexture(p.texture); gl.deleteTexture(affines); };
   try {
     for (let i = 0; i < ids.length; i++) {
@@ -129,11 +145,12 @@ export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | 
       pageOf[i] = page;
       sliceOf[i] = pages[page]!.layers.push(i) - 1;
     }
-    const anisotropic = gl.getExtension('EXT_texture_filter_anisotropic');
+    anisotropic = gl.getExtension('EXT_texture_filter_anisotropic');
+    if (anisotropic) maxAnisotropy = Math.max(1, Number(gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1);
+    const initial = Math.min(ANISOTROPY.ultra, maxAnisotropy);
     for (const p of pages) {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
-      if (anisotropic) gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisotropic.TEXTURE_MAX_ANISOTROPY_EXT,
-        Math.min(8, gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+      if (anisotropic) gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisotropic.TEXTURE_MAX_ANISOTROPY_EXT, initial);
       gl.texStorage3D(gl.TEXTURE_2D_ARRAY, p.levels, gl.RGBA8, p.width, p.height, p.layers.length);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -145,7 +162,21 @@ export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | 
     mipChain(blank, white.width, white.height, white.levels).forEach((px, level) => upload(gl, white, 0, px, level));
     affines = affineTexture(gl, resources.affines);
   } catch (err) { dispose(); throw err; }
-  return { resources, pageOf, sliceOf, pages, affines, dispose, animate: () => {} };
+  const materials: Materials = {
+    resources, pageOf, sliceOf, pages, affines, dispose, animate: () => {},
+    anisotropy: anisotropic ? Math.min(ANISOTROPY.ultra, maxAnisotropy) : 1,
+    setAnisotropy(level) {
+      if (!anisotropic) return;
+      const next = Math.max(1, Math.min(level, maxAnisotropy));
+      if (next === materials.anisotropy) return;
+      materials.anisotropy = next;
+      for (const p of pages) {
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
+        gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisotropic.TEXTURE_MAX_ANISOTROPY_EXT, next);
+      }
+    },
+  };
+  return materials;
 }
 
 /**

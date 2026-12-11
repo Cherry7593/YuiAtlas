@@ -48,23 +48,31 @@ export function ortho(out: Mat4, l: number, r: number, b: number, t: number, n: 
   return out;
 }
 
-/** Rotation-only view matrix for a camera at the origin looking along `forward` (unit). */
-export function viewRotation(out: Mat4, forward: Vec3, up: Vec3 = [0, 1, 0]): Mat4 {
-  const z = normalize([-forward[0], -forward[1], -forward[2]]);
-  let x = cross(up, z);
-  if (length(x) < 1e-6) x = cross([0, 0, -1], z);
-  x = normalize(x);
-  const y = cross(z, x);
+/**
+ * Rotation-only view matrix for a camera at the origin looking along `forward` (unit). Runs every frame:
+ * plain scalars, no temporary vectors.
+ */
+export function viewRotation(out: Mat4, forward: Vec3, up?: Vec3): Mat4 {
+  const ux = up ? up[0] : 0, uy = up ? up[1] : 1, uz = up ? up[2] : 0;
+  const zl = Math.hypot(forward[0], forward[1], forward[2]) || 1;
+  const zx = -forward[0] / zl, zy = -forward[1] / zl, zz = -forward[2] / zl;
+  let xx = uy * zz - uz * zy, xy = uz * zx - ux * zz, xz = ux * zy - uy * zx;
+  if (Math.hypot(xx, xy, xz) < 1e-6) {
+    // `up` is parallel to the view direction: fall back to north as the up hint.
+    xx = zy; xy = -zx; xz = 0;
+  }
+  const xl = Math.hypot(xx, xy, xz) || 1;
+  xx /= xl; xy /= xl; xz /= xl;
   out.fill(0);
-  out[0] = x[0];
-  out[4] = x[1];
-  out[8] = x[2];
-  out[1] = y[0];
-  out[5] = y[1];
-  out[9] = y[2];
-  out[2] = z[0];
-  out[6] = z[1];
-  out[10] = z[2];
+  out[0] = xx;
+  out[4] = xy;
+  out[8] = xz;
+  out[1] = zy * xz - zz * xy;
+  out[5] = zz * xx - zx * xz;
+  out[9] = zx * xy - zy * xx;
+  out[2] = zx;
+  out[6] = zy;
+  out[10] = zz;
   out[15] = 1;
   return out;
 }
@@ -139,18 +147,13 @@ export function smoothstep(e0: number, e1: number, x: number): number {
 /** Frustum planes (a,b,c,d) extracted from a view-projection matrix; inside when ax+by+cz+d >= 0. */
 export function frustumPlanes(m: ArrayLike<number>, out?: Float64Array): Float64Array {
   const p = out ?? new Float64Array(24);
-  const row = (r: number, c: number) => m[c * 4 + r]!;
-  const set = (i: number, s: number, r: number) => {
-    for (let c = 0; c < 4; c++) p[i * 4 + c] = row(3, c) + s * row(r, c);
+  // Planes 2r / 2r + 1 are (row 3 ± row r), normalised. No closures: this runs every frame.
+  for (let i = 0; i < 6; i++) {
+    const s = i & 1 ? -1 : 1, r = i >> 1;
+    for (let c = 0; c < 4; c++) p[i * 4 + c] = m[c * 4 + 3]! + s * m[c * 4 + r]!;
     const l = Math.hypot(p[i * 4]!, p[i * 4 + 1]!, p[i * 4 + 2]!) || 1;
     for (let c = 0; c < 4; c++) p[i * 4 + c]! /= l;
-  };
-  set(0, 1, 0);
-  set(1, -1, 0);
-  set(2, 1, 1);
-  set(3, -1, 1);
-  set(4, 1, 2);
-  set(5, -1, 2);
+  }
   return p;
 }
 

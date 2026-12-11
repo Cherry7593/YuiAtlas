@@ -2,11 +2,11 @@ import { Api, HttpError, type ShardMeta, type WorldMeta } from './net/api';
 import { mergeUpdate, planUpdate, type PendingUpdate } from './net/pendingUpdate';
 import { LiveSocket } from './net/liveSocket';
 import { CancelledError, VmapClient } from './net/vmapClient';
-import { TileCache } from './net/tileCache';
+import { TileCache, tileCacheBytesFor } from './net/tileCache';
 import { currentDeviceEnv, detectInitialQuality, IdleThrottle, PerformanceGuard } from './render/adaptive';
 import { Camera, START_DISTANCE } from './render/camera';
-import { createRenderer } from './render/renderer';
-import { STREAM_QUALITY_PRESETS, WorldStream } from './stream/worldStream';
+import { createRenderer, type RenderSettings } from './render/renderer';
+import { streamPresetFor, WorldStream } from './stream/worldStream';
 import { MeshWorkerPool } from './worker/pool';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
 import { Hud } from './ui/hud';
@@ -35,12 +35,15 @@ async function start() {
   const api = new Api(new URL('./', base).href, fetch.bind(window));
   const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
   const renderer = createRenderer(canvas);
-  const defaultQuality = detectInitialQuality(currentDeviceEnv(renderer.gpuRenderer));
+  const device = currentDeviceEnv(renderer.gpuRenderer);
+  const defaultQuality = detectInitialQuality(device);
   const guard = new PerformanceGuard(performance.now());
   const idle = new IdleThrottle();
   const pool = new MeshWorkerPool(() => new Worker(new URL('./worker/meshWorker.ts', import.meta.url), { type: 'module' }));
   // Shared by every world/dimension client: keys carry the world URL and the pinned ETag.
-  const tileCache = new TileCache();
+  // Low-memory devices keep a smaller in-heap tile LRU and smaller mesh caches (the disk cache is unchanged).
+  const tileCache = new TileCache({ maxBytes: tileCacheBytesFor(device.memoryGb) });
+  const streamPreset = (q: Parameters<typeof streamPresetFor>[0]) => streamPresetFor(q, device.memoryGb);
   const camera = new Camera();
   const link = parseDeepLink(location.search, location.hash);
   let world: WorldMeta | undefined;
@@ -66,7 +69,7 @@ async function start() {
     defaultQuality,
     quality: (q, manual) => {
       if (manual) guard.onManualQuality(performance.now());
-      stream?.setOptions(STREAM_QUALITY_PRESETS[q]);
+      stream?.setOptions(streamPreset(q));
     },
   });
   let pendingUpdate: PendingUpdate | null = null;
@@ -192,7 +195,7 @@ async function start() {
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
-    }, STREAM_QUALITY_PRESETS[hud.quality]);
+    }, streamPreset(hud.quality));
     current.onChange(change => {
       message = ''; notices();
       // Changes caused by our own update (palette/coords) must not push the next cooldown back.
@@ -268,8 +271,16 @@ async function start() {
   void loadExtensions(api.fetchFn, api.base, document);
   // Resource-pack replacements don't necessarily publish a new map frame.
   timer = window.setInterval(scheduleMeta, 30_000);
-  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0, lastPose = '', lastDrawSig = '';
+  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0, lastPose = '';
   const empty = new Set<string>();
+  // What the last drawn frame looked like, field by field: comparing numbers every frame allocates nothing
+  // (a joined signature string was ~200 bytes of garbage per frame).
+  const drawn = {
+    x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, fov: NaN, w: -1, h: -1, time: NaN, dimension: '',
+    shadows: false, raining: false, quality: '', scale: NaN, visible: -1,
+  };
+  const eye: [number, number, number] = [0, 0, 0];
+  const settings: RenderSettings = { time: 6000, dimension: 'overworld', shadows: true, raining: false, quality: 'fancy', renderScale: 1 };
   const hudStats = () => stream?.hudStats ?? { macro: 0, detail: 0 };
   const tick = (now: number) => {
     if (stopped) return;
@@ -292,24 +303,30 @@ async function start() {
     const drawTime = hud.time ?? env?.time ?? 6000;
     const drawDim = world?.dimension ?? 'overworld';
     const drawRain = env?.raining ?? false;
-    const eye = camera.eye();
-    const drawSig = `${eye[0]},${eye[1]},${eye[2]},${camera.yaw},${camera.pitch},${camera.fov},${canvas.clientWidth},${canvas.clientHeight},${drawTime},${drawDim},${hud.shadows},${drawRain},${hud.quality},${guard.renderScale},${stream?.visible.size ?? 0}`;
-    const active = drawSig !== lastDrawSig || renderer.needsDraw || Boolean(stream && (stream.inFlight || stream.macroInFlight));
+    camera.eye(eye);
+    const cw = canvas.clientWidth, ch = canvas.clientHeight, shown = stream?.visible.size ?? 0;
+    const d = drawn;
+    const changed = eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw || camera.pitch !== d.pitch ||
+      camera.fov !== d.fov || cw !== d.w || ch !== d.h || drawTime !== d.time || drawDim !== d.dimension ||
+      hud.shadows !== d.shadows || drawRain !== d.raining || hud.quality !== d.quality || guard.renderScale !== d.scale ||
+      shown !== d.visible;
+    const active = changed || renderer.needsDraw || Boolean(stream && (stream.inFlight || stream.macroInFlight));
     if (idle.shouldDraw(now, active)) {
-      lastDrawSig = drawSig;
+      d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov;
+      d.w = cw; d.h = ch; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
+      d.quality = hud.quality; d.scale = guard.renderScale; d.visible = shown;
       if (!idle.idle) {
         fps += (1 / dt - fps) * 0.06;
         const action = guard.sample(now, dtMs, hud.quality);
         if (action?.quality) {
           hud.setQuality(action.quality, false, false);
-          stream?.setOptions(STREAM_QUALITY_PRESETS[action.quality]);
+          stream?.setOptions(streamPreset(action.quality));
           if (action.toast) hud.toast(action.toast);
         }
       }
-      renderer.draw(camera, {
-        time: drawTime, dimension: drawDim, shadows: hud.shadows, raining: drawRain,
-        quality: hud.quality, renderScale: guard.renderScale,
-      }, stream?.visible ?? empty);
+      settings.time = drawTime; settings.dimension = drawDim; settings.shadows = hud.shadows; settings.raining = drawRain;
+      settings.quality = hud.quality; settings.renderScale = guard.renderScale;
+      renderer.draw(camera, settings, stream?.visible ?? empty);
     }
     if (now - lastStats > 500) {
       // Diagnostics for headless checks and bug reports (draw calls, triangles, shadow cache misses).
@@ -322,7 +339,7 @@ async function start() {
     overlay.update(camera, renderer.clip, renderer.project);
     hud.update(dt, fps, hudStats, renderer.project);
     if (ext.listening('cameraMove')) {
-      const pose = `${camera.mode},${camera.eye().join()},${camera.yaw},${camera.pitch}`;
+      const pose = `${camera.mode},${eye.join()},${camera.yaw},${camera.pitch}`;
       if (pose !== lastPose) { lastPose = pose; ext.emit('cameraMove', ext.bridge.getCamera()); }
     }
     if (world && now - lastLink > 750) {

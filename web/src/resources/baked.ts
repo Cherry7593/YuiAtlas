@@ -251,6 +251,39 @@ export function textureLayerIds(json: BakedJson | null): string[] {
   return ['yuiatlas:white', ...ids];
 }
 
+/**
+ * Shares identical variant lists, multipart tables and block ids between block states while a resource pack
+ * compiles. Vanilla has ~30 000 states over a few thousand distinct models (waterlogged, powered, distance,
+ * note ... variants render alike): one shared, read-only `Weighted` per distinct list keeps the block table —
+ * and its structured clone in every mesh worker, which preserves shared references — several times smaller.
+ */
+export class BlockInterner {
+  private readonly lists = new Map<string, Weighted>();
+  private readonly tables = new Map<string, Weighted[]>();
+  private readonly ids = new Map<string, string>();
+
+  list(list: [number, number[]][] | undefined): Weighted {
+    const key = JSON.stringify(list ?? null);
+    let w = this.lists.get(key);
+    if (!w) this.lists.set(key, w = weighted(list));
+    return w;
+  }
+
+  parts(parts: [number, number[]][][]): Weighted[] {
+    const key = JSON.stringify(parts);
+    let t = this.tables.get(key);
+    if (!t) this.tables.set(key, t = parts.map((p) => this.list(p)));
+    return t;
+  }
+
+  id(id: string): string {
+    const known = this.ids.get(id);
+    if (known !== undefined) return known;
+    this.ids.set(id, id);
+    return id;
+  }
+}
+
 function weighted(list: [number, number[]][] | undefined): Weighted {
   const weights: number[] = [];
   const quads: number[][] = [];
@@ -529,9 +562,10 @@ export function compileResources(json: BakedJson | null, colormaps: Colormaps = 
   const blockNames: string[] = [];
   const blocks: CompiledBlock[] = [];
   if (json) {
+    const interner = new BlockInterner();
     for (const [name, b] of Object.entries(json.blocks)) {
       blockNames.push(name);
-      blocks.push(compileBlock(name, b, table));
+      blocks.push(compileBlock(name, b, table, interner));
     }
   }
   const fluid = (id: string) => layerOf.get(id) ?? WHITE_LAYER;
@@ -573,14 +607,14 @@ function pickLodQuad(table: QuadTable, quads: number[], prefer: number): number 
   return any;
 }
 
-export function compileBlock(name: string, b: BakedBlockJson, table: QuadTable): CompiledBlock {
-  const id = blockIdOf(b.state);
+export function compileBlock(name: string, b: BakedBlockJson, table: QuadTable, interner?: BlockInterner): CompiledBlock {
+  const id = interner ? interner.id(blockIdOf(b.state)) : blockIdOf(b.state);
   const bubble = id === 'minecraft:bubble_column';
   // bubble_column is rendered as air; packed/blue ice are fully opaque cubes whatever the bake says.
   const track = bubble ? Track.AIR : trackOf(b.t);
   const fluid = !bubble && b.fl === 'water' ? Fluid.WATER : !bubble && b.fl === 'lava' ? Fluid.LAVA : Fluid.NONE;
-  const alts = b.m ? null : weighted(b.a);
-  const parts = b.m ? b.m.map((p) => weighted(p)) : null;
+  const alts = b.m ? null : interner ? interner.list(b.a) : weighted(b.a);
+  const parts = b.m ? (interner ? interner.parts(b.m) : b.m.map((p) => weighted(p))) : null;
   const primary = alts ? alts.quads[0]! : parts!.flatMap((p) => p.quads[0]!);
   const lodTop = pickLodQuad(table, primary, Dir.UP);
   const lodSide = pickLodQuad(table, primary, Dir.NORTH);
@@ -590,15 +624,16 @@ export function compileBlock(name: string, b: BakedBlockJson, table: QuadTable):
   if (lodTop >= 0 && table.i[lodTop * QI + QI_LAYER] !== Layer.SOLID) lodFlat = true;
   if (track === Track.CUBE && opaque) lodFlat = false;
   return {
-    state: b.state,
-    blockId: blockIdOf(b.state),
+    // The JSON key and the state are normally the same text: keep one string for both.
+    state: b.state === name ? name : b.state,
+    blockId: id,
     track,
     opaque,
     fluid,
     level: track === Track.FLUID && levelProp ? Number(levelProp) || 0 : 0,
     alts,
     parts,
-    selfCull: SELF_CULL.test(blockIdOf(b.state)),
+    selfCull: SELF_CULL.test(id),
     lodTop,
     lodSide,
     lodFlat,

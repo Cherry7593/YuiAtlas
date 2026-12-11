@@ -4,8 +4,8 @@ import { detectGpuRenderer, shouldUseAntialias } from './adaptive';
 import type { Camera } from './camera';
 import { boxVisible, frustumPlanes, invert, mat4, multiply, perspective, transformPoint, viewRotation, type Vec3 } from './math';
 import { Geometry, type ChunkBuffer, type LayerBuffer } from './webgl2/geometry';
-import { atmosphere, SHADOW_SIZE, shadowMatrix } from './webgl2/lighting';
-import { allocateMaterials, decodeMaterials } from './webgl2/materials';
+import { atmosphere, SHADOW_SIZE_FANCY, shadowMatrix, shadowSizeFor } from './webgl2/lighting';
+import { allocateMaterials, anisotropyFor, decodeMaterials } from './webgl2/materials';
 import { MAIN_FS, MAIN_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
 
 /** 'ultra' = 极清 (shadows, DPR ≤ 2, wider LOD0/LOD1); 'fancy' = 光影 (shadows, DPR ≤ 1.5); 'fast' = 流畅 (no shadows, DPR 1). */
@@ -130,27 +130,87 @@ function program(gl: GL, vs: string, fs: string) {
   } };
 }
 
-function shadowTarget(gl: GL) {
+/** A `size`×`size` depth-only render target with hardware comparison (PCF) sampling. */
+function shadowTarget(gl: GL, size: number) {
   const depth = gl.createTexture(), fbo = gl.createFramebuffer();
   const dispose = () => { gl.deleteTexture(depth); gl.deleteFramebuffer(fbo); };
   if (!depth || !fbo) { dispose(); throw new Error('无法创建阴影缓冲'); }
-  gl.bindTexture(gl.TEXTURE_2D, depth);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
-  gl.drawBuffers([gl.NONE]);
-  gl.readBuffer(gl.NONE);
-  const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.bindTexture(gl.TEXTURE_2D, null);
+  // Whatever fails on the way, nothing half-built stays allocated or bound.
+  let complete = false;
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, depth);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, size);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+    complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  } catch (err) { dispose(); throw err; } finally {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
   if (!complete) { dispose(); throw new Error('阴影缓冲不完整'); }
-  return { depth, fbo, dispose };
+  return { depth, fbo, size, dispose };
+}
+
+/**
+ * Squared distance from the eye to the nearest point of a chunk's bounding box: the front-to-back key of the
+ * opaque passes. Boxes holding the eye tie at 0 and keep their order (the sort below is stable).
+ */
+function nearDistance(c: ChunkBuffer, ex: number, ey: number, ez: number): number {
+  const x1 = c.x + c.extent, z1 = c.z + c.extent;
+  const dx = ex < c.x ? c.x - ex : ex > x1 ? ex - x1 : 0;
+  const dy = ey < c.minY ? c.minY - ey : ey > c.maxY ? ey - c.maxY : 0;
+  const dz = ez < c.z ? c.z - ez : ez > z1 ? ez - z1 : 0;
+  return dx * dx + dy * dy + dz * dz;
+}
+
+/**
+ * A draw list reused frame after frame. `array.length = 0` drops a JS array's backing store, so a list refilled
+ * every frame would regrow from nothing each time (kilobytes of garbage per frame at a few hundred chunks): this
+ * keeps the store and only moves a counter.
+ */
+class ChunkList {
+  readonly items: ChunkBuffer[] = [];
+  /** Entries of the current frame: `items[0 .. n)`. */
+  n = 0;
+  private filled = 0;
+
+  reset(): void { this.n = 0; }
+  push(c: ChunkBuffer): void {
+    this.items[this.n++] = c;
+    if (this.n > this.filled) this.filled = this.n; // so `seal` / `clear` reach every slot ever written
+  }
+  /** Call once the list is complete: forgets the tail left by a longer earlier fill (removed chunks must not linger). */
+  seal(): void {
+    for (let i = this.n; i < this.filled; i++) this.items[i] = undefined as unknown as ChunkBuffer;
+    this.filled = this.n;
+  }
+  /** Drops every reference (the chunks were freed: resource reload, disposal). */
+  clear(): void {
+    this.n = 0;
+    this.seal();
+  }
+}
+
+/**
+ * Stable in-place insertion sort by `sortDepth` (ascending, or descending for back-to-front blending). Draw lists
+ * hold at most a few hundred chunks and arrive nearly ordered, and unlike `Array.prototype.sort` this allocates
+ * nothing: no comparator closure, no merge buffer.
+ */
+function sortByDepth(list: ChunkBuffer[], n: number, descending: boolean): void {
+  for (let i = 1; i < n; i++) {
+    const c = list[i]!, d = c.sortDepth;
+    let j = i - 1;
+    while (j >= 0 && (descending ? list[j]!.sortDepth < d : list[j]!.sortDepth > d)) { list[j + 1] = list[j]!; j--; }
+    list[j + 1] = c;
+  }
 }
 
 export function createRenderer(canvas: HTMLCanvasElement): Renderer {
@@ -175,7 +235,12 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     const main = own(program(gl, MAIN_VS, MAIN_FS));
     const caster = own(program(gl, SHADOW_VS, SHADOW_FS));
     const sky = own(program(gl, SKY_VS, SKY_FS));
-    const shadow = own(shadowTarget(gl));
+    // A 1×1 placeholder keeps the shadow sampler complete; the real map is allocated at the size the active
+    // quality needs on the first shadowed frame (`fast` never pays for one) and shrinks back when shadows go off.
+    let shadow = shadowTarget(gl, 1);
+    cleanup.push(() => shadow.dispose());
+    /** Smallest shadow map the driver refused: that size and larger ones are never retried (no per-frame attempts). */
+    let shadowRefused = Infinity;
     const geo = own(new Geometry(gl));
     let materials = allocateMaterials(gl, null);
     const gpuRenderer = detectGpuRenderer(gl);
@@ -188,17 +253,37 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       chunks.forEach(c => geo.remove(c)); chunks.clear();
       retiring.forEach(r => geo.remove(r.chunk)); retiring.clear();
       fades.clear(); prevVisible.clear();
+      // The draw lists outlive a frame: they must not keep freed chunks (and their sort data) alive.
+      viewed.clear(); macros.clear(); casters.clear(); transparent.clear(); visibleMacros.clear();
+      forgetChanges();
       shadowKey.valid = false;
       dirty = true;
     };
-    let eye: Vec3 | null = null;
+    let hasEye = false;
     // Per-frame scratch, reused to keep the render loop free of garbage.
+    const eye: Vec3 = [0, 0, 0], fwd: Vec3 = [0, 0, 0], focusAt: Vec3 = [0, 0, 0];
     const proj = mat4(), view = mat4(), vp = mat4(), inv = mat4(), shift = mat4(), mainShadow = mat4();
     let light = mat4(), cachedLight = light;
+    /** Inputs `light` was built from: an unchanged anchor, sun and map size reuse the matrix as is. */
+    const lightKey = { valid: false, ax: 0, ay: 0, az: 0, sx: 0, sy: 0, sz: 0, size: 0 };
+    /** Last atmosphere and its inputs: the sky only changes when the game clock, weather or dimension does. */
+    let env = atmosphere(6000, 'overworld', false), envTime = 6000, envDimension = 'overworld', envRaining = false;
+    const sortBudget = { left: 0 }, noBudget = { left: 0 };
+    /** Detail mask window origin of the current frame, in superchunks (set at the top of `draw`). */
+    let mox = 0, moz = 0;
     const frustum = new Float64Array(24), lightFrustum = new Float64Array(24);
-    const viewed: ChunkBuffer[] = [], macros: ChunkBuffer[] = [], casters: ChunkBuffer[] = [], transparent: ChunkBuffer[] = [];
-    const visibleMacros: ChunkBuffer[] = [], enteredMacro: string[] = [], leftMacro: string[] = [];
-    const enteredDetail: string[] = [], leftDetail: string[] = [];
+    const viewed = new ChunkList(), macros = new ChunkList(), casters = new ChunkList(), transparent = new ChunkList();
+    const visibleMacros = new ChunkList();
+    // Keys that changed visibility this frame: empty (and untouched) on every steady frame.
+    const enteredMacro: string[] = [], leftMacro: string[] = [], enteredDetail: string[] = [], leftDetail: string[] = [];
+    const stale: string[] = [];
+    const forgetChanges = () => {
+      if (enteredMacro.length) enteredMacro.length = 0;
+      if (leftMacro.length) leftMacro.length = 0;
+      if (enteredDetail.length) enteredDetail.length = 0;
+      if (leftDetail.length) leftDetail.length = 0;
+      if (stale.length) stale.length = 0;
+    };
     const mask = new Uint32Array(MASK);
     const fadeMask = new Uint32Array(MASK * 4);
     let cssW = 0, cssH = 0;
@@ -207,6 +292,95 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0, at: -Infinity };
     const anchor: Vec3 = [0, 0, 0];
 
+    /** Swaps the shadow map for one of `size`² texels; false when the driver cannot provide it. */
+    const ensureShadow = (size: number): boolean => {
+      if (shadow.size === size) return true;
+      // Only real maps are remembered as refused: a failed shrink to the placeholder must not rule them out.
+      if (size > 1 && size >= shadowRefused) return false;
+      gl.activeTexture(gl.TEXTURE0);
+      let next: ReturnType<typeof shadowTarget>;
+      try { next = shadowTarget(gl, size); } catch { if (size > 1) shadowRefused = size; return false; }
+      shadow.dispose();
+      shadow = next;
+      shadowKey.valid = false;
+      return true;
+    };
+
+    const writeMask = (c: ChunkBuffer, steps: number) => {
+      if (steps <= 0) return;
+      const mx = Math.round(c.x / 64) - mox, mz = Math.round(c.z / 64) - moz;
+      if (mx < 0 || mx >= MASK || mz < 0 || mz >= MASK) return;
+      const idx = mz * 4 + (mx >> 3), sh = (mx & 7) * 4;
+      const prevBit = (mask[mz]! >>> mx) & 1;
+      const prevSteps = prevBit ? (((fadeMask[idx]! >>> sh) & 15) + 1) : 0;
+      const nextSteps = Math.max(prevSteps, steps);
+      mask[mz] = (mask[mz]! | (1 << mx)) >>> 0;
+      fadeMask[idx] = ((fadeMask[idx]! & ~(15 << sh)) | ((nextSteps - 1) << sh)) >>> 0;
+    };
+    const pushVisible = (c: ChunkBuffer) => {
+      const x = c.x - eye[0], z = c.z - eye[2], y = c.minY - eye[1], top = c.maxY - eye[1], ext = c.extent;
+      // Baked custom models (fences, signs, etc.) can extend outside their nominal cell.
+      if (boxVisible(frustum, x - 2, y - 2, z - 2, x + ext + 2, top + 2, z + ext + 2)) {
+        (c.unitScale !== 1 ? macros : viewed).push(c);
+      }
+    };
+    const overlapsAny = (c: ChunkBuffer, list: ChunkList) => {
+      for (let i = 0; i < list.n; i++) {
+        const o = list.items[i]!;
+        if (o !== c && overlaps(c, o)) return true;
+      }
+      return false;
+    };
+    const overlapsOutgoingMacro = (c: ChunkBuffer) => {
+      for (const k of leftMacro) {
+        const o = chunks.get(k);
+        if (o && o !== c && overlaps(c, o)) return true;
+      }
+      for (const [k, f] of fades) {
+        if (f.to !== 0) continue;
+        const o = chunks.get(k);
+        if (o && o !== c && o.unitScale !== 1 && overlaps(c, o)) return true;
+      }
+      return false;
+    };
+    const dropRetiring = (key: string) => {
+      const r = retiring.get(key);
+      if (r) { geo.remove(r.chunk); retiring.delete(key); }
+    };
+    const startLeave = (key: string, duration: number, fogEmerge: boolean, invert: boolean, now: number) => {
+      dropRetiring(key);
+      const prev = fades.get(key);
+      const cur = prev ? fadeProgress(prev, now) : 1;
+      if (cur <= 0.001) { fades.delete(key); return; }
+      fades.set(key, { from: cur, to: 0, start: now, duration: duration * cur, fogEmerge, invert });
+    };
+    const startEnter = (key: string, freshDuration: number, fogEmerge: boolean, now: number) => {
+      const existing = fades.get(key);
+      if (existing && existing.start < 0) return;
+      const cur = existing ? fadeProgress(existing, now) : 0;
+      const fog = existing ? existing.fogEmerge : fogEmerge;
+      fades.set(key, { from: cur, to: 1, start: now, duration: freshDuration * (1 - cur), fogEmerge: fog, invert: false });
+    };
+    /** Opaque draw order: nearest first, so early-Z rejects whatever hides behind closer terrain before shading it. */
+    const sortNearFirst = (list: ChunkList) => {
+      if (list.n < 2) return;
+      for (let i = 0; i < list.n; i++) list.items[i]!.sortDepth = nearDistance(list.items[i]!, eye[0], eye[1], eye[2]);
+      sortByDepth(list.items, list.n, false);
+    };
+    /** Fills `transparent` with the chunks of `list` that have a blended layer, farthest first. */
+    const sortBackToFront = (list: ChunkList) => {
+      transparent.reset();
+      for (let i = 0; i < list.n; i++) {
+        const c = list.items[i]!;
+        if (!c.layers[2]) continue;
+        transparent.push(c);
+        const half = c.extent / 2;
+        c.sortDepth = ((c.x - eye[0] + half) * fwd[0] + ((c.minY + c.maxY) * 0.5 - eye[1]) * fwd[1] + (c.z - eye[2] + half) * fwd[2]);
+      }
+      transparent.seal();
+      sortByDepth(transparent.items, transparent.n, true);
+    };
+
     const bindAffines = () => {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, materials.affines);
@@ -214,14 +388,15 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     };
 
     /** Draws one layer of a chunk list. `textured` false (solid shadow casters) = one call per chunk, no binding. */
-    const pass = (p: typeof main, list: readonly ChunkBuffer[], layer: number, ox: number, oy: number, oz: number,
+    const pass = (p: typeof main, list: ChunkList, layer: number, ox: number, oy: number, oz: number,
       f: Vec3 | null, textured: boolean, shadowPass: boolean, sortBudget?: { left: number }) => {
       gl.uniform1i(p.u('uPass'), layer);
       const uOffset = p.u('uOffset'), uScale = p.u('uUnitScale');
       const uFade = shadowPass ? null : p.u('uFadeSteps');
       const uFogEmerge = shadowPass ? null : p.u('uFogEmerge');
       let bound = -1, scale = -1, fMin = -1, fMax = -1, fFog = -1;
-      for (const c of list) {
+      for (let i = 0; i < list.n; i++) {
+        const c = list.items[i]!;
         const l: LayerBuffer | null | undefined = c.layers[layer];
         if (!l) continue;
         if (f) l.sort?.(f, sortBudget);
@@ -254,7 +429,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       if (dead || gl.isContextLost()) return;
       stats.drawCalls = 0; stats.triangles = 0; stats.shadowDrawCalls = 0;
       cssW = canvas.clientWidth; cssH = canvas.clientHeight;
-      if (!cssW || !cssH) { eye = null; return; }
+      if (!cssW || !cssH) { hasEye = false; return; }
       const fast = settings.quality === 'fast';
       const maxDpr = settings.quality === 'ultra' ? 2 : fast ? 1 : 1.5;
       const scale = Math.max(0.5, Math.min(1, settings.renderScale ?? 1));
@@ -262,42 +437,40 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       const w = Math.max(1, Math.round(cssW * dpr)), h = Math.max(1, Math.round(cssH * dpr));
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
-      const e = camera.eye(), f = camera.forward(), focus = camera.focus();
-      eye = e;
+      // The camera fills our scratch vectors (a test double may hand back its own arrays: copy those).
+      const e = eye, f = fwd, focus = focusAt;
+      const ce = camera.eye(e), cf = camera.forward(f), cfo = camera.focus(focus);
+      if (ce !== e) { e[0] = ce[0]; e[1] = ce[1]; e[2] = ce[2]; }
+      if (cf !== f) { f[0] = cf[0]; f[1] = cf[1]; f[2] = cf[2]; }
+      if (cfo !== focus) { focus[0] = cfo[0]; focus[1] = cfo[1]; focus[2] = cfo[2]; }
+      hasEye = true;
       const focusDistance = camera.mode === 'fly' ? 0 : camera.distance;
       // A high overview never has terrain right at the lens: a farther near plane keeps depth precision.
       const near = Math.max(camera.near, Math.min(8, focusDistance / 300));
       multiply(vp, perspective(proj, camera.fov, w / h, near, camera.far), viewRotation(view, f));
       invert(inv, vp);
-      const env = atmosphere(settings.time, settings.dimension, settings.raining);
-      const shadows = settings.shadows && !fast && env.castsShadow;
+      if (settings.time !== envTime || settings.dimension !== envDimension || settings.raining !== envRaining) {
+        env = atmosphere(settings.time, settings.dimension, settings.raining);
+        envTime = settings.time; envDimension = settings.dimension; envRaining = settings.raining;
+      }
+      // `fancy` shades from a 1024² map, `ultra` from 2048²; without shadows only the 1×1 placeholder stays.
+      const wantShadows = settings.shadows && !fast && env.castsShadow;
+      let shadows = false;
+      if (wantShadows) {
+        const size = shadowSizeFor(settings.quality);
+        // A driver that cannot provide the 2048² map still shades `ultra` from the 1024² one.
+        shadows = ensureShadow(size) || (size > SHADOW_SIZE_FANCY && ensureShadow(SHADOW_SIZE_FANCY));
+      }
+      if (!shadows) ensureShadow(1);
       frustumPlanes(vp, frustum);
-      viewed.length = 0; macros.length = 0; casters.length = 0;
+      viewed.reset(); macros.reset(); casters.reset();
       mask.fill(0); fadeMask.fill(0);
       const now = clock();
-      const mox = Math.floor(e[0] / 64) - MASK / 2, moz = Math.floor(e[2] / 64) - MASK / 2;
-      const writeMask = (c: ChunkBuffer, steps: number) => {
-        if (steps <= 0) return;
-        const mx = Math.round(c.x / 64) - mox, mz = Math.round(c.z / 64) - moz;
-        if (mx < 0 || mx >= MASK || mz < 0 || mz >= MASK) return;
-        const idx = mz * 4 + (mx >> 3), sh = (mx & 7) * 4;
-        const prevBit = (mask[mz]! >>> mx) & 1;
-        const prevSteps = prevBit ? (((fadeMask[idx]! >>> sh) & 15) + 1) : 0;
-        const nextSteps = Math.max(prevSteps, steps);
-        mask[mz] = (mask[mz]! | (1 << mx)) >>> 0;
-        fadeMask[idx] = ((fadeMask[idx]! & ~(15 << sh)) | ((nextSteps - 1) << sh)) >>> 0;
-      };
-      const pushVisible = (c: ChunkBuffer) => {
-        const x = c.x - e[0], z = c.z - e[2], y = c.minY - e[1], top = c.maxY - e[1], ext = c.extent;
-        // Baked custom models (fences, signs, etc.) can extend outside their nominal cell.
-        if (boxVisible(frustum, x - 2, y - 2, z - 2, x + ext + 2, top + 2, z + ext + 2)) {
-          (c.unitScale !== 1 ? macros : viewed).push(c);
-        }
-      };
+      mox = Math.floor(e[0] / 64) - MASK / 2; moz = Math.floor(e[2] / 64) - MASK / 2;
 
       // Update bidirectional crossfade & fog-emerge state for newly entering / leaving chunks.
-      visibleMacros.length = 0; enteredMacro.length = 0; leftMacro.length = 0;
-      enteredDetail.length = 0; leftDetail.length = 0;
+      visibleMacros.reset();
+      forgetChanges(); // normally empty already; a frame that threw midway must not leave keys behind
       for (const key of visible) {
         const c = chunks.get(key);
         if (!c) continue;
@@ -305,64 +478,51 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         if (macro) visibleMacros.push(c);
         if (!prevVisible.has(key)) (macro ? enteredMacro : enteredDetail).push(key);
       }
+      visibleMacros.seal();
       for (const key of prevVisible) {
         if (visible.has(key)) continue;
         const c = chunks.get(key);
-        if (!c) continue;
+        if (!c) { stale.push(key); continue; }
         (c.unitScale !== 1 ? leftMacro : leftDetail).push(key);
       }
-      const overlapsAny = (c: ChunkBuffer, list: readonly ChunkBuffer[]) => list.some(o => o !== c && overlaps(c, o));
-      const overlapsOutgoingMacro = (c: ChunkBuffer) => {
-        for (const k of leftMacro) {
-          const o = chunks.get(k);
-          if (o && o !== c && overlaps(c, o)) return true;
-        }
-        for (const [k, f] of fades) {
-          if (f.to !== 0) continue;
-          const o = chunks.get(k);
-          if (o && o !== c && o.unitScale !== 1 && overlaps(c, o)) return true;
-        }
-        return false;
-      };
-      const dropRetiring = (key: string) => {
-        const r = retiring.get(key);
-        if (r) { geo.remove(r.chunk); retiring.delete(key); }
-      };
-      const startLeave = (key: string, duration: number, fogEmerge: boolean, invert: boolean) => {
-        dropRetiring(key);
-        const prev = fades.get(key);
-        const cur = prev ? fadeProgress(prev, now) : 1;
-        if (cur <= 0.001) { fades.delete(key); return; }
-        fades.set(key, { from: cur, to: 0, start: now, duration: duration * cur, fogEmerge, invert });
-      };
-      const startEnter = (key: string, freshDuration: number, fogEmerge: boolean) => {
-        const existing = fades.get(key);
-        if (existing && existing.start < 0) return;
-        const cur = existing ? fadeProgress(existing, now) : 0;
-        const fog = existing ? existing.fogEmerge : fogEmerge;
-        fades.set(key, { from: cur, to: 1, start: now, duration: freshDuration * (1 - cur), fogEmerge: fog, invert: false });
-      };
       for (const key of leftMacro) {
         const replaced = overlapsAny(chunks.get(key)!, visibleMacros);
-        startLeave(key, MACRO_CROSSFADE_MS, !replaced, replaced);
+        startLeave(key, MACRO_CROSSFADE_MS, !replaced, replaced, now);
       }
       for (const key of enteredMacro) {
         const hasPrev = overlapsOutgoingMacro(chunks.get(key)!);
-        startEnter(key, hasPrev ? MACRO_CROSSFADE_MS : MACRO_FADE_IN_MS, !hasPrev);
+        startEnter(key, hasPrev ? MACRO_CROSSFADE_MS : MACRO_FADE_IN_MS, !hasPrev, now);
       }
       for (const key of leftDetail) {
-        startLeave(key, DETAIL_FADE_OUT_MS, !overlapsAny(chunks.get(key)!, visibleMacros), false);
+        startLeave(key, DETAIL_FADE_OUT_MS, !overlapsAny(chunks.get(key)!, visibleMacros), false, now);
       }
       for (const key of enteredDetail) {
-        startEnter(key, DETAIL_FADE_IN_MS, !overlapsAny(chunks.get(key)!, visibleMacros));
+        startEnter(key, DETAIL_FADE_IN_MS, !overlapsAny(chunks.get(key)!, visibleMacros), now);
       }
-      prevVisible.clear();
-      for (const key of visible) if (chunks.has(key)) prevVisible.add(key);
+      // prevVisible := the visible keys that have a mesh. Patched with this frame's changes only: clearing and
+      // refilling the set every frame would rebuild its hash table each time.
+      for (const key of leftMacro) prevVisible.delete(key);
+      for (const key of leftDetail) prevVisible.delete(key);
+      for (const key of enteredMacro) prevVisible.add(key);
+      for (const key of enteredDetail) prevVisible.add(key);
+      if (stale.length) {
+        for (const key of stale) prevVisible.delete(key);
+        stale.length = 0;
+      }
+      // Only non-empty on a frame where visibility changed: no keys stay pinned while the view is still.
+      forgetChanges();
 
       anchor[0] = snap(focus[0]); anchor[1] = snap(focus[1]); anchor[2] = snap(focus[2]);
       if (shadows) {
-        light = shadowMatrix(anchor, anchor, env.sun);
-        frustumPlanes(light, lightFrustum);
+        const lk = lightKey, sun = env.sun;
+        if (!lk.valid || lk.ax !== anchor[0] || lk.ay !== anchor[1] || lk.az !== anchor[2] ||
+            lk.sx !== sun[0] || lk.sy !== sun[1] || lk.sz !== sun[2] || lk.size !== shadow.size) {
+          // A fresh matrix on purpose: `cachedLight` may still point at the one the stored map was rendered with.
+          light = shadowMatrix(anchor, anchor, sun, shadow.size);
+          frustumPlanes(light, lightFrustum);
+          lk.valid = true; lk.ax = anchor[0]; lk.ay = anchor[1]; lk.az = anchor[2];
+          lk.sx = sun[0]; lk.sy = sun[1]; lk.sz = sun[2]; lk.size = shadow.size;
+        }
       }
       let count = 0, sum = 0, mix = 0;
       const r2 = SHADOW_CASTER_RADIUS * SHADOW_CASTER_RADIUS;
@@ -397,7 +557,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         count++; sum = (sum + c.id) % 2147483647; mix = (mix ^ Math.imul(c.id, 2654435761)) >>> 0;
       }
       // Keep fading-out resident chunks drawing until their dissolve finishes.
-      for (const [key, f] of fades) {
+      if (fades.size) for (const [key, f] of fades) {
         if (visible.has(key)) continue;
         const c = chunks.get(key);
         if (!c || f.to > 0) { fades.delete(key); continue; }
@@ -408,15 +568,20 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         if (c.unitScale === 1) writeMask(c, steps);
       }
       // Keep replaced same-key LOD meshes drawing complementarily until crossfade finishes, then free GPU buffers.
-      for (const [key, r] of retiring) {
+      if (retiring.size) for (const [key, r] of retiring) {
         const val = fadeProgress(r.fade, now);
         if (fadeDone(r.fade, now)) { geo.remove(r.chunk); retiring.delete(key); continue; }
         applyFade(r.chunk, r.fade, val);
         pushVisible(r.chunk);
       }
-      stats.chunks = viewed.length + macros.length;
-      stats.macroChunks = macros.length;
+      viewed.seal(); macros.seal(); casters.seal();
+      stats.chunks = viewed.n + macros.n;
+      stats.macroChunks = macros.n;
+      sortNearFirst(viewed);
+      sortNearFirst(macros);
       gl.activeTexture(gl.TEXTURE0);
+      // 8× / 4× / 2× anisotropic filtering for ultra / fancy / fast; touches GL only when the preset changes.
+      materials.setAnisotropy(anisotropyFor(settings.quality));
       materials.animate(Math.floor(performance.now() / 50));
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
@@ -436,7 +601,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         if (!k.valid || turned || moved || (castersChanged && t - k.at >= SHADOW_CASTER_THROTTLE_MS)) {
           // Rendered relative to the anchor, so camera moves within one anchor cell reuse it unchanged.
           gl.bindFramebuffer(gl.FRAMEBUFFER, shadow.fbo);
-          gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+          gl.viewport(0, 0, shadow.size, shadow.size);
           gl.clear(gl.DEPTH_BUFFER_BIT);
           caster.use();
           gl.uniformMatrix4fv(caster.u('uShadowMat'), false, light);
@@ -446,7 +611,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
           pass(caster, casters, 1, anchor[0], anchor[1], anchor[2], null, true, true);
           cachedLight = light;
           stats.shadowPasses++;
-          Object.assign(k, { valid: true, ax: anchor[0], ay: anchor[1], az: anchor[2], count, sum, mix, at: clock() });
+          k.valid = true; k.ax = anchor[0]; k.ay = anchor[1]; k.az = anchor[2];
+          k.count = count; k.sum = sum; k.mix = mix; k.at = clock();
           k.sun[0] = sun[0]; k.sun[1] = sun[1]; k.sun[2] = sun[2];
         }
         // Main pass vertices are eye-relative: shift them back into the anchor frame of the shadow map.
@@ -486,7 +652,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       const farFog = Math.min(camera.far, focusDistance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
       gl.uniform2f(main.u('uFog'), farFog * 0.66, farFog);
       gl.uniform1f(main.u('uShadowOn'), shadows ? (settings.quality === 'ultra' ? 2 : 1) : 0);
-      gl.uniform1f(main.u('uShadowTexel'), 1 / SHADOW_SIZE);
+      gl.uniform1f(main.u('uShadowTexel'), 1 / shadow.size);
       gl.uniform1i(main.u('uTex'), 0);
       gl.uniform1i(main.u('uShadow'), 1);
       gl.uniform1i(main.u('uAffine'), 2);
@@ -498,7 +664,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       // discarded under detail superchunks: no z-fighting, and early-Z rejects most of the base.
       pass(main, viewed, 0, e[0], e[1], e[2], null, true, false);
       pass(main, viewed, 1, e[0], e[1], e[2], null, true, false);
-      if (macros.length) {
+      if (macros.n) {
         gl.uniform1f(main.u('uMacro'), 1);
         gl.uniform1uiv(main.u('uMask'), mask);
         gl.uniform4uiv(main.u('uFadeMask'), fadeMask);
@@ -510,24 +676,14 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         gl.disable(gl.POLYGON_OFFSET_FILL);
         gl.uniform1f(main.u('uMacro'), 0);
       }
-      const sortBackToFront = (list: readonly ChunkBuffer[]) => {
-        transparent.length = 0;
-        for (const c of list) {
-          if (!c.layers[2]) continue;
-          transparent.push(c);
-          const half = c.extent / 2;
-          c.sortDepth = ((c.x - e[0] + half) * f[0] + ((c.minY + c.maxY) * 0.5 - e[1]) * f[1] + (c.z - e[2] + half) * f[2]);
-        }
-        transparent.sort((a, b) => b.sortDepth - a.sortDepth);
-      };
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
       // Cap per-frame translucent re-sorts while rotating so spinning stays as smooth as panning.
-      const sortBudget = { left: 3 };
-      if (macros.length) {
+      sortBudget.left = 3; noBudget.left = 0;
+      if (macros.n) {
         sortBackToFront(macros);
-        if (transparent.length) {
+        if (transparent.n) {
           gl.uniform1f(main.u('uMacro'), 1);
           gl.enable(gl.POLYGON_OFFSET_FILL);
           gl.polygonOffset(MACRO_POLYGON_OFFSET[0], MACRO_POLYGON_OFFSET[1]);
@@ -538,10 +694,10 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       }
       sortBackToFront(viewed);
       // Sort nearest-first within the budget so foreground water/glass refreshes first during fast spins.
-      for (let i = transparent.length - 1; i >= 0 && sortBudget.left > 0; i--) {
-        transparent[i]!.layers[2]?.sort?.(f, sortBudget);
+      for (let i = transparent.n - 1; i >= 0 && sortBudget.left > 0; i--) {
+        transparent.items[i]!.layers[2]?.sort?.(f, sortBudget);
       }
-      if (transparent.length) pass(main, transparent, 2, e[0], e[1], e[2], f, true, false, { left: 0 });
+      if (transparent.n) pass(main, transparent, 2, e[0], e[1], e[2], f, true, false, noBudget);
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       gl.bindVertexArray(null);
@@ -593,13 +749,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       },
       draw,
       project(p) {
-        if (!eye || dead) return null;
+        if (!hasEye || dead) return null;
         const [x, y, z, w] = transformPoint(vp, [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]]);
         if (!(w > 0 && Math.abs(x) <= w && Math.abs(y) <= w && Math.abs(z) <= w)) return null;
         return [(x / w + 1) * cssW / 2, (1 - y / w) * cssH / 2];
       },
       clip(p) {
-        if (!eye || dead) return null;
+        if (!hasEye || dead) return null;
         return transformPoint(vp, [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]]);
       },
       dispose() {

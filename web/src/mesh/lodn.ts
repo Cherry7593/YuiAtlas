@@ -1,7 +1,8 @@
 /**
  * LOD1..4 far-field mesher: one top quad per grid cell (step 2/4/8/16) plus vertical skirts toward lower
  * neighbours and fixed-depth skirts on superchunk borders / beside empty cells, so mixed-LOD seams never
- * show background. Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
+ * show background. Flat, uniform areas (oceans, plains, plateaus) collapse into aligned regions drawn as one
+ * surface, without ever leaving a T-junction (see `regionLevel` in `meshCells`). Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
  * use the texture's average colour; biome tint and recorded lighting are preserved.
  */
 import { AFFINE_SIDE, AFFINE_TOP, DIR_AXIS, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
@@ -101,6 +102,11 @@ function detectFloatingSpans(w: number, step: number, styles: readonly CellStyle
 
 export interface LodOptions {
   skyDefault: number;
+  /**
+   * false = one quad per cell, never a merged flat region: the reference output the merged mesh must cover
+   * identically (regression tests, diagnostics). Default true.
+   */
+  mergeFlat?: boolean;
 }
 
 function multiply(a: number, b: number): number {
@@ -224,6 +230,12 @@ function applyUnderlay(
   }
 }
 
+/**
+ * Largest merged far-field region (blocks per side): one superchunk footprint. The packed tile (s, t) of a quad
+ * spans at most 127.9 blocks, and aligned 64-block regions never straddle a superchunk.
+ */
+export const MERGE_BLOCKS = 64;
+
 /** Packed vertex y covers `[yBase - 2048, yBase + 2048)` blocks (`Y_BIAS` in vertex.ts). */
 const VERTEX_Y_HALF = 2048;
 
@@ -254,7 +266,7 @@ function lodYBase(lo: number, hi: number, skirt: number): number {
 function meshCells(
   scX: number, scZ: number, lod: number, w: number, step: number, scale: number,
   styles: readonly CellStyle[], lights: Uint8Array, voxels: number,
-  under: (Underlay | undefined)[], legacy: Uint8Array,
+  under: (Underlay | undefined)[], legacy: Uint8Array, mergeFlat = true,
 ): MeshResult {
   if (legacy.some((v) => v !== 0)) {
     const floatBase = detectFloatingSpans(w, step, styles);
@@ -264,7 +276,8 @@ function meshCells(
       if (b >= 0 && legacy[i] && !under[i]) under[i] = { deck: styles[i]!.top - deckThick, ground: styles[b]!, groundLight: lights[b]! };
     }
   }
-  const writer = new VertexWriter(Math.min(w * w * 4 * 3, 1 << 18));
+  // Flat regions merge (see `regionLevel` below): start small, the writer doubles when a rough tile needs more.
+  const writer = new VertexWriter(Math.min(w * w * 4, 1 << 16));
   let hLo = Infinity, hHi = -Infinity;
   for (let i = 0; i < w * w; i++) {
     const st = styles[i]!;
@@ -341,40 +354,45 @@ function meshCells(
   const sideAo = [196, 196, 255, 255];
   /** Side walls of the interval `[a, b]` of cell (gx, gz) wherever no neighbour interval covers it. */
   const walls = (gx: number, gz: number, a: number, b: number, style: CellStyle, sky: number, blk: number): void => {
+    for (let dir = 2; dir < 6; dir++) wallDir(gx, gz, dir, 1, a, b, style, sky, blk);
+  };
+  /**
+   * The `dir` wall of cell (gx, gz). With `cells` > 1 it is the shared wall of that many identical cells in a row
+   * (a clean side of a flat region, starting at this cell): one quad instead of one per cell.
+   */
+  const wallDir = (gx: number, gz: number, dir: number, cells: number, a: number, b: number, style: CellStyle, sky: number, blk: number): void => {
     const x0 = gx * step, z0 = gz * step;
     const baseFlags = FLAG_OPAQUE | (style.flags & (FLAG_WATER | FLAG_EMISSIVE));
     const wallSky = Math.max(0, sky - 17);
-    for (let dir = 2; dir < 6; dir++) {
-      const dv = DIR_VEC[dir]!;
-      const nx = gx + dv[0];
-      const nz = gz + dv[2];
-      const n = nx < 0 || nx >= w || nz < 0 || nz >= w ? 0 : occupancy(nz * w + nx);
-      const interior = n > 0;
-      const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
-      const s0 = dir < 4 ? x0 : z0;
-      const emit = (lo: number, hi: number): void => {
-        const isSkirt = lo === -Infinity;
-        if (isSkirt) lo = hi - skirt;
-        if (hi <= lo) return;
-        const useTex = interior && !isSkirt && lod <= 2 && style.sideAffine >= 0 && hi - lo <= 120;
-        const layer = useTex ? style.sideLayer : WHITE_LAYER;
-        const rgb = useTex ? style.sideTint : style.sideRgb;
-        const affine = useTex ? style.sideAffine : -1;
-        const flags = (useTex ? FLAG_TILE : 0) | baseFlags;
-        rect(dir, plane, s0, s0 + step, lo, hi, layer, rgb, affine, flags, wallSky, blk, style.emission * 17, interior && !isSkirt && lod <= 3 ? sideAo : undefined);
-      };
-      let cur = a;
-      let done = false;
-      for (let k = 0; k < n && !done; k += 2) {
-        const lo = occ[k]!, hi = occ[k + 1]!;
-        if (hi <= cur) continue;
-        if (lo >= b) break;
-        if (lo > cur) emit(cur, lo);
-        cur = Math.max(cur, hi);
-        if (cur >= b) done = true;
-      }
-      if (!done && cur < b) emit(cur, b);
+    const dv = DIR_VEC[dir]!;
+    const nx = gx + dv[0];
+    const nz = gz + dv[2];
+    const n = nx < 0 || nx >= w || nz < 0 || nz >= w ? 0 : occupancy(nz * w + nx);
+    const interior = n > 0;
+    const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
+    const s0 = dir < 4 ? x0 : z0;
+    const emit = (lo: number, hi: number): void => {
+      const isSkirt = lo === -Infinity;
+      if (isSkirt) lo = hi - skirt;
+      if (hi <= lo) return;
+      const useTex = interior && !isSkirt && lod <= 2 && style.sideAffine >= 0 && hi - lo <= 120;
+      const layer = useTex ? style.sideLayer : WHITE_LAYER;
+      const rgb = useTex ? style.sideTint : style.sideRgb;
+      const affine = useTex ? style.sideAffine : -1;
+      const flags = (useTex ? FLAG_TILE : 0) | baseFlags;
+      rect(dir, plane, s0, s0 + cells * step, lo, hi, layer, rgb, affine, flags, wallSky, blk, style.emission * 17, interior && !isSkirt && lod <= 3 ? sideAo : undefined);
+    };
+    let cur = a;
+    let done = false;
+    for (let k = 0; k < n && !done; k += 2) {
+      const lo = occ[k]!, hi = occ[k + 1]!;
+      if (hi <= cur) continue;
+      if (lo >= b) break;
+      if (lo > cur) emit(cur, lo);
+      cur = Math.max(cur, hi);
+      if (cur >= b) done = true;
     }
+    if (!done && cur < b) emit(cur, b);
   };
   const computeTopAo = (gx: number, gz: number, top: number): readonly number[] | undefined => {
     if (lod > 3) return undefined;
@@ -396,6 +414,122 @@ function meshCells(
     return cornerAo;
   };
 
+  // ---------------------------------------------------------------- flat regions (watertight merge)
+  // Packed corner AO of every grounded top; UNSHADED (all four corners 255) tops are the only ones that may merge.
+  const UNSHADED = 0xffffffff;
+  const topAo = new Uint32Array(w * w).fill(UNSHADED);
+  if (lod <= 3) {
+    for (let gz = 0; gz < w; gz++) {
+      for (let gx = 0; gx < w; gx++) {
+        const i = gz * w + gx;
+        if (styles[i]!.empty || under[i]) continue;
+        const ao = computeTopAo(gx, gz, styles[i]!.top)!;
+        topAo[i] = (ao[0]! | (ao[1]! << 8) | (ao[2]! << 16) | (ao[3]! << 24)) >>> 0;
+      }
+    }
+  }
+  /** Same surface: two grounded cells that draw identical tops and identical walls. */
+  const sameSurface = (i: number, j: number): boolean => {
+    const a = styles[i]!, b = styles[j]!;
+    return lights[i] === lights[j] && a.top === b.top && a.topLayer === b.topLayer && a.topRgb === b.topRgb &&
+      a.topAffine === b.topAffine && a.flags === b.flags && a.emission === b.emission && a.sideLayer === b.sideLayer &&
+      a.sideTint === b.sideTint && a.sideAffine === b.sideAffine && a.sideRgb === b.sideRgb;
+  };
+  /**
+   * `regionLevel[cell]` = L > 0 when the cell belongs to a flat region: an aligned 2^L × 2^L block (quadtree inside
+   * each superchunk footprint, at most `MERGE_BLOCKS` per side) whose cells all show the same unshaded surface.
+   * A region draws as ONE surface instead of one quad per cell. Unlike a plain greedy merge it stays watertight:
+   * a region edge is a single segment only where everything across it shares that exact segment (a region of
+   * the same level, or the tile border and its skirt); elsewhere the edge keeps a vertex at every cell corner, so
+   * no long edge ever runs past a neighbour's vertices (no T-junctions, hence no see-through pixels).
+   */
+  const regionLevel = new Uint8Array(w * w);
+  const maxCells = Math.min(w, Math.floor(MERGE_BLOCKS / step));
+  const maxLevel = mergeFlat && maxCells >= 2 && (maxCells & (maxCells - 1)) === 0 && w % maxCells === 0 ? Math.log2(maxCells) : 0;
+  if (maxLevel > 0) {
+    let prev = new Uint8Array(w * w);
+    for (let i = 0; i < w * w; i++) prev[i] = !styles[i]!.empty && !under[i] && topAo[i] === UNSHADED ? 1 : 0;
+    const flat: Uint8Array[] = [prev];
+    for (let k = 1; k <= maxLevel; k++) {
+      const half = 1 << (k - 1), n = w >> k, pn = w >> (k - 1);
+      const cur = new Uint8Array(n * n);
+      for (let bz = 0; bz < n; bz++) {
+        for (let bx = 0; bx < n; bx++) {
+          const c = bz * 2 * pn + bx * 2;
+          if (!(prev[c]! & prev[c + 1]! & prev[c + pn]! & prev[c + pn + 1]!)) continue;
+          const o = (bz << k) * w + (bx << k);
+          if (sameSurface(o, o + half) && sameSurface(o, o + half * w) && sameSurface(o, o + half * w + half)) cur[bz * n + bx] = 1;
+        }
+      }
+      flat.push(prev = cur);
+    }
+    // Largest blocks first: a cell belongs to the biggest flat block around it.
+    for (let k = maxLevel; k >= 1; k--) {
+      const n = w >> k, size = 1 << k, f = flat[k]!;
+      for (let bz = 0; bz < n; bz++) {
+        for (let bx = 0; bx < n; bx++) {
+          if (!f[bz * n + bx]) continue;
+          const o = (bz << k) * w + (bx << k);
+          if (regionLevel[o]) continue;
+          for (let r = 0; r < size; r++) regionLevel.fill(k, o + r * w, o + r * w + size);
+        }
+      }
+    }
+  }
+  /** Boundary of the region being drawn, in drawing order (x, z pairs, closed). */
+  const ring = new Float64Array((4 * Math.max(1, maxCells) + 1) * 2);
+  /** Draws the flat region of `n × n` cells whose first cell is (gx, gz): its top and its four sides. */
+  const region = (gx: number, gz: number, n: number, st: CellStyle, sky: number, blk: number): void => {
+    const level = regionLevel[gz * w + gx]!;
+    const x0 = gx * step, z0 = gz * step, size = n * step, x1 = x0 + size, z1 = z0 + size, top = st.top;
+    // A side is clean when the block across it is a region of the same level, or lies outside the tile.
+    const cleanSide = (nx: number, nz: number): boolean =>
+      nx < 0 || nx >= w || nz < 0 || nz >= w || regionLevel[nz * w + nx] === level;
+    const north = cleanSide(gx, gz - n), south = cleanSide(gx, gz + n), west = cleanSide(gx - n, gz), east = cleanSide(gx + n, gz);
+    // Walls: one for a whole clean side (every cell along it is identical on both sides), else one per cell.
+    if (north) wallDir(gx, gz, 2, n, -Infinity, top, st, sky, blk);
+    else for (let k = 0; k < n; k++) wallDir(gx + k, gz, 2, 1, -Infinity, top, st, sky, blk);
+    if (south) wallDir(gx, gz + n - 1, 3, n, -Infinity, top, st, sky, blk);
+    else for (let k = 0; k < n; k++) wallDir(gx + k, gz + n - 1, 3, 1, -Infinity, top, st, sky, blk);
+    if (west) wallDir(gx, gz, 4, n, -Infinity, top, st, sky, blk);
+    else for (let k = 0; k < n; k++) wallDir(gx, gz + k, 4, 1, -Infinity, top, st, sky, blk);
+    if (east) wallDir(gx + n - 1, gz, 5, n, -Infinity, top, st, sky, blk);
+    else for (let k = 0; k < n; k++) wallDir(gx + n - 1, gz + k, 5, 1, -Infinity, top, st, sky, blk);
+    if (north && south && west && east) {
+      rect(1, top, x0, x1, z0, z1, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17);
+      return;
+    }
+    // Some side keeps its per-cell vertices: fan the top from the block centre to every boundary segment, two
+    // triangles per quad. The boundary runs in the winding of an ordinary top quad (RECT_ORDER[UP]).
+    let m = 0;
+    const leg = (ax: number, az: number, bx: number, bz: number, clean: boolean): void => {
+      const parts = clean ? 1 : n;
+      for (let k = 0; k < parts; k++) {
+        ring[m * 2] = ax + ((bx - ax) * k) / parts;
+        ring[m * 2 + 1] = az + ((bz - az) * k) / parts;
+        m++;
+      }
+    };
+    leg(x0, z0, x0, z1, west);
+    leg(x0, z1, x1, z1, south);
+    leg(x1, z1, x1, z0, east);
+    leg(x1, z0, x0, z0, north);
+    ring[m * 2] = x0; ring[m * 2 + 1] = z0;
+    const cx = x0 + size / 2, cz = z0 + size / 2;
+    const tiled = st.topAffine >= 0, flags = st.flags | 1, emission = st.emission * 17;
+    for (let i = 0; i < m; i += 2) {
+      const v = writer.beginQuad();
+      for (let k = 0; k < 4; k++) {
+        // Vertex 0 is the centre; an odd last triangle repeats its final corner (a zero-area second triangle).
+        const at = k === 0 ? -1 : Math.min(i + k - 1, m);
+        const px = at < 0 ? cx : ring[at * 2]!, pz = at < 0 ? cz : ring[at * 2 + 1]!;
+        writer.vertex(v + k, px * inv, top, pz * inv, tiled ? px : 0, tiled ? pz : 0, st.topAffine, st.topLayer, st.topRgb, 255, sky, blk, flags, emission);
+      }
+    }
+    if (top < minY) minY = top;
+    if (top > maxY) maxY = top;
+  };
+
   for (let gz = 0; gz < w; gz++) {
     for (let gx = 0; gx < w; gx++) {
       const i = gz * w + gx;
@@ -404,11 +538,24 @@ function meshCells(
       const light = lights[i]!;
       const sky = (light >> 4) * 17;
       const blk = Math.max(light & 15, st.emission) * 17;
+      const level = regionLevel[i]!;
+      if (level) {
+        // Drawn once, from the region's first cell.
+        const n = 1 << level;
+        if ((gx & (n - 1)) === 0 && (gz & (n - 1)) === 0) region(gx, gz, n, st, sky, blk);
+        continue;
+      }
       const x0 = gx * step;
       const z0 = gz * step;
       const top = st.top;
       const u = under[i];
-      rect(1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17, u ? undefined : computeTopAo(gx, gz, top));
+      let ao: readonly number[] | undefined;
+      if (!u && topAo[i] !== UNSHADED) {
+        const packed = topAo[i]!;
+        for (let c = 0; c < 4; c++) cornerAo[c] = (packed >>> (c * 8)) & 255;
+        ao = cornerAo;
+      }
+      rect(1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17, ao);
       if (!u) {
         // Grounded column: walls toward every lower neighbour surface (or a fixed skirt at borders / holes).
         walls(gx, gz, -Infinity, top, st, sky, blk);
@@ -444,7 +591,7 @@ function meshCells(
   return result;
 }
 
-export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMapping, res: MeshResources, _opts: LodOptions): MeshResult {
+export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMapping, res: MeshResources, opts: LodOptions): MeshResult {
   const w = g.width;
   const styles: CellStyle[] = new Array(w * w);
   for (let i = 0; i < w * w; i++) styles[i] = cellStyle(g.states[i]!, g.biomes[i]!, g.heights[i]!, pal, res);
@@ -454,7 +601,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
   for (const u of records) applyUnderlay(u, u.cell, styles, lights, under, pal, res);
   if (styles.every((st) => st.empty)) return emptyMesh(scX, scZ, g.lod);
   const legacy = new Uint8Array(w * w).fill(records.length === 0 ? 1 : 0);
-  return meshCells(scX, scZ, g.lod, w, 64 / w, 1, styles, lights, w * w, under, legacy);
+  return meshCells(scX, scZ, g.lod, w, 64 / w, 1, styles, lights, w * w, under, legacy, opts.mergeFlat !== false);
 }
 
 /**
@@ -465,7 +612,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
  */
 export function meshMacroLodN(
   lod: number, span: number, mx: number, mz: number, grids: readonly (LodGrid | null | undefined)[],
-  pal: PaletteMapping, res: MeshResources, _opts: LodOptions,
+  pal: PaletteMapping, res: MeshResources, opts: LodOptions,
 ): MeshResult {
   if (!Number.isInteger(lod) || lod < 1 || lod > 4) throw new RangeError('macro LOD must be 1..4');
   if (!Number.isInteger(span) || span < 1 || span > 16) throw new RangeError('macro span must be 1..16');
@@ -517,7 +664,7 @@ export function meshMacroLodN(
     empty.unitScale = span;
     return empty;
   }
-  const mesh = meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels, under, legacy);
+  const mesh = meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels, under, legacy, opts.mergeFlat !== false);
   mesh.scMaxY = scMaxY;
   return mesh;
 }

@@ -125,6 +125,23 @@ export const STREAM_QUALITY_PRESETS = {
     macroBudgetBytes: 144 * 1024 * 1024,
   },
 } as const;
+export type StreamQuality = keyof typeof STREAM_QUALITY_PRESETS;
+/** Share of the mesh cache budgets kept on a low-memory device (`navigator.deviceMemory`, GiB). */
+export const LOW_MEMORY_BUDGET_SCALE = { low: 0.4, mid: 0.6 } as const;
+
+/**
+ * Streaming preset of a quality chip for this device. LOD ranges and detail counts (what is on screen) never
+ * change; only the two mesh cache budgets shrink on low-memory devices — <= 4 GiB keeps 60 %, <= 2 GiB 40 % — so
+ * off-screen meshes are evicted sooner instead of pushing an integrated GPU (which shares system RAM) into an
+ * out-of-memory tab kill or a lost WebGL context. Wanted and displayed meshes are never evicted by a budget.
+ */
+export function streamPresetFor(quality: StreamQuality, memoryGb?: number): WorldStreamOptions {
+  const preset = STREAM_QUALITY_PRESETS[quality];
+  const scale = memoryGb === undefined || !(memoryGb > 0) ? 1
+    : memoryGb <= 2 ? LOW_MEMORY_BUDGET_SCALE.low : memoryGb <= 4 ? LOW_MEMORY_BUDGET_SCALE.mid : 1;
+  if (scale === 1) return preset;
+  return { ...preset, budgetBytes: Math.round(preset.budgetBytes * scale), macroBudgetBytes: Math.round(preset.macroBudgetBytes * scale) };
+}
 const MACRO_TILE = 8 * 64;
 const MACRO_GROUP = 16 * 64;
 /** Priority discount (fraction of distance) for superchunks straight ahead of the camera. */
@@ -346,8 +363,12 @@ class MacroIndex {
 }
 
 const toError = (e: unknown): Error => e instanceof Error ? e : new Error(String(e));
-const meshBytes = (m: MeshResult): number =>
-  m.solid.vertices.byteLength + m.cutout.vertices.byteLength + m.translucent.vertices.byteLength;
+/** GPU index bytes per blended quad: only translucent layers own a (sortable) index buffer, 6 × uint32 a quad. */
+export const TRANSLUCENT_INDEX_BYTES = 24;
+/** GPU memory a mesh occupies once uploaded: its vertex buffers plus the index buffer of its translucent layer. */
+export const meshBytes = (m: MeshResult): number =>
+  m.solid.vertices.byteLength + m.cutout.vertices.byteLength + m.translucent.vertices.byteLength +
+  m.translucent.quads * TRANSLUCENT_INDEX_BYTES;
 
 /** Drops queued meshes no longer wanted at their LOD and orders the rest by the new priorities. */
 function replan<T extends { lod: number }>(finished: Map<string, Ready<T>>, wants: ReadonlyMap<string, { lod: number; priority: number }>): void {
@@ -383,7 +404,8 @@ export class WorldStream {
   private uploadMs = 0;
   /** Smoothed horizontal focus motion (blocks/ms) and the resulting lookahead offset. */
   private readonly motion = { x: NaN, z: NaN, t: 0, movedAt: 0, vx: 0, vz: 0 };
-  private lead: [number, number] = [0, 0];
+  private readonly lead: [number, number] = [0, 0];
+  private readonly focusScratch: [number, number, number] = [0, 0, 0];
 
   private disposed = false;
   /** Bumped on every full invalidation; tasks from an older generation never upload. */
@@ -554,19 +576,23 @@ export class WorldStream {
     return this.bytes + this.macroBytes;
   }
 
-  /** Current velocity lookahead offset `[dx, dz]` in blocks (zero at rest or right after a jump). */
+  /**
+   * Current velocity lookahead offset `[dx, dz]` in blocks (zero at rest or right after a jump). A live view,
+   * updated in place by every `update`: copy it to keep a value across frames.
+   */
   get lookahead(): readonly [number, number] {
     return this.lead;
   }
 
   /** Smooths the horizontal focus velocity into a capped lead; teleports, long gaps and rest reset it. */
   private track(camera: Camera, now: number): void {
-    const f = camera.focus(), m = this.motion;
+    // Runs every frame: the focus goes into a scratch vector and the lead is updated in place.
+    const f = camera.focus(this.focusScratch), m = this.motion;
     const x = f[0], z = f[2];
     const dt = now - m.t;
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(m.x) || dt < 0 || dt > 1000) {
-      Object.assign(m, { x, z, t: now, movedAt: now, vx: 0, vz: 0 });
-      this.lead = [0, 0];
+      m.x = x; m.z = z; m.t = now; m.movedAt = now; m.vx = 0; m.vz = 0;
+      this.lead[0] = 0; this.lead[1] = 0;
       return;
     }
     if (dt === 0) return;
@@ -586,7 +612,7 @@ export class WorldStream {
     const len = Math.hypot(lx, lz);
     if (len < 1) lx = lz = 0;
     else if (len > LOOKAHEAD_MAX) { lx *= LOOKAHEAD_MAX / len; lz *= LOOKAHEAD_MAX / len; }
-    this.lead = [lx, lz];
+    this.lead[0] = lx; this.lead[1] = lz;
   }
 
   /**
