@@ -10,7 +10,7 @@ import {
   DETAIL_RANGES, LOOKAHEAD_MAX, LOOKAHEAD_PROTECT, MAX_DETAIL, MAX_MACRO_TASKS, MAX_UPLOADS_PER_FRAME, STREAM_QUALITY_PRESETS,
   UPLOAD_BUDGET_MS, WorldStream, rectDistance, type WorldStreamOptions,
 } from '../src/stream/worldStream';
-import type { JobOptions, MacroJob, MeshJob, MeshWorkerPool } from '../src/worker/pool';
+import { MeshJobError, type JobOptions, type MacroJob, type MeshJob, type MeshWorkerPool } from '../src/worker/pool';
 import { snapshot } from './vmapFixture';
 
 function deferred<T>() {
@@ -789,6 +789,27 @@ describe('WorldStream ↔ pool queue', () => {
     expect(s.pool.macroJobs).toHaveLength(0);
     expect(s.stream.macroInFlight).toBe(1); // only the new 16:0:0 fetch: no orphan lingers
     expect(s.errors).toEqual([]);
+  });
+});
+
+describe('WorldStream cache eviction on refused bytes', () => {
+  it('forgets cached bytes only when the worker refused the data itself', async () => {
+    const s = setup(world(0, 15));
+    const forgotten: string[] = [];
+    (s.client as unknown as { forget: (d: MacroData) => void }).forget = d => forgotten.push(`${d.span}:${d.mx}:${d.mz}`);
+    const camera = new Camera();
+    camera.jumpTo([512, 64, 512], 860);
+    s.stream.update(camera, 0);
+    for (const k of [...s.client.macros.keys()]) s.client.resolveMacro(k);
+    await flush();
+    const jobs = s.pool.macroJobs.splice(0);
+    expect(jobs).toHaveLength(4);
+    jobs[0]!.result.reject(new MeshJobError('crc32 mismatch', true));
+    jobs[1]!.result.reject(new MeshJobError('unknown palette x', false));
+    jobs[2]!.result.reject(new Error('pool disposed'));
+    jobs[3]!.result.reject(new Error('worker error: boom'));
+    await flush();
+    expect(forgotten).toEqual([`8:${jobs[0]!.job.mx}:${jobs[0]!.job.mz}`]);
   });
 });
 

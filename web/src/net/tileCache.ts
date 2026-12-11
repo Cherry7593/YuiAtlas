@@ -74,8 +74,13 @@ export class TileCache {
   /** Estimated L2 entry count: unknown until the first trim counts the keys, then bumped per write. */
   private l2Count: number | null = null;
   private trimming: Promise<void> | null = null;
+  private quotaPending = false;
   /** Pending L2 writes (tests and shutdown may await them). */
   private readonly inflight = new Set<Promise<void>>();
+  /** Per-key L2 operation chains: a delete never overtakes the write it must undo. */
+  private readonly chains = new Map<string, Promise<void>>();
+  /** Bumped by every `delete`: an L2 read overlapping one is not trusted. */
+  private deletions = 0;
 
   constructor(options: TileCacheOptions = {}) {
     this.maxBytes = Math.max(0, options.maxBytes ?? TILE_CACHE_L1_BYTES);
@@ -119,12 +124,20 @@ export class TileCache {
       this.stats.l1Hits++;
       return hit.slice(0);
     }
+    const deletions = this.deletions;
     const cache = await this.cache();
     if (cache) {
       try {
+        // Never read around a pending write/delete of this key.
+        const chain = this.chains.get(key);
+        if (chain) await chain;
         const r = await cache.match(key);
         if (r && r.status === 200) {
           const buf = await r.arrayBuffer();
+          if (deletions !== this.deletions) {
+            this.stats.misses++;
+            return null; // possibly the very bytes just refused: go to the network
+          }
           this.remember(key, buf);
           this.stats.l2Hits++;
           return buf.slice(0);
@@ -144,13 +157,28 @@ export class TileCache {
   put(url: string, etag: string | null | undefined, res: PinnedResponse): boolean {
     const key = immutableKey(url, etag);
     if (!key || res.status !== 200 || res.tag !== etag || !res.bytes) return false;
+    const held = this.l1.get(key);
+    if (held) {
+      // Immutable: a re-admission (e.g. of a cache hit) only refreshes recency, no copy, no L2 write.
+      this.l1.delete(key);
+      this.l1.set(key, held);
+      return true;
+    }
     const buf = copyOf(res.bytes);
     this.remember(key, buf);
-    if (this.storage) {
-      const p = this.write(key, buf.slice(0)).finally(() => this.inflight.delete(p));
-      this.inflight.add(p);
-    }
+    if (this.storage) this.enqueue(key, () => this.write(key, buf));
     return true;
+  }
+
+  /** Runs `op` after every earlier L2 operation on `key`. */
+  private enqueue(key: string, op: () => Promise<void>): void {
+    const prev = this.chains.get(key);
+    const p: Promise<void> = (prev ? prev.then(op) : op()).finally(() => {
+      this.inflight.delete(p);
+      if (this.chains.get(key) === p) this.chains.delete(key);
+    });
+    this.chains.set(key, p);
+    this.inflight.add(p);
   }
 
   /**
@@ -165,16 +193,16 @@ export class TileCache {
       this.l1.delete(key);
       this.l1Used -= prev.byteLength;
     }
+    this.deletions++;
     if (!this.storage) return;
-    const p = (async () => {
+    this.enqueue(key, async () => {
       try {
         const cache = await this.cache();
         if (cache && await cache.delete(key) && this.l2Count !== null) this.l2Count = Math.max(0, this.l2Count - 1);
       } catch {
         this.stats.l2Errors++;
       }
-    })().finally(() => this.inflight.delete(p));
-    this.inflight.add(p);
+    });
   }
 
   /** Resolves once every pending L2 write (and trim) settled. */
@@ -246,7 +274,11 @@ export class TileCache {
    * background; writes landing meanwhile stay counted and trigger another round once it is done.
    */
   private trim(quota = false): void {
-    if (this.trimming || !this.storage) return;
+    if (!this.storage) return;
+    if (this.trimming) {
+      if (quota) this.quotaPending = true; // a running count-based trim may delete nothing: retry for the quota
+      return;
+    }
     let done = false;
     this.trimming = (async () => {
       try {
@@ -268,7 +300,11 @@ export class TileCache {
         this.stats.l2Errors++;
       } finally {
         this.trimming = null;
-        if (done && this.l2Count !== null && this.l2Count > this.maxEntries) this.trim();
+        if (quota) this.quotaPending = false; // that refusal was just answered
+        if (this.quotaPending) {
+          this.quotaPending = false;
+          this.trim(true);
+        } else if (done && this.l2Count !== null && this.l2Count > this.maxEntries) this.trim();
       }
     })();
   }

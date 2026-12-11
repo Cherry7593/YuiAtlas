@@ -38,7 +38,8 @@ export type WorkerRequest =
 
 export type WorkerResponse =
   | { type: 'mesh'; job: number; result: MeshResult; ms: number }
-  | { type: 'error'; job: number; message: string };
+  /** `data`: the job's own bytes were refused (CRC, Zstd, format), not the worker state (resources, palette). */
+  | { type: 'error'; job: number; message: string; data?: boolean };
 
 export class MeshHandler {
   private res: MeshResources | null = null;
@@ -60,11 +61,13 @@ export class MeshHandler {
       case 'macro':
       case 'mesh': {
         const t0 = now();
+        let decoding = false;
         try {
           if (!this.res) throw new Error('resources not initialised');
           const p = this.palettes.get(msg.paletteKey);
           if (!p) throw new Error(`unknown palette ${msg.paletteKey}`);
           if (!p.mapped) p.mapped = mapPalette(this.res, p.blockStates, p.biomes);
+          decoding = true;
           const opts = { skyDefault: msg.skyDefault };
           let result: MeshResult;
           if (msg.type === 'macro') {
@@ -84,7 +87,7 @@ export class MeshHandler {
           }
           return { response: { type: 'mesh', job: msg.job, result, ms: now() - t0 }, transfer: transferables(result) };
         } catch (e) {
-          return { response: { type: 'error', job: msg.job, message: (e as Error).message ?? String(e) }, transfer: [] };
+          return { response: { type: 'error', job: msg.job, message: (e as Error).message ?? String(e), data: decoding }, transfer: [] };
         }
       }
     }

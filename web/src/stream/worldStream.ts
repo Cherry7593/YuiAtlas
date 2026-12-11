@@ -54,7 +54,7 @@ import { CancelledError, StaleSnapshotError, type FrameData, type MacroData, typ
 import type { MeshResult } from '../mesh/vertex';
 import type { Camera } from '../render/camera';
 import type { Renderer } from '../render/renderer';
-import type { MeshWorkerPool } from '../worker/pool';
+import { MeshJobError, type MeshWorkerPool } from '../worker/pool';
 
 export const SUPER_CHUNK = 64;
 export const PLAN_INTERVAL_MS = 60;
@@ -616,9 +616,12 @@ export class WorldStream {
     for (const [w, p] of ahead) if (w.priority > above) w.priority = Math.max(p, above);
   }
 
-  /** A worker refused these bytes (not a cancel, not an unknown palette id): never replay a cached bad copy. */
+  /**
+   * A worker refused these very bytes (CRC, Zstd, format; not a cancel, a pool/worker failure or an id the shared
+   * palette does not know yet): never replay a cached bad copy.
+   */
   private forgetRefused(data: FrameData | MacroData, e: unknown): void {
-    if (e instanceof CancelledError || this.paletteMismatch(e)) return;
+    if (!(e instanceof MeshJobError) || !e.dataError || this.paletteMismatch(e)) return;
     const c = this.client as Partial<Pick<VmapClient, 'forget'>>;
     if (typeof c.forget === 'function') c.forget.call(this.client, data);
   }
@@ -815,8 +818,9 @@ export class WorldStream {
     const tag = this.client.sharded ? this.client.paletteEtag : this.snapshot;
     const key = `${this.prefix}palette:${tag}`;
     if (key === this.paletteKey) return;
-    // Workers process messages in order: jobs already posted with the old key finish first.
     this.pool.setPalette(key, pal.blockStates, pal.biomes);
+    // Workers process messages in order (jobs already posted with the old key finish first), and the pool keeps a
+    // dropped palette alive for the jobs it still queues on the main thread.
     if (this.paletteKey) this.pool.dropPalette(this.paletteKey);
     this.paletteKey = key;
   }

@@ -20,9 +20,18 @@ export interface JobOptions {
   signal?: AbortSignal;
 }
 
+/** A worker refused a job. `dataError`: the job's own bytes (CRC, Zstd, format), not the worker state. */
+export class MeshJobError extends Error {
+  constructor(message: string, readonly dataError: boolean) {
+    super(message);
+    this.name = 'MeshJobError';
+  }
+}
+
 interface Waiting {
   seq: number;
   priority: number;
+  paletteKey: string;
   message: (id: number) => WorkerRequest;
   transfer: ArrayBuffer;
   resolve: (r: MeshResult) => void;
@@ -110,6 +119,8 @@ export class MeshWorkerPool {
   private readonly pending = new Map<number, { resolve: (r: MeshResult) => void; reject: (e: Error) => void; ep: Endpoint }>();
   /** Jobs not yet posted to a worker. */
   private readonly waiting: Waiting[] = [];
+  /** Palettes dropped by the owner while queued jobs still use them: dropped in the workers once those are posted. */
+  private readonly pendingDrops = new Set<string>();
   /** >0 while state is broadcast to every worker: no job may overtake an `init` / `palette` message. */
   private holdFlush = 0;
   private nextSeq = 0;
@@ -213,30 +224,51 @@ export class MeshWorkerPool {
   }
 
   hasPalette(key: string): boolean {
-    return this.palettes.has(key);
+    return this.palettes.has(key) && !this.pendingDrops.has(key);
   }
 
   setPalette(key: string, blockStates: string[], biomes: string[]): void {
+    this.pendingDrops.delete(key);
     this.palettes.set(key, { blockStates, biomes });
     this.broadcast({ type: 'palette', key, blockStates, biomes });
   }
 
+  /**
+   * Drops a palette in every worker. Workers handle messages in order, so jobs already posted finish first; jobs still
+   * queued on the main thread keep it alive until they are posted (or cancelled).
+   */
   dropPalette(key: string): void {
-    if (!this.palettes.delete(key)) return;
+    if (!this.palettes.has(key)) return;
+    if (this.waiting.some(w => w.paletteKey === key)) {
+      this.pendingDrops.add(key);
+      return;
+    }
+    this.pendingDrops.delete(key);
+    this.palettes.delete(key);
     this.broadcast({ type: 'drop-palette', key });
+  }
+
+  /** Completes deferred drops no queued job needs any more. */
+  private settleDrops(): void {
+    if (this.pendingDrops.size === 0 || this.disposed) return;
+    for (const key of [...this.pendingDrops]) {
+      if (this.waiting.some(w => w.paletteKey === key)) continue;
+      this.dropPalette(key);
+    }
   }
 
   /** Runs a mesh job on the least busy worker. The compressed buffer is transferred once it is posted. */
   mesh(job: MeshJob, options?: JobOptions): Promise<MeshResult> {
-    return this.dispatch(id => ({ type: 'mesh', job: id, ...job }), job.compressed, options);
+    return this.dispatch(id => ({ type: 'mesh', job: id, ...job }), job.compressed, job.paletteKey, options);
   }
 
   /** Decodes and merges a whole macro tile into one mesh on the least busy worker. The payload is transferred. */
   macro(job: MacroJob, options?: JobOptions): Promise<MeshResult> {
-    return this.dispatch(id => ({ type: 'macro', job: id, ...job }), job.payload, options);
+    return this.dispatch(id => ({ type: 'macro', job: id, ...job }), job.payload, job.paletteKey, options);
   }
 
-  private dispatch(message: (id: number) => WorkerRequest, transfer: ArrayBuffer, options: JobOptions = {}): Promise<MeshResult> {
+  private dispatch(message: (id: number) => WorkerRequest, transfer: ArrayBuffer, paletteKey: string,
+    options: JobOptions = {}): Promise<MeshResult> {
     if (this.disposed) return Promise.reject(new Error('pool disposed'));
     if (!this.resources) return Promise.reject(new Error('resources not set'));
     if (this.endpoints.length === 0) return Promise.reject(new Error('no worker endpoints'));
@@ -244,7 +276,7 @@ export class MeshWorkerPool {
     if (signal?.aborted) return Promise.reject(new CancelledError());
     const priority = Number.isFinite(options.priority) ? options.priority! : 0;
     const promise = new Promise<MeshResult>((resolve, reject) => {
-      const w: Waiting = { seq: this.nextSeq++, priority, message, transfer, resolve, reject, signal, onAbort: null };
+      const w: Waiting = { seq: this.nextSeq++, priority, paletteKey, message, transfer, resolve, reject, signal, onAbort: null };
       if (signal) {
         w.onAbort = () => {
           const i = this.waiting.indexOf(w);
@@ -252,6 +284,7 @@ export class MeshWorkerPool {
           this.waiting.splice(i, 1);
           w.onAbort = null;
           reject(new CancelledError());
+          this.settleDrops();
         };
         signal.addEventListener('abort', w.onAbort, { once: true });
       }
@@ -280,6 +313,11 @@ export class MeshWorkerPool {
 
   /** Posts waiting jobs, most urgent first, while some worker has a free slot. */
   private flush(): void {
+    this.dispatchWaiting();
+    if (this.holdFlush === 0) this.settleDrops();
+  }
+
+  private dispatchWaiting(): void {
     while (!this.disposed && this.holdFlush === 0 && this.waiting.length > 0) {
       const ep = this.freeEndpoint();
       if (!ep) return;
@@ -311,7 +349,7 @@ export class MeshWorkerPool {
     if (r.type === 'mesh') {
       this.meanMs = this.meanMs ? this.meanMs * 0.9 + r.ms * 0.1 : r.ms;
       p.resolve(r.result);
-    } else p.reject(new Error(r.message));
+    } else p.reject(new MeshJobError(r.message, r.data === true));
     this.flush();
   }
 
@@ -330,5 +368,6 @@ export class MeshWorkerPool {
       if (w.onAbort) w.signal!.removeEventListener('abort', w.onAbort);
       w.reject(new Error('pool disposed'));
     }
+    this.pendingDrops.clear();
   }
 }

@@ -3,20 +3,20 @@ import { snapshot } from './vmapFixture';
 import { emptyMesh } from '../src/mesh/vertex';
 import { CancelledError } from '../src/net/vmapClient';
 import { compileResources } from '../src/resources/baked';
-import { MAX_INFLIGHT_PER_WORKER, MeshWorkerPool, defaultWorkerCount, type MacroJob, type MeshJob } from '../src/worker/pool';
+import { MAX_INFLIGHT_PER_WORKER, MeshJobError, MeshWorkerPool, defaultWorkerCount, type MacroJob, type MeshJob } from '../src/worker/pool';
 
 class FakeWorker {
   static instances: FakeWorker[] = [];
   onmessage: ((e: unknown) => void) | null = null;
   onerror: ((e: unknown) => void) | null = null;
   onmessageerror: ((e: unknown) => void) | null = null;
-  posted: { type: string; job?: number; scX?: number; mx?: number }[] = [];
+  posted: { type: string; job?: number; scX?: number; mx?: number; key?: string }[] = [];
   terminated = false;
   throwOnMesh = false;
   constructor() {
     FakeWorker.instances.push(this);
   }
-  postMessage(msg: { type: string; job?: number; scX?: number; mx?: number }): void {
+  postMessage(msg: { type: string; job?: number; scX?: number; mx?: number; key?: string }): void {
     if (this.throwOnMesh && msg.type === 'mesh') throw new Error('DataCloneError');
     this.posted.push(msg);
   }
@@ -225,6 +225,47 @@ describe('MeshWorkerPool state broadcasts', () => {
     expect(b.posted.slice(mark).map(m => m.type)).toEqual(['palette', 'mesh', 'mesh']);
     expect(pool.queued).toBe(0);
     pool.dispose();
+  });
+});
+
+describe('MeshWorkerPool palette lifetime and errors', () => {
+  it('keeps a dropped palette alive for jobs still queued on the main thread, then drops it after them', () => {
+    const pool = makePool(1);
+    const w = FakeWorker.instances[0]!;
+    const done = new Set<number>();
+    for (let i = 0; i < 4; i++) void pool.mesh(tagged(i)).catch(() => {}); // 2 posted, 2 queued with palette 'p'
+    pool.setPalette('p2', ['minecraft:air'], ['minecraft:plains']);
+    pool.dropPalette('p'); // like WorldStream.installPalette on a palette extension
+    expect(pool.hasPalette('p')).toBe(false);
+    const mark = w.posted.length;
+    expect(w.posted.slice(mark)).toEqual([]); // no drop-palette yet
+    answer(w, done);
+    expect(w.posted.slice(mark).map(m => m.type)).toEqual(['mesh']); // one queued 'p' job left: still alive
+    answer(w, done);
+    expect(w.posted.slice(mark).map(m => m.type + (m.key ? `:${m.key}` : ''))).toEqual(['mesh', 'mesh', 'drop-palette:p']);
+    // re-registering a pending drop cancels it; aborting the last queued user settles it
+    const abort = new AbortController();
+    void pool.mesh(tagged(8)).catch(() => {});
+    void pool.mesh({ ...tagged(9), paletteKey: 'p2' }, { signal: abort.signal }).catch(() => {});
+    pool.setPalette('p3', ['minecraft:air'], ['minecraft:plains']);
+    pool.dropPalette('p2');
+    expect(w.posted.some(m => m.type === 'drop-palette' && m.key === 'p2')).toBe(false);
+    abort.abort();
+    expect(w.posted.at(-1)).toMatchObject({ type: 'drop-palette', key: 'p2' });
+    pool.dispose();
+  });
+
+  it('tags worker refusals of the job bytes as data errors', async () => {
+    const pool = makePool(1);
+    const w = FakeWorker.instances[0]!;
+    const a = pool.mesh(tagged(0)), b = pool.mesh(tagged(1));
+    const [ja, jb] = jobsOf(w);
+    w.onmessage!({ data: { type: 'error', job: ja!.job, message: 'crc32 mismatch', data: true } });
+    w.onmessage!({ data: { type: 'error', job: jb!.job, message: 'unknown palette p' } });
+    const ea = await a.catch((e: unknown) => e), eb = await b.catch((e: unknown) => e);
+    expect(ea).toBeInstanceOf(MeshJobError);
+    expect((ea as MeshJobError).dataError).toBe(true);
+    expect((eb as MeshJobError).dataError).toBe(false);
   });
 });
 

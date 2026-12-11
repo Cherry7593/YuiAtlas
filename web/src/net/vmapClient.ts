@@ -1040,7 +1040,12 @@ export class VmapClient {
           ? await this.routeBytes('coords', etag, 8 + 8 * count, ws) : null;
         checked(ws);
         const list = bytes && decodeCoords(bytes, count);
-        if (bytes && !list) this.disabled.add('coords');
+        // Only a list that decodes is cached; a refused one (possibly a bad cached copy) is forgotten.
+        if (list) this.keep(versioned(this.coordsUrl!, etag), etag, bytes);
+        else if (bytes) {
+          this.forgetCoords(etag);
+          this.disabled.add('coords');
+        }
         const directory = list ? null : await this.fetchDirectory(etag, length, header, ws);
         return { directory, coords: list ?? lod0Coords(directory!) };
       };
@@ -1080,6 +1085,7 @@ export class VmapClient {
       const dir = await this.fetchDirectory(etag, this.length, this.header!, signal);
       checked(signal);
       if (!sameCoords(dir, this.coords)) {
+        this.forgetCoords(etag);
         this.disabled.add('coords');
         throw new StaleSnapshotError('directory disagrees with /coords');
       }
@@ -1130,11 +1136,8 @@ export class VmapClient {
         this.rejected[route] = etag;
         throw new StaleSnapshotError();
       }
-      if (r.status === 200 && r.headers.get('ETag') === etag) {
-        const bytes = await exactBody(r, size, signal);
-        if (route === 'coords') this.tileCache?.put(target, etag, { status: 200, tag: etag, bytes });
-        return bytes;
-      }
+      // The caller caches /coords once it decodes (`keep`).
+      if (r.status === 200 && r.headers.get('ETag') === etag) return await exactBody(r, size, signal);
       if (r.status !== 429 && r.status < 500) this.disabled.add(route);
     } catch (e) {
       checked(signal);
@@ -1238,7 +1241,11 @@ export class VmapClient {
     return { lod, span, mx, mz, bytes: body.buffer, etag, snapshot };
   }
 
-  /** Admits a verified pinned body into the tile cache (copied: the caller may transfer it). */
+  private forgetCoords(etag: string): void {
+    if (this.coordsUrl) this.tileCache?.delete(versioned(this.coordsUrl, etag), etag);
+  }
+
+  /** Admits a verified pinned body into the tile cache (copied: the caller may transfer it; already cached = no-op). */
   private keep(url: string, etag: string, bytes: Uint8Array): void {
     this.tileCache?.put(url, etag, { status: 200, tag: etag, bytes });
   }

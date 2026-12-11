@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { FetchFn } from '../src/net/api';
 import { TILE_CACHE_L1_BYTES, TILE_CACHE_L2_ENTRIES, TILE_CACHE_NAME, TileCache, immutableKey } from '../src/net/tileCache';
 import { DEFAULT_CONCURRENCY, DEFAULT_SHARD_CACHE, DEFAULT_SHARD_CONCURRENCY, VmapClient } from '../src/net/vmapClient';
+import { LOD_LEVELS } from '../src/vmap/format';
 import { MACRO_HEADER_SIZE, MACRO_MAGIC, MACRO_VERSION } from '../src/vmap/macro';
 import { snapshot } from './vmapFixture';
 
@@ -14,6 +15,8 @@ class MemCache {
   readonly entries = new Map<string, ArrayBuffer>();
   failPut = false;
   failMatch = false;
+  /** Slow disk: every put / delete waits this many ms. */
+  delay = 0;
   async match(key: RequestInfo | URL): Promise<Response | undefined> {
     if (this.failMatch) throw new DOMException('gone', 'InvalidStateError');
     const buf = this.entries.get(String(key));
@@ -21,6 +24,7 @@ class MemCache {
   }
   async put(key: RequestInfo | URL, res: Response): Promise<void> {
     if (this.failPut) throw new DOMException('quota', 'QuotaExceededError');
+    if (this.delay) await new Promise(r => setTimeout(r, this.delay));
     const k = String(key);
     this.entries.delete(k);
     this.entries.set(k, await res.arrayBuffer());
@@ -29,6 +33,7 @@ class MemCache {
     return [...this.entries.keys()].map(k => ({ url: k }) as Request);
   }
   async delete(req: RequestInfo | URL): Promise<boolean> {
+    if (this.delay) await new Promise(r => setTimeout(r, this.delay / 4));
     return this.entries.delete(typeof req === 'object' && 'url' in req ? req.url : String(req));
   }
 }
@@ -80,13 +85,14 @@ describe('TileCache L1', () => {
     expect(await c.get(url('macro', 2), ETAG)).toBeNull();
     expect(await c.get(url('macro', 1), ETAG)).not.toBeNull();
     expect(await c.get(url('macro', 3), ETAG)).not.toBeNull();
-    // re-putting a key replaces it without double counting; oversized entries are never kept
-    c.put(url('macro', 3), ETAG, ok(50, 4));
-    expect(c.bytes).toBe(90);
+    // immutable: re-admitting a held key (e.g. a cache hit) is a no-op; oversized entries are never kept
+    expect(c.put(url('macro', 3), ETAG, ok(50, 4))).toBe(true);
+    expect(c.bytes).toBe(80);
+    expect(new Uint8Array((await c.get(url('macro', 3), ETAG))!)[0]).toBe(3);
     c.put(url('macro', 9), ETAG, ok(101));
     expect(await c.get(url('macro', 9), ETAG)).toBeNull();
     expect(c.bytes).toBeLessThanOrEqual(100);
-    expect(c.stats.l1Hits).toBe(3);
+    expect(c.stats.l1Hits).toBe(4);
   });
 
   it('hands out independent copies: transferring (detaching) a hit or the stored buffer never empties the cache', async () => {
@@ -180,6 +186,27 @@ describe('TileCache L2 (Cache API)', () => {
     one.put(url('frame', 2), ETAG, ok(4)); await one.idle();
     const fresh = new TileCache({ storage: (one as unknown as { storage: CacheStorage }).storage });
     expect(await fresh.get(url('frame', 2), ETAG)).not.toBeNull(); // maxEntries 1 keeps the newest
+  });
+
+  it('a delete right after a put never lets the slow write land afterwards, nor a racing read refill L1', async () => {
+    const s = new MemStorage();
+    const c = new TileCache({ storage: storage(s) });
+    await c.get(url('frame', 0), ETAG); // open
+    const mem = s.caches.get(TILE_CACHE_NAME)!;
+    mem.delay = 20;
+    c.put(url('frame'), ETAG, ok(4, 1));
+    c.delete(url('frame'), ETAG); // worker refused it within a millisecond
+    await c.idle();
+    expect(mem.entries.has(url('frame'))).toBe(false);
+    // an L2 read overlapping a delete is not trusted
+    mem.delay = 0;
+    c.put(url('frame', 2), ETAG, ok(4, 2));
+    await c.idle();
+    c.clear();
+    const read = c.get(url('frame', 2), ETAG);
+    c.delete(url('frame', 2), ETAG);
+    expect(await read).toBeNull();
+    expect(c.size).toBe(0);
   });
 
   it('delete forgets an entry in both levels', async () => {
@@ -311,6 +338,17 @@ describe('VmapClient with a TileCache', () => {
     expect(cache.size).toBe(0);
   });
 
+  it('a repeated hit never rewrites L2', async () => {
+    const s = new MemStorage();
+    const cache = new TileCache({ storage: storage(s) });
+    const { client } = setup(cache, 200, () => ymcr(2, 8, 0, 0));
+    await client.open();
+    for (let i = 0; i < 5; i++) await client.fetchMacro(2, 0, 0, 8);
+    await cache.idle();
+    expect(cache.stats.l2Writes).toBe(1);
+    expect(cache.stats.l1Hits).toBe(4);
+  });
+
   it('never caches a refused tile', async () => {
     const cache = new TileCache({ storage: null });
     const { client, macroCalls } = setup(cache, 404);
@@ -319,4 +357,29 @@ describe('VmapClient with a TileCache', () => {
     expect(cache.size).toBe(0);
     expect(macroCalls).toHaveLength(1);
   });
+
+  it('never caches a single-file /coords list that does not decode', async () => {
+    const f = snapshot(2n);
+    let client!: VmapClient;
+    const coordsCalls: string[] = [];
+    const fetchFn: FetchFn = async (u, init) => {
+      const headers = new Headers(init?.headers);
+      if (u.includes('/coords')) {
+        coordsCalls.push(u);
+        const count = client.header!.indexCount / LOD_LEVELS;
+        return new Response(new Uint8Array(8 + 8 * count), { status: 200, headers: { ETag: f.etag } }); // right size, no YCR1
+      }
+      const range = /^bytes=(\d+)-(\d+)$/.exec(headers.get('Range') ?? '');
+      if (!range) return new Response(null, { status: 404 });
+      const [start, end] = [Number(range[1]), Number(range[2])];
+      return new Response(f.file.slice(start, end + 1), { status: 206, headers: { ETag: f.etag, 'Content-Range': `bytes ${start}-${end}/${f.file.length}` } });
+    };
+    const cache = new TileCache({ storage: null });
+    client = new VmapClient(URL, fetchFn, { indexUrl: null, frameUrl: null, sleep: async () => {}, tileCache: cache });
+    await client.open();
+    expect(client.state).toBe('ready');
+    expect(coordsCalls).toHaveLength(1);
+    expect(cache.size).toBe(0); // fell back to the directory, nothing poisoned
+  });
 });
+
