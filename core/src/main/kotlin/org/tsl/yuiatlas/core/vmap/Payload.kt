@@ -1,6 +1,7 @@
 package org.tsl.yuiatlas.core.vmap
 
 import org.tsl.yuiatlas.core.extract.LodGrid
+import org.tsl.yuiatlas.core.extract.LodUnderlay
 import org.tsl.yuiatlas.core.extract.SurfaceSection
 import org.tsl.yuiatlas.core.model.BlockStateId
 import java.io.ByteArrayOutputStream
@@ -98,16 +99,50 @@ internal object Payload {
     }
 
     fun grid(lod: Int, g: LodGrid, p: Palette) = ByteArrayOutputStream().apply {
+        require(lod in 1..4) { "Invalid grid LOD $lod" }
         val n = 4096 shr (lod * 2)
         require(g.heights.size == n && g.states.size == n && g.biomes.size == n && g.lights.size == n)
         var prev = 0
         for (v in g.heights) { require(v in heights); val d = v - prev; uint((d shl 1) xor (d shr 31)); prev = v }
         g.states.forEach { uint(p.states.id(it)) }; g.biomes.forEach { uint(p.biomes.id(it)) }; write(g.lights)
+        if (g.underlay.isEmpty()) return@apply // grounded grids stay byte-identical to the original layout
+        require(g.underlay.size <= n)
+        write(UNDERLAY_MAGIC); uint(g.underlay.size)
+        var cell = -1
+        for (u in g.underlay) {
+            require(u.cell in 0 until n && u.cell > cell) { "Underlay cells must strictly increase within 0..${n - 1}" }
+            val top = g.heights[u.cell]
+            require(u.deckBottom in heights && u.deckBottom <= top && u.groundY in heights && u.groundY < u.deckBottom) {
+                "Invalid underlay span at cell ${u.cell}"
+            }
+            uint(if (cell < 0) u.cell else u.cell - cell); cell = u.cell
+            uint(top - u.deckBottom); uint(u.deckBottom - u.groundY)
+            uint(p.states.id(u.groundState)); uint(p.biomes.id(u.groundBiome)); write(u.groundLight.toInt())
+        }
     }.toByteArray()
 
     fun grid(lod: Int, raw: ByteArray, p: Palette) = decode(raw) {
+        require(lod in 1..4) { "Invalid grid LOD $lod" }
         val n = 4096 shr (lod * 2); var y = 0
         val h = IntArray(n) { val v = uint(); y = Math.addExact(y, (v ushr 1) xor -(v and 1)); require(y in heights); y }
-        LodGrid(h, List(n) { p.states[uint()] }, List(n) { p.biomes[uint()] }, bytes(n))
+        val states = List(n) { p.states[uint()] }; val biomes = List(n) { p.biomes[uint()] }; val lights = bytes(n)
+        LodGrid(h, states, biomes, lights, if (hasRemaining()) underlay(n, h, p) else emptyList())
     }
+
+    private fun ByteBuffer.underlay(n: Int, h: IntArray, p: Palette): List<LodUnderlay> {
+        require(get().toInt() and 255 == UNDERLAY_MAGIC) { "Invalid LOD underlay magic" }
+        val count = uint(); require(count in 1..n && count <= remaining() / 6) { "Invalid LOD underlay count" }
+        var cell = -1
+        return List(count) {
+            val d = uint()
+            require(if (cell < 0) d < n else d in 1 until n - cell) { "Underlay cells must strictly increase" }
+            cell = if (cell < 0) d else cell + d
+            val deck = h[cell].toLong() - uint(); require(deck >= heights.first) { "Underlay deck out of range" }
+            val gap = uint(); val ground = deck - gap; require(gap >= 1 && ground >= heights.first) { "Underlay ground out of range" }
+            LodUnderlay(cell, deck.toInt(), ground.toInt(), p.states[uint()], p.biomes[uint()], get())
+        }
+    }
+
+    /** ASCII `U`: start of the optional LOD1..4 sparse underlay trailer. */
+    private const val UNDERLAY_MAGIC = 0x55
 }

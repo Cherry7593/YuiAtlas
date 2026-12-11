@@ -414,6 +414,8 @@ def assert_report(report, args, interrupted):
         check(sorted(cov["shards"]) == sorted(["-2,0", "-1,-1", "-1,0", "0,-1", "0,0", "1,0"]), f"{tag}: shards {cov['shards']}")
         check(cov["high_sections"] > 0 and cov["max_height"] >= 300, f"{tag}: no high-altitude build (max_height={cov['max_height']})")
         check(cov["negative_height_cells"] > 0, f"{tag}: no negative LOD heights")
+        check(cov.get("underlay_records", 0) > 0 and s0.get("compared_underlay_records", 0) > 0,
+              f"{tag}: no floating LOD1-4 underlay record was produced/compared")
         check(cov["sky0_voxels"] > 0 and cov["sky0_voxels_with_block_light"] > 0, f"{tag}: no dark (sky 0) voxels / block-light-only voxels")
         check(s0.get("buried_missing_in_rust", 1) == 0, "buried states missing from the Rust palette")
     s2 = by.get("s2-modify")

@@ -135,14 +135,14 @@ private fun extractWorld(world: Path): Expected {
 private fun statesOf(sc: SuperChunkData): Set<String> {
     val s = HashSet<String>()
     for (sec in sc.sections) s += sec.states
-    for (g in sc.lods) s += g.states
+    for (g in sc.lods) { s += g.states; g.underlay.forEach { s += it.groundState } }
     return s
 }
 
 private fun biomesOf(sc: SuperChunkData): Set<String> {
     val s = HashSet<String>()
     for (sec in sc.sections) s += sec.biomes
-    for (g in sc.lods) s += g.biomes
+    for (g in sc.lods) { s += g.biomes; g.underlay.forEach { s += it.groundBiome } }
     return s
 }
 
@@ -155,6 +155,7 @@ private class Stats {
     var sections = 0L
     var voxels = 0L
     var lodCells = 0L
+    var underlay = 0L
 }
 
 private fun compare(label: String, exp: SuperChunkData, got: SuperChunkData, st: Stats?, bad: MutableList<String>) {
@@ -186,6 +187,8 @@ private fun compare(label: String, exp: SuperChunkData, got: SuperChunkData, st:
         if (g.states != e.states) add("$tag states differ")
         if (g.biomes != e.biomes) add("$tag biomes differ")
         if (!g.lights.contentEquals(e.lights)) add("$tag lights differ")
+        if (g.underlay != e.underlay) add("$tag underlay differs (${g.underlay.size}/${e.underlay.size} records)")
+        st?.let { it.underlay += e.underlay.size }
     }
 }
 
@@ -385,6 +388,7 @@ private fun runStep(
         var sky0 = 0L
         var sky0WithBlockLight = 0L
         var maxHeight = Int.MIN_VALUE
+        var underlayRecords = 0L
         var negX = 0
         var negZ = 0
         val shards = HashSet<String>()
@@ -404,6 +408,7 @@ private fun runStep(
             for (g in sc.lods) {
                 lodStates += g.states
                 lodBiomes += g.biomes
+                underlayRecords += g.underlay.size
                 for (h in g.heights) { if (h < 0) negativeHeights++; if (h > maxHeight) maxHeight = h }
             }
         }
@@ -415,6 +420,7 @@ private fun runStep(
         cov.addProperty("high_sections", highSections)
         cov.addProperty("negative_height_cells", negativeHeights)
         cov.addProperty("max_height", maxHeight)
+        cov.addProperty("underlay_records", underlayRecords)
         cov.addProperty("sky0_voxels", sky0)
         cov.addProperty("sky0_voxels_with_block_light", sky0WithBlockLight)
         cov.add("lod0_states", strArr(lod0.sorted()))
@@ -429,6 +435,7 @@ private fun runStep(
         res.addProperty("compared_sections", stats.sections)
         res.addProperty("compared_voxels", stats.voxels)
         res.addProperty("compared_lod_cells", stats.lodCells)
+        res.addProperty("compared_underlay_records", stats.underlay)
     }
 
     // Difference between two reference worlds: proves a mutation really changed neighbours' output

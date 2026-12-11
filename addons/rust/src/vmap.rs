@@ -430,8 +430,41 @@ fn encode_grid(lod: usize, g: &Grid, p: &mut Palette) -> Result<Vec<u8>> {
         put_v(&mut out, p.biome_id(b)?)?;
     }
     out.extend_from_slice(&g.lights);
+    if g.underlay.is_empty() {
+        // Grounded grids stay byte-identical to the original layout.
+        return Ok(out);
+    }
+    ensure!(g.underlay.len() <= n, "Too many underlay records");
+    out.push(UNDERLAY_MAGIC);
+    put_v(&mut out, g.underlay.len() as u32)?;
+    let mut prev: Option<u32> = None;
+    for u in &g.underlay {
+        ensure!(
+            (u.cell as usize) < n && prev.is_none_or(|c| u.cell > c),
+            "Underlay cells must strictly increase within 0..{n}"
+        );
+        let top = g.heights[u.cell as usize];
+        ensure!(
+            (HEIGHT_MIN..=HEIGHT_MAX).contains(&u.deck_bottom)
+                && u.deck_bottom <= top
+                && (HEIGHT_MIN..=HEIGHT_MAX).contains(&u.ground_y)
+                && u.ground_y < u.deck_bottom,
+            "Invalid underlay span at cell {}",
+            u.cell
+        );
+        put_v(&mut out, prev.map_or(u.cell, |c| u.cell - c))?;
+        prev = Some(u.cell);
+        put_v(&mut out, (top - u.deck_bottom) as u32)?;
+        put_v(&mut out, (u.deck_bottom - u.ground_y) as u32)?;
+        put_v(&mut out, p.state_id(&u.ground_state)?)?;
+        put_v(&mut out, p.biome_id(&u.ground_biome)?)?;
+        out.push(u.ground_light);
+    }
     Ok(out)
 }
+
+/// ASCII `U`: start of the optional LOD1..4 sparse underlay trailer.
+const UNDERLAY_MAGIC: u8 = 0x55;
 
 /// One compressed LOD frame: (Zstd bytes, raw size, CRC32 of the compressed bytes).
 type Frame = (Vec<u8>, u32, u32);
@@ -536,8 +569,10 @@ fn decode_sections(raw: &[u8], states: usize, biomes: usize) -> Result<Vec<RawSe
     Ok(out)
 }
 
-/// Decoded LOD1..4 grid with raw palette IDs: (heights, states, biomes, lights).
-type RawGrid = (Vec<i32>, Vec<u32>, Vec<u32>, Vec<u8>);
+/// Decoded underlay record with raw palette IDs: (cell, deck_bottom, ground_y, state, biome, light).
+type RawUnderlay = (u32, i32, i32, u32, u32, u8);
+/// Decoded LOD1..4 grid with raw palette IDs: (heights, states, biomes, lights, underlay).
+type RawGrid = (Vec<i32>, Vec<u32>, Vec<u32>, Vec<u8>, Vec<RawUnderlay>);
 
 fn decode_grid(lod: usize, raw: &[u8], states: usize, biomes: usize) -> Result<RawGrid> {
     ensure!((1..=4).contains(&lod), "Invalid grid LOD");
@@ -557,8 +592,37 @@ fn decode_grid(lod: usize, raw: &[u8], states: usize, biomes: usize) -> Result<R
     let s = (0..n).map(|_| r.id(states)).collect::<Result<Vec<_>>>()?;
     let b = (0..n).map(|_| r.id(biomes)).collect::<Result<Vec<_>>>()?;
     let lights = r.bytes(n)?.to_vec();
+    let mut underlay = Vec::new();
+    if r.rem() > 0 {
+        ensure!(r.u8()? == UNDERLAY_MAGIC, "Invalid LOD underlay magic");
+        let count = r.v()? as usize;
+        ensure!(
+            (1..=n).contains(&count) && count <= r.rem() / 6,
+            "Invalid LOD underlay count"
+        );
+        let mut cell: Option<usize> = None;
+        for _ in 0..count {
+            let d = r.v()? as usize;
+            let c = match cell {
+                None if d < n => d,
+                Some(c) if d >= 1 && d < n - c => c + d,
+                _ => bail!("Underlay cells must strictly increase"),
+            };
+            cell = Some(c);
+            let deck = i64::from(heights[c]) - i64::from(r.v()?);
+            ensure!(deck >= i64::from(HEIGHT_MIN), "Underlay deck out of range");
+            let gap = r.v()?;
+            let ground = deck - i64::from(gap);
+            ensure!(
+                gap >= 1 && ground >= i64::from(HEIGHT_MIN),
+                "Underlay ground out of range"
+            );
+            let (st, bi) = (r.id(states)?, r.id(biomes)?);
+            underlay.push((c as u32, deck as i32, ground as i32, st, bi, r.u8()?));
+        }
+    }
     r.end()?;
-    Ok((heights, s, b, lights))
+    Ok((heights, s, b, lights, underlay))
 }
 
 // ---------------------------------------------------------------- header & directory

@@ -756,7 +756,11 @@ fn seabed_crust_mountain_spring_and_deep_seabed_lit_chamber_stay_culled() {
         }
     }
     let mb = blocks((0, 0), &extract((0, 0), DIM_OVERWORLD, &mtn));
-    assert_eq!(4096, mb.len(), "underground water spring above sea level must not expose mountain cave");
+    assert_eq!(
+        4096,
+        mb.len(),
+        "underground water spring above sea level must not expose mountain cave"
+    );
 }
 
 #[test]
@@ -927,5 +931,234 @@ fn end_keeps_floating_island_undersides_and_sides() {
         1024 - 256,
         l1.states.iter().filter(|s| &***s == AIR_S).count(),
         "void cells stay empty"
+    );
+}
+
+// ---- LOD1..4 floating underlay (port of the Kotlin underlay tests) ---------------------------
+
+const GRASS: &str = "minecraft:grass_block[snowy=false]";
+const RAIL: &str = "minecraft:rail[shape=east_west,waterlogged=false]";
+const LEAVES: &str = "minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]";
+
+/// LOD1 cell index of world column (x, z) inside superchunk (0, 0).
+fn cell1(x: i32, z: i32) -> u32 {
+    ((z / 2) * 32 + x / 2) as u32
+}
+
+fn under(g: &Grid, cell: u32) -> &Underlay {
+    let mut it = g.underlay.iter().filter(|u| u.cell == cell);
+    let u = it.next().expect("underlay record");
+    assert!(it.next().is_none());
+    u
+}
+
+/// Hollow 20×20 station x,z in 20..39: floor y=100, roof y=106, 5-high interior; ocean (sea y=62) or land below.
+fn station_world(sky: u8, ocean: bool) -> HashMap<Coord, Chunk> {
+    let block = move |x: i32, y: i32, z: i32| -> &'static str {
+        let inside = (20..=39).contains(&x) && (20..=39).contains(&z);
+        let shell = x == 20 || x == 39 || z == 20 || z == 39;
+        if inside && (y == 100 || y == 106 || (shell && (101..=105).contains(&y))) {
+            STONE
+        } else if ocean && (56..=62).contains(&y) {
+            WATER_S
+        } else if !ocean && y == 64 {
+            GRASS
+        } else if y <= if ocean { 55 } else { 63 } {
+            STONE
+        } else {
+            AIR_S
+        }
+    };
+    world(
+        ring_range(0),
+        ring_range(0),
+        0..=7,
+        None,
+        None,
+        Some(constant_nibbles(sky)),
+        block,
+    )
+}
+
+#[test]
+fn wide_floating_station_over_ocean_records_its_deck_and_the_sea_beneath_with_or_without_sky_light()
+{
+    for sky in [15u8, 0] {
+        let data = extract((0, 0), 0, &station_world(sky, true));
+        let l1 = lod(&data, 1);
+        let i = cell1(30, 30);
+        assert_eq!(l1.heights[i as usize], 106, "cell top is untouched");
+        assert_eq!(&*l1.states[i as usize], STONE);
+        let u = under(l1, i);
+        assert_eq!(u.deck_bottom, 100, "5-high interior is not an open gap");
+        assert_eq!(u.ground_y, 62);
+        assert_eq!(&*u.ground_state, WATER_S);
+        assert_eq!(&*u.ground_biome, DEFAULT_BIOME);
+        assert_eq!(u.ground_light, sky << 4);
+        assert_eq!(
+            l1.underlay.len(),
+            100,
+            "exactly the 10×10 station cells float"
+        );
+        assert!(l1.underlay.windows(2).all(|w| w[0].cell < w[1].cell));
+        let l4 = lod(&data, 4);
+        assert_eq!(l4.underlay.len(), 4);
+        assert!(
+            l4.underlay
+                .iter()
+                .all(|u| u.deck_bottom == 100 && u.ground_y == 62)
+        );
+        assert!(
+            l1.underlay.iter().all(|u| u.cell != cell1(10, 10)),
+            "open ocean is grounded"
+        );
+    }
+}
+
+#[test]
+fn wide_floating_station_over_land_floats_with_sky_light_and_above_the_open_sky_gap_without_it() {
+    let lit_data = extract((0, 0), 0, &station_world(15, false));
+    let lit = lod(&lit_data, 2);
+    let u = under(lit, ((30 / 4) * 16 + 30 / 4) as u32);
+    assert_eq!((u.deck_bottom, u.ground_y), (100, 64));
+    assert_eq!(&*u.ground_state, GRASS);
+    let dark_data = extract((0, 0), 0, &station_world(0, false));
+    let spans = |g: &Grid| {
+        g.underlay
+            .iter()
+            .map(|u| (u.cell, u.deck_bottom, u.ground_y))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spans(lit), spans(lod(&dark_data, 2)));
+}
+
+#[test]
+fn double_floating_layers_keep_the_sea_below_a_railway_that_runs_under_a_station() {
+    let chunks = world(
+        ring_range(0),
+        ring_range(0),
+        0..=7,
+        None,
+        None,
+        Some(constant_nibbles(15)),
+        |x, y, z| {
+            if (20..=39).contains(&x) && (20..=39).contains(&z) && (115..=120).contains(&y) {
+                STONE
+            } else if (28..=31).contains(&z) && y == 90 {
+                RAIL
+            } else if (28..=31).contains(&z) && y == 89 {
+                STONE
+            } else if (56..=62).contains(&y) {
+                WATER_S
+            } else if y <= 55 {
+                STONE
+            } else {
+                AIR_S
+            }
+        },
+    );
+    let data = extract((0, 0), 0, &chunks);
+    let l1 = lod(&data, 1);
+    let s = under(l1, cell1(30, 30));
+    assert_eq!(
+        (s.deck_bottom, s.ground_y, &*s.ground_state),
+        (115, 62, WATER_S)
+    );
+    let b = under(l1, cell1(30, 22));
+    assert_eq!((b.deck_bottom, b.ground_y), (115, 62));
+    let r = under(l1, cell1(10, 30));
+    assert_eq!(
+        (r.deck_bottom, r.ground_y, &*r.ground_state),
+        (89, 62, WATER_S)
+    );
+    assert_eq!(l1.heights[cell1(10, 30) as usize], 90);
+}
+
+#[test]
+fn grounded_hollow_house_tower_and_short_tree_canopy_never_float() {
+    let chunks = world(
+        ring_range(0),
+        ring_range(0),
+        0..=7,
+        None,
+        None,
+        Some(constant_nibbles(0)),
+        |x, y, z| {
+            let house = (20..=39).contains(&x) && (20..=39).contains(&z);
+            let shell = x == 20 || x == 39 || z == 20 || z == 39;
+            let hall = house && (y == 80 || (shell && (64..=79).contains(&y)));
+            let tower = (50..=53).contains(&x) && (50..=53).contains(&z) && y <= 200;
+            if hall || tower {
+                STONE
+            } else if (4..=8).contains(&x) && (4..=8).contains(&z) && (67..=68).contains(&y) {
+                LEAVES
+            } else if x == 6 && z == 6 && (64..=66).contains(&y) {
+                "minecraft:oak_log[axis=y]"
+            } else if y <= 63 {
+                STONE
+            } else {
+                AIR_S
+            }
+        },
+    );
+    let data = extract((0, 0), 0, &chunks);
+    assert!(
+        data.lods.iter().all(|g| g.underlay.is_empty()),
+        "no underlay for grounded builds"
+    );
+    let lit = world(
+        ring_range(0),
+        ring_range(0),
+        0..=4,
+        None,
+        None,
+        Some(constant_nibbles(15)),
+        |x, y, z| {
+            if (4..=8).contains(&x) && (4..=8).contains(&z) && (67..=68).contains(&y) {
+                LEAVES
+            } else if y <= 63 {
+                STONE
+            } else {
+                AIR_S
+            }
+        },
+    );
+    assert!(
+        extract((0, 0), 0, &lit)
+            .lods
+            .iter()
+            .all(|g| g.underlay.is_empty())
+    );
+}
+
+#[test]
+fn nether_and_end_never_carry_underlay_records() {
+    assert!(
+        extract_with((0, 0), &cfg(DIM_NETHER), &roofed_world())
+            .lods
+            .iter()
+            .all(|g| g.underlay.is_empty())
+    );
+    let island = flat(
+        |x, y, z| {
+            if (16..=47).contains(&x) && (16..=47).contains(&z) && (50..=60).contains(&y) {
+                END_STONE
+            } else {
+                AIR_S
+            }
+        },
+        0..=4,
+    );
+    assert!(
+        extract_with((0, 0), &cfg(DIM_END), &island)
+            .lods
+            .iter()
+            .all(|g| g.underlay.is_empty())
+    );
+    assert!(
+        extract((0, 0), 0, &roofed_world())
+            .lods
+            .iter()
+            .all(|g| !g.underlay.is_empty())
     );
 }
