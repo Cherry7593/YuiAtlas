@@ -292,4 +292,42 @@ describe('LOD1–4 grid mesh', () => {
     const wall = atDir(readQuads(m.solid), Dir.EAST).find((q) => span(q, 0)[0] === 16)!;
     expect(span(wall, 1)).toEqual([62.875, 201]);
   });
+
+  it('renders narrow elevated railways as thin floating decks above continuous ocean instead of curtain walls', () => {
+    const { pal, res } = resources();
+    // LOD2 (16x16, step=4): ocean at y=62 across 0..15, elevated 1-cell railway at z=6, x=2..10, y=100.
+    const cells: { x: number; z: number; state: number; y: number }[] = [];
+    for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
+      const rail = z === 6 && x >= 2 && x <= 10;
+      cells.push({ x, z, state: rail ? STONE : WATER, y: rail ? 100 : 62 });
+    }
+    const m = meshLodGrid(0, 0, grid(2, cells), pal, res, { skyDefault: 15 });
+    const quads = readQuads(m.solid);
+    // Mid-span bridge cell (x=6, z=6 -> world x=24..28, z=24..28):
+    const northWall = atDir(quads, Dir.NORTH).find((q) => span(q, 0)[0] === 24 && span(q, 2)[0] === 24)!;
+    // Deck skirt is capped to 3 blocks (y=98..101), NOT dropping all the way to y=62.875!
+    expect(span(northWall, 1)).toEqual([98, 101]);
+    // Deck underside exists at y=98, and continuous water infill exists underneath at y=62.875!
+    const underside = atDir(quads, Dir.DOWN).find((q) => span(q, 0)[0] === 24 && span(q, 2)[0] === 24)!;
+    expect(span(underside, 1)).toEqual([98, 98]);
+    const underWater = atDir(quads, Dir.UP).filter((q) => span(q, 0)[0] === 24 && span(q, 2)[0] === 24).map((q) => span(q, 1)[0]).sort((a, b) => a - b);
+    expect(underWater).toEqual([62.875, 101]);
+  });
+
+  it('keeps isolated narrow towers and wide buildings solidly grounded in LOD1..4', () => {
+    const { pal, res } = resources();
+    // LOD2 (16x16, step=4): ocean at y=62; isolated 1x1 tower at (3,3) y=100; wide 4x4 building at x=8..11, z=8..11, y=100.
+    const cells: { x: number; z: number; state: number; y: number }[] = [];
+    for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
+      const tower = x === 3 && z === 3;
+      const bldg = x >= 8 && x <= 11 && z >= 8 && z <= 11;
+      cells.push({ x, z, state: tower || bldg ? STONE : WATER, y: tower || bldg ? 100 : 62 });
+    }
+    const m = meshLodGrid(0, 0, grid(2, cells), pal, res, { skyDefault: 15 });
+    const quads = readQuads(m.solid);
+    const towerWall = atDir(quads, Dir.NORTH).find((q) => span(q, 0)[0] === 12 && span(q, 2)[0] === 12)!;
+    expect(span(towerWall, 1)).toEqual([62.875, 101]);
+    const bldgWall = atDir(quads, Dir.NORTH).find((q) => span(q, 0)[0] === 36 && span(q, 2)[0] === 32)!;
+    expect(span(bldgWall, 1)).toEqual([62.875, 101]);
+  });
 });
