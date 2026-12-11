@@ -13,6 +13,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -35,15 +38,30 @@ class BakedAsset(val json: ByteArray, val gzip: ByteArray, val hash: String, val
  *   加载时重新校验磁盘文件哈希，任一不符（截断、损坏、半更新）即丢弃并重新烘焙。
  * - 旧版（version 1，无图集）缓存校验通过后先照常提供，但首次 [refresh] 必定重新烘焙以生成图集。
  * - 日志与 [packNames] 只含文件名，不暴露服务器绝对路径。
+ * - 代际安全：同一宿主任一时刻只有最新构造的管理器（新一代）拥有写权；构造时在目录写锁内认领，
+ *   旧写者正在写盘时新管理器等它写完再读缓存。[close]、[cancelled] 或被新管理器取代后，[refresh] 在各阶段检查点放弃，
+ *   既不发布到 [current] 也不写盘，绝不覆盖新一代的缓存。
  */
 class BakedResourceManager(
     private val data: Path,
     private val vanilla: Path?,
     private val packs: List<Path>,
     private val warn: (String) -> Unit,
+    /** 代际取消：返回 `true` 后不再发布或写入任何产物（不在构造期间调用） */
+    private val cacheDir: CacheDir,
+    private val cancelled: () -> Boolean,
 ) {
-    private val lock = Any()
+    constructor(data: Path, vanilla: Path?, packs: List<Path>, warn: (String) -> Unit) :
+        this(data, vanilla, packs, warn, CacheDir(), { false })
+
+    /** 串行化 [refresh]；[close] 用它有限等待在飞的烘焙退出 */
+    private val lock = ReentrantLock()
     private val dir: Path = data.resolve("cache")
+    /** 本管理器认领到的写权纪元；与 [CacheDir.owner] 不等即已被新一代取代 */
+    private val epoch: Long
+
+    @Volatile
+    private var closed = false
     private val warned = HashSet<String>()
     private val knownStates = java.util.TreeSet<String>()
     private var fingerprint: String? = null
@@ -56,7 +74,9 @@ class BakedResourceManager(
         private set
 
     init {
-        val loaded = runCatching { loadPersisted() }.getOrNull()
+        // 认领与读取都在目录写锁内：旧写者写到一半时不会读到半成品，认领之后旧写者再也写不进来
+        val (claimed, loaded) = cacheDir.claim { runCatching { loadPersisted() }.getOrNull() }
+        epoch = claimed
         if (loaded != null) {
             asset = loaded.asset
             fingerprint = loaded.fingerprint
@@ -69,9 +89,32 @@ class BakedResourceManager(
 
     fun current(): BakedAsset = asset
 
+    /** 已关闭、已取消，或缓存目录已被更新的管理器认领 */
+    private fun stale(): Boolean = closed || cacheDir.owner != epoch || cancelled()
+
+    /**
+     * 停用：此后 [refresh] 不再发布或写盘；最多等待 [awaitMillis] 让在飞的 [refresh] 退出。
+     * 返回 `false` 表示仍有烘焙在跑（它已被取消，结果会被丢弃）。幂等。
+     */
+    fun close(awaitMillis: Long = 10_000): Boolean {
+        closed = true
+        // A disk commit already in progress must finish even on plugin/classloader replacement.
+        cacheDir.write.withLock { /* barrier */ }
+        return try {
+            if (lock.tryLock(awaitMillis, TimeUnit.MILLISECONDS)) {
+                lock.unlock()
+                true
+            } else false
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
     /** 同步重新烘焙（必要时）。[states] 为需要烘焙的方块状态字符串。 */
     fun refresh(states: Set<String>) {
-        synchronized(lock) {
+        lock.withLock {
+            if (stale()) return
             knownStates += states
             val resolved = resolvePacks()
             val vanillaPresent = vanilla != null && Files.exists(vanilla)
@@ -84,6 +127,7 @@ class BakedResourceManager(
             val usable = ArrayList<Path>()
             if (vanillaPresent) {
                 for (p in resolved) {
+                    if (stale()) return
                     val ok = try {
                         ResourceSources.open(p).close()
                         true
@@ -94,18 +138,36 @@ class BakedResourceManager(
                     if (ok) usable.add(p)
                 }
             }
+            if (stale()) return // 烘焙前检查点
             val baked: BakedResources = if (!vanillaPresent) {
                 BakedResources(emptyMap(), emptyMap(), knownStates.toList())
             } else {
                 try {
-                    VanillaResourceBaker.open(vanilla, usable).use { it.bakeStates(knownStates.toList()) }
+                    VanillaResourceBaker.open(vanilla, usable).use { baker ->
+                        baker.bakeStates(knownStates.asSequence().onEach {
+                            if (stale()) throw GenerationCancelledException("resource bake cancelled")
+                        }.asIterable())
+                    }
+                } catch (_: GenerationCancelledException) {
+                    return
                 } catch (e: Exception) {
                     warnOnce("bake-failed", "资源烘焙失败，保留旧产物: ${e.javaClass.simpleName}")
                     return
                 }
             }
+            if (stale()) return // 烘焙耗时长：完成后再查一次
             val next = encode(baked)
-            val names = usable.map { it.fileName.toString() }
+            commit(next, fp, usable.map { it.fileName.toString() })
+        }
+    }
+
+    /**
+     * 发布并写盘。整段持有目录写锁：锁内确认仍拥有写权且未取消才提交，一旦开始写盘就写完整套文件
+     * （新管理器的认领会等它），所以旧一代既不会在新一代之后覆盖缓存，也不会与它交错写出半成品。
+     */
+    private fun commit(next: BakedAsset, fp: String, names: List<String>) {
+        cacheDir.write.withLock {
+            if (stale()) return
             asset = next
             packNames = names
             fingerprint = fp
@@ -237,6 +299,21 @@ class BakedResourceManager(
 
     private fun warnOnce(key: String, message: String) {
         if (warned.add(key)) warn(message)
+    }
+
+    /** 宿主在历次重载间共享的写锁与写权纪元，不维护进程级目录表。 */
+    class CacheDir {
+        internal val write = ReentrantLock()
+
+        @Volatile
+        internal var owner = 0L
+            private set
+
+        /** 在写锁内认领新纪元并执行 [load]；先等正在写盘的旧写者退出 */
+        internal fun <R> claim(load: () -> R): Pair<Long, R> = write.withLock {
+            owner++
+            owner to load()
+        }
     }
 
     private companion object {

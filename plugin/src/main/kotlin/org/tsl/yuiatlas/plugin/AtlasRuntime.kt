@@ -24,14 +24,22 @@ data class LivePlayer(val uuid: String, val name: String, val world: String, val
                       val z: Double, val yaw: Float, val pitch: Float)
 private data class Weather(val time: Long, val raining: Boolean, val thundering: Boolean)
 
-/** One runtime generation, constructed and started on the lifecycle worker, not a game thread. */
+/**
+ * One runtime generation, constructed and started on the lifecycle worker, not a game thread.
+ *
+ * [cancelled] is the generation token: once it (or [close]) fires, [start] stops at its next stage, nothing is
+ * published to clients any more and the resource bake neither publishes nor writes the shared cache.
+ */
 class AtlasRuntime(data: Path, private val version: String, private val serverName: String,
                    private val worlds: Map<String, AtlasWorld>, threads: Int, flushSeconds: Long, compactRatio: Double,
                    capture: (String, Int, Int) -> CompletableFuture<ChunkData?>, vanilla: Path?, packs: List<Path>,
                    private val warn: (String) -> Unit,
-                   private val extensions: AtlasExtensions = AtlasExtensions()) : AtlasApi, AutoCloseable {
+                   private val extensions: AtlasExtensions = AtlasExtensions(),
+                   bakeGate: BakedResourceManager.CacheDir = BakedResourceManager.CacheDir(),
+                   private val cancelled: () -> Boolean = { false }) : AtlasApi, AutoCloseable {
+    @Volatile private var closed = false
     private val json = com.google.gson.GsonBuilder().serializeNulls().create()
-    private val resources = BakedResourceManager(data, vanilla, packs, warn)
+    private val resources = BakedResourceManager(data, vanilla, packs, warn, bakeGate, ::stale)
     private val states = ConcurrentHashMap.newKeySet<String>()
     private val stats = ConcurrentHashMap<String, WorldStat>()
     private val weather = ConcurrentHashMap<String, Weather>()
@@ -48,15 +56,35 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     val wsCount get() = http?.wsCount ?: 0
     val localPort get() = http?.localPort ?: -1
 
+    /** `true` once this generation was closed or its token was cancelled (disable / reload). */
+    private fun stale() = closed || cancelled()
+    private fun checkLive(stage: String) {
+        if (stale()) throw GenerationCancelledException("YuiAtlas generation cancelled before $stage")
+    }
+
+    /** Throws [GenerationCancelledException] when the generation is cancelled between stages; the caller then [close]s. */
     fun start(bind: String, port: Int, cors: List<String>, token: String, staticDir: Path?, enabled: Boolean) {
         for (w in worlds.values) {
-            try { inspect(w) } catch (_: NoSuchFileException) { w.store.putAll(emptyList()); inspect(w) }
+            checkLive("inspecting world ${w.id}")
+            try { inspect(w) } catch (_: NoSuchFileException) {
+                checkLive("initializing world ${w.id}")
+                w.store.putAll(emptyList()); inspect(w)
+            }
         }
+        checkLive("baking resources")
         resources.refresh(states.toSet())
-        if (enabled) http = AtlasHttpServer(bind, port, cors, token, staticDir, this).also { it.start() }
+        checkLive("binding HTTP")
+        if (enabled) {
+            // Assigned before start() so close() always releases a bound port.
+            val server = AtlasHttpServer(bind, port, cors, token, staticDir, this)
+            http = server
+            server.start()
+        }
+        checkLive("starting the pipeline")
         extensions.attach(onMarkerSets)
         pipeline.start()
         packWatch.scheduleWithFixedDelay({
+            if (stale()) return@scheduleWithFixedDelay
             try { resources.refresh(states.toSet()) } catch (e: Exception) { warn("Resource refresh failed: ${e.javaClass.simpleName}") }
         }, 30, 30, TimeUnit.SECONDS)
     }
@@ -77,7 +105,9 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         return WorldStat(w.id, w.displayName, w.dimension.name.lowercase(), w.spawn, v.etag, v.generation,
             v.totalSuperChunks, v.totalFileBytes, v.updatedAt).also { stats[w.id] = it }
     }
+    /** Pipeline callback; dropped once the generation is closed or cancelled (no late publication after a handover). */
     @Synchronized private fun published(world: String, chunks: List<Pair<Int, Int>>) {
+        if (stale()) return
         val w = worlds.getValue(world)
         val store = w.store
         if (store !is ShardedVmapStore) {
@@ -106,6 +136,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
             })
     }
     private fun emit(type: String, vararg fields: Pair<String, Any>) {
+        if (stale()) return
         http?.takeIf { it.wsCount > 0 }?.broadcast(json.toJson(mapOf("type" to type, *fields)))
     }
     private fun markersChanged(world: String) = emit("markers_updated", "world" to world, "markers" to markerStore.list(world))
@@ -121,10 +152,12 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         }
     }
     fun updatePlayers(players: List<LivePlayer>) {
+        if (stale()) return
         val next = players.filter { it.world in worlds }.sortedBy { it.uuid }
         if (next != online) { online = next; emit("players", "players" to next) }
     }
     fun updateWorld(id: String, time: Long, raining: Boolean, thundering: Boolean) {
+        if (stale()) return
         val next = Weather(time, raining, thundering)
         if (id in worlds && weather.put(id, next) != next) emit("world_state", "world" to id, "time" to time,
             "raining" to raining, "thundering" to thundering)
@@ -148,24 +181,28 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         "worlds" to worlds.keys.associateWith { weather[it] ?: Weather(0, false, false) },
         "markers" to worlds.keys.associateWith(markerStore::list)))
 
-    /** Bounded; every executor is shut down even if an earlier step throws or the wait is interrupted. */
+    /**
+     * Bounded; every executor is shut down even if an earlier step throws or the wait is interrupted.
+     * Marks the generation closed first, so late pipeline / live callbacks and a running bake publish nothing.
+     */
     override fun close() {
-        extensions.detach(onMarkerSets)
-        try {
-            http?.close()
-        } finally {
-            http = null
-            packWatch.shutdown()
-            try {
-                pipeline.close()
-            } finally {
+        closed = true
+        ShutdownSteps.run(listOf(
+            ShutdownSteps.Step("detach") { extensions.detach(onMarkerSets) },
+            ShutdownSteps.Step("stop refresh") { packWatch.shutdown() },
+            ShutdownSteps.Step("HTTP") { try { http?.close() } finally { http = null } },
+            ShutdownSteps.Step("pipeline") { pipeline.close() },
+            ShutdownSteps.Step("refresh drain") {
                 try {
                     if (!packWatch.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas resources: a refresh is still running at shutdown")
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                 }
-            }
-        }
+            },
+            ShutdownSteps.Step("bake") {
+                if (!resources.close()) warn("YuiAtlas resources: a bake is still running at shutdown; its result is discarded")
+            },
+        ))?.let { throw it }
     }
 
     private companion object {

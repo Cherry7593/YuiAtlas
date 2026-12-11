@@ -53,7 +53,7 @@ class ChunkSnapshotAdapter(
 
     fun capture(worldId: String, chunkX: Int, chunkZ: Int): CompletableFuture<ChunkData?> {
         if (closed) return CompletableFuture.failedFuture(CaptureClosedException())
-        if (!plugin.isEnabled) return CompletableFuture.completedFuture(null)
+        if (!plugin.isEnabled) return CompletableFuture.failedFuture(CaptureClosedException())
         val world = resolveWorld(worldId) ?: return CompletableFuture.completedFuture(null)
         val result = CompletableFuture<ChunkData?>()
         val snapshot = CompletableFuture<(() -> ChunkData)?>()
@@ -69,7 +69,8 @@ class ChunkSnapshotAdapter(
         try {
             plugin.server.regionScheduler.execute(plugin, world, chunkX, chunkZ) {
                 try {
-                    if (closed || !world.isChunkLoaded(chunkX, chunkZ)) snapshot.complete(null)
+                    if (snapshot.isDone) return@execute // do not capture the adapter in a stalled region task
+                    if (!world.isChunkLoaded(chunkX, chunkZ)) snapshot.complete(null)
                     else {
                         val snap = world.getChunkAt(chunkX, chunkZ).getChunkSnapshot(false, true, false)
                         val minY = world.minHeight; val maxY = world.maxHeight; val sky = world.hasSkyLight()
@@ -80,8 +81,8 @@ class ChunkSnapshotAdapter(
                 }
             }
         } catch (e: Throwable) {
-            // Plugin disabled or scheduler shutting down: behave like an unloaded chunk.
-            result.complete(null)
+            // Scheduler failure is not evidence that disk is up to date.
+            result.completeExceptionally(e)
             return result
         }
         // This callback runs on whichever thread completed the snapshot (region thread, timeout thread);
@@ -103,7 +104,7 @@ class ChunkSnapshotAdapter(
         try {
             executor.execute {
                 try {
-                    action()
+                    if (!result.isDone) action()
                 } catch (t: Throwable) {
                     result.completeExceptionally(t)
                 }
@@ -119,13 +120,21 @@ class ChunkSnapshotAdapter(
      */
     override fun close() {
         closed = true
-        for (f in pending.toList()) f.completeExceptionally(CaptureClosedException())
+        for (f in pending.toTypedArray()) f.completeExceptionally(CaptureClosedException())
         executor.shutdown()
+        var interrupted = false
         try {
-            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) executor.shutdownNow()
-        } catch (e: InterruptedException) {
-            executor.shutdownNow()
-            Thread.currentThread().interrupt()
+            if (executor.awaitTermination(10, TimeUnit.SECONDS)) return
+        } catch (_: InterruptedException) {
+            interrupted = true
+        }
+        executor.shutdownNow()
+        try {
+            executor.awaitTermination(2, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            interrupted = true
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
@@ -152,6 +161,7 @@ internal object SnapshotConverter {
         val sections = ArrayList<ChunkSection>(maxSection - minSection + 1)
         val values = IntArray(ChunkSection.BLOCKS)
         for (sy in minSection..maxSection) {
+            if (Thread.currentThread().isInterrupted) throw CaptureClosedException()
             val baseY = sy shl 4
             val palette: List<String>
             val indices: PackedIndices?

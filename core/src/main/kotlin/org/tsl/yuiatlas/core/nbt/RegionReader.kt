@@ -60,10 +60,12 @@ class RegionReader(
         return out
     }
 
+    private fun openRegion(): FileChannel = FileChannel.open(path, StandardOpenOption.READ).also { opens.incrementAndGet() }
+
     /** Streams chunks one at a time without retaining them. */
     fun forEachChunk(action: (ChunkData) -> Unit) {
         errorList.clear()
-        FileChannel.open(path, StandardOpenOption.READ).use { ch ->
+        openRegion().use { ch ->
             val header = readHeader(ch) ?: return
             for (i in 0 until 1024) {
                 val lx = i and 31
@@ -83,12 +85,61 @@ class RegionReader(
     }
 
     /**
+     * Outcome of [readSelected]. Keys are region-local `(lx, lz)` slots. [failures] holds unreadable slots
+     * (`"<ExceptionName>: <message>"`); [headerProblem] is set when the whole file is unusable (shorter than
+     * the location table), in which case every requested slot is unreadable. Absent slots, empty slots and
+     * skipped proto-chunks appear nowhere.
+     */
+    class SelectedRead(
+        val chunks: Map<Pair<Int, Int>, ChunkData>,
+        val failures: Map<Pair<Int, Int>, String>,
+        val headerProblem: String?,
+    )
+
+    private val opens = java.util.concurrent.atomic.AtomicInteger()
+    private val tableReads = java.util.concurrent.atomic.AtomicInteger()
+
+    /** Number of times this reader opened the region file (diagnostics / tests). */
+    val openCount: Int get() = opens.get()
+
+    /** Number of 4 KiB location-table reads performed by this reader (diagnostics / tests). */
+    val locationTableReads: Int get() = tableReads.get()
+
+    /**
+     * Reads the given region-local slots through a single file handle and a single 4 KiB location-table read.
+     * A failure in one slot is isolated to that slot; missing files throw [IOException] on open, a file
+     * shorter than the header is reported via [SelectedRead.headerProblem]. Slot corrections and other
+     * messages are also appended to [errors].
+     */
+    fun readSelected(slots: Collection<Pair<Int, Int>>): SelectedRead {
+        for ((lx, lz) in slots) require(lx in 0..31 && lz in 0..31) { "local chunk coordinates must be 0..31" }
+        errorList.clear()
+        val chunks = LinkedHashMap<Pair<Int, Int>, ChunkData>()
+        val failures = LinkedHashMap<Pair<Int, Int>, String>()
+        if (slots.isEmpty()) return SelectedRead(chunks, failures, null)
+        openRegion().use { ch ->
+            val header = readHeader(ch) ?: return SelectedRead(chunks, failures, errorList.firstOrNull())
+            for (slot in LinkedHashSet(slots)) {
+                val (lx, lz) = slot
+                try {
+                    readEntry(ch, header, lx, lz)?.let { toChunk(it, lx, lz) }?.let { chunks[slot] = it }
+                } catch (e: Exception) {
+                    val msg = "${e.javaClass.simpleName}: ${e.message}"
+                    failures[slot] = msg
+                    errorList += "chunk ($lx,$lz): $msg"
+                }
+            }
+        }
+        return SelectedRead(chunks, failures, null)
+    }
+
+    /**
      * Reads one chunk by region-local coordinates (0..31). Returns `null` when absent or skipped as
      * incomplete; throws [RegionFormatException] / [NbtException] for corrupt data.
      */
     fun readChunk(localX: Int, localZ: Int): ChunkData? {
         require(localX in 0..31 && localZ in 0..31) { "local chunk coordinates must be 0..31" }
-        return FileChannel.open(path, StandardOpenOption.READ).use { ch ->
+        return openRegion().use { ch ->
             val header = readHeader(ch) ?: return null
             readEntry(ch, header, localX, localZ)?.let { toChunk(it, localX, localZ) }
         }
@@ -97,7 +148,7 @@ class RegionReader(
     /** Raw chunk NBT (for diagnostics). */
     fun readChunkNbt(localX: Int, localZ: Int): NbtCompound? {
         require(localX in 0..31 && localZ in 0..31) { "local chunk coordinates must be 0..31" }
-        return FileChannel.open(path, StandardOpenOption.READ).use { ch ->
+        return openRegion().use { ch ->
             val header = readHeader(ch) ?: return null
             readEntry(ch, header, localX, localZ)
         }
@@ -122,6 +173,7 @@ class RegionReader(
             return null
         }
         val buf = ByteBuffer.allocate(SECTOR)
+        tableReads.incrementAndGet()
         readFully(ch, buf, 0)
         buf.flip()
         return IntArray(1024) { buf.getInt() }

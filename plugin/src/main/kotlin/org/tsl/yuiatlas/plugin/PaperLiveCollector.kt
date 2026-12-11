@@ -8,6 +8,7 @@ import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
 import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.potion.PotionEffectType
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -23,31 +24,49 @@ import java.util.concurrent.atomic.AtomicBoolean
  * another thread or on network IO. Each round is bound to the generation that started it; results are
  * dropped when that generation is no longer active, so a reload never leaks old positions into the new
  * generation. Positions therefore lag at most one interval (plus region lag).
+ *
+ * Rounds are keyed by the generation *number*, not the generation itself, and the one-shot entity-scheduler
+ * callbacks capture only the round, the player and a tiny [CaptureSpec]: a task held back by a lagging or
+ * unloading region never pins a closed runtime (stores, HTTP server) across a reload.
  */
 class PaperLiveCollector(
     private val plugin: YuiAtlasPlugin,
     private val host: PaperRuntimeHost,
 ) : Listener {
-    private val rounds = LiveRounds<ActiveAtlas>()
+    private val rounds = LiveRounds<Long>()
+    private val owner = WeakReference(this)
 
     @Volatile
     private var task: ScheduledTask? = null
 
+    @Volatile
+    private var running = false
+
     // Only touched on the global region thread.
     private var ticks = 0L
 
+    /** What a player's own thread needs to build its [LivePlayer]; deliberately free of runtime references. */
+    private class CaptureSpec(val idByUuid: Map<UUID, String>, val live: LiveSettings)
+
     fun start() {
         task?.cancel()
+        running = true
         task = plugin.server.globalRegionScheduler.runAtFixedRate(plugin, { tick() }, 20L, 1L)
     }
 
+    /** Idempotent; after it no round is started or published (late async publications are dropped). */
     fun stop() {
-        task?.cancel()
-        task = null
-        rounds.reset()
+        running = false
+        try {
+            task?.cancel()
+        } finally {
+            task = null
+            rounds.reset()
+        }
     }
 
     private fun tick() {
+        if (!running) return
         val active = host.active ?: return
         val live = active.config.live
         if (++ticks < live.intervalTicks) return
@@ -59,30 +78,40 @@ class PaperLiveCollector(
         }
         val online = server.onlinePlayers.toList()
         val staleAfter = TimeUnit.MILLISECONDS.toNanos(maxOf(MIN_STALE_MS, live.playerUpdateIntervalMs * 4))
-        val begun = rounds.begin(active, worldStates, online.map { it.uniqueId }, System.nanoTime(), staleAfter)
+        val begun = rounds.begin(active.generation, worldStates, online.map { it.uniqueId }, System.nanoTime(), staleAfter)
         begun.expired?.let(::publishAsync)
         val round = begun.round ?: return // previous round still waiting for lagging regions
 
-        for (player in online) {
-            val uuid = player.uniqueId
-            val scheduled = try {
-                player.scheduler.execute(
-                    plugin,
-                    { if (round.report(uuid, capture(player, active, live))) publishAsync(round) },
-                    { if (round.report(uuid, null)) publishAsync(round) }, // retired: quit / removed
-                    1L,
-                )
-            } catch (t: Throwable) {
-                false
-            }
-            if (!scheduled && round.report(uuid, null)) publishAsync(round)
-        }
+        val spec = CaptureSpec(active.worlds.idByUuid, live)
+        for (player in online) schedule(player, round, spec)
         if (round.seal()) publishAsync(round)
     }
 
+    /** Separate function so the one-shot callbacks cannot capture anything of [tick]'s scope (generation, player list). */
+    private fun schedule(player: Player, round: LiveRounds.Round<Long>, spec: CaptureSpec) {
+        val uuid = player.uniqueId
+        val collector = owner
+        val scheduled = try {
+            player.scheduler.execute(
+                plugin,
+                {
+                    val target = collector.get()
+                    if (target != null && target.running && !round.isFinished &&
+                        round.report(uuid, target.capture(player, spec))) target.publishAsync(round)
+                },
+                { if (round.report(uuid, null)) collector.get()?.publishAsync(round) }, // retired: quit / removed
+                1L,
+            )
+        } catch (t: Throwable) {
+            false
+        }
+        if (!scheduled && round.report(uuid, null)) publishAsync(round)
+    }
+
     /** Runs on the player's own thread. `null` = not shown (unmapped world, hidden, or failed). */
-    private fun capture(player: Player, active: ActiveAtlas, live: LiveSettings): LivePlayer? = try {
-        val id = active.worlds.id(player.world)
+    private fun capture(player: Player, spec: CaptureSpec): LivePlayer? = try {
+        val live = spec.live
+        val id = spec.idByUuid[player.world.uid]
         if (id == null || hidden(player, live)) null
         else {
             val loc = player.location
@@ -111,7 +140,8 @@ class PaperLiveCollector(
         )
     }
 
-    private fun publishAsync(round: LiveRounds.Round<ActiveAtlas>) {
+    private fun publishAsync(round: LiveRounds.Round<Long>) {
+        if (!running) return
         try {
             plugin.server.asyncScheduler.runNow(plugin) { rounds.publish(round, ::applyToRuntime) }
         } catch (t: Throwable) {
@@ -120,15 +150,16 @@ class PaperLiveCollector(
     }
 
     /** Called under the [LiveRounds] lock, so publications reach the runtime in round order. */
-    private fun applyToRuntime(gen: ActiveAtlas, worlds: List<LiveWorldState>, players: List<LivePlayer>) {
-        if (host.active !== gen) return
-        val runtime = gen.runtime
+    private fun applyToRuntime(gen: Long, worlds: List<LiveWorldState>, players: List<LivePlayer>) {
+        if (!running) return
+        val runtime = host.active?.takeIf { it.generation == gen }?.runtime ?: return
         for (w in worlds) runtime.updateWorld(w.id, w.time, w.raining, w.thundering)
         runtime.updatePlayers(players)
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onQuit(e: PlayerQuitEvent) {
+        if (!running) return
         val uuid = e.player.uniqueId
         try {
             plugin.server.asyncScheduler.runNow(plugin) { rounds.quit(uuid, ::applyToRuntime) }
@@ -163,6 +194,8 @@ internal object LiveVisibility {
  *   `staleAfterNanos` (the stale round is then published with what it has).
  * - Players that quit while a round was in flight are removed from that round's result and from the
  *   last published list.
+ * - Generations are compared with `==` (a generation number is a fine key); after [reset] no round begun
+ *   before it is ever published.
  */
 internal class LiveRounds<G : Any> {
     class Begin<G : Any>(val round: Round<G>?, val expired: Round<G>?)
@@ -213,7 +246,7 @@ internal class LiveRounds<G : Any> {
             val current = inFlight
             var expired: Round<G>? = null
             if (current != null && !current.isFinished) {
-                if (current.gen === gen && now - current.startedAt < staleAfterNanos) return Begin(null, null)
+                if (current.gen == gen && now - current.startedAt < staleAfterNanos) return Begin(null, null)
                 if (current.abandon()) expired = current
             }
             val round = Round(++seq, gen, worlds, participants, now)
@@ -251,6 +284,7 @@ internal class LiveRounds<G : Any> {
     fun reset() = synchronized(lock) {
         inFlight?.abandon()
         inFlight = null
+        lastPublished = seq // late publications of rounds begun before the reset are dropped
         shown = null
         departed.clear()
     }

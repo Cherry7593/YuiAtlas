@@ -104,6 +104,41 @@ class HttpCacheTest {
         assertEquals("ok", c.getOrBuild("s", "e", { _: String -> 1L }) { "ok" }, "failure is not cached")
     }
 
+    @Test fun `clear is terminal and an inflight build never backfills`() {
+        val c = HttpCache(budget = 1 shl 20)
+        c.put("warm", "e", "W", 10)
+        val entered = CountDownLatch(1)
+        val go = CountDownLatch(1)
+        val result = AtomicReference<Any>()
+        val builder = Thread {
+            result.set(runCatching {
+                c.getOrBuild("s", "e", { _: String -> 1L }) {
+                    entered.countDown()
+                    go.await()
+                    "late"
+                }
+            }.getOrElse { it })
+        }.apply { start() }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        c.clear() // 服务器关闭：构建仍在进行
+        assertTrue(c.isClosed)
+        assertEquals(0, c.size)
+        go.countDown()
+        builder.join(5_000)
+        assertEquals("late", result.get(), "the caller still gets its value")
+        assertEquals(0, c.size, "inflight build completed after clear must not backfill")
+        assertEquals(0L, c.weight)
+        assertNull(c.get<String>("s", "e"))
+
+        c.put("x", "e", "X", 1)
+        assertEquals(0, c.size, "put after clear is ignored")
+        val builds = AtomicInteger()
+        repeat(3) { assertEquals("v", c.getOrBuild("y", "e", { _: String -> 1L }) { builds.incrementAndGet(); "v" }) }
+        assertEquals(3, builds.get(), "closed cache builds but never caches")
+        assertEquals(0, c.size)
+        assertEquals(0L, c.weight)
+    }
+
     @Test fun `reentrant build of the same key does not deadlock`() {
         val c = HttpCache(budget = 1 shl 20)
         val pool = Executors.newSingleThreadExecutor()

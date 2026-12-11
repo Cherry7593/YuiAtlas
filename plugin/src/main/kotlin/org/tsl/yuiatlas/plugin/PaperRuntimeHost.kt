@@ -1,5 +1,6 @@
 package org.tsl.yuiatlas.plugin
 
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -16,28 +17,34 @@ class ActiveAtlas(
     val worlds: PaperWorldSet,
     val capture: ChunkSnapshotAdapter,
 ) {
-    /**
-     * Closes the runtime (HTTP port, pipeline, stores) and the chunk capture.
-     *
-     * On a reload ([shuttingDown] = `false`) region threads keep ticking, so the pipeline may finish its
-     * last flush with live snapshots before capture closes. On plugin shutdown region threads may never
-     * run the snapshot tasks again, so capture closes first and fails pending captures immediately
-     * (the pipeline then falls back to region files) instead of waiting for the capture timeout.
-     */
-    fun close(shuttingDown: Boolean = false) {
-        if (shuttingDown) {
-            try {
-                capture.close()
-            } finally {
-                runtime.close()
-            }
-        } else {
-            try {
-                runtime.close()
-            } finally {
-                capture.close()
-            }
-        }
+    /** A delayed region task must not hold up either a reload or a disable. */
+    fun close() {
+        ShutdownSteps.run(listOf(
+            ShutdownSteps.Step("capture") { capture.close() },
+            ShutdownSteps.Step("runtime") { runtime.close() },
+        ))?.let { throw it }
+    }
+}
+
+/** A generation was cancelled (shutdown began or it was retired) while it was still being built or published. */
+internal class GenerationCancelledException(message: String) : CancellationException(message)
+
+/**
+ * Cancellation token of one generation. Cancelled when [GenerationLifecycle] begins shutting down or retires
+ * the generation; long build / bake stages poll it so nothing is bound, published or written afterwards.
+ */
+class GenerationToken internal constructor() {
+    @Volatile
+    var isCancelled: Boolean = false
+        private set
+
+    internal fun cancel() {
+        isCancelled = true
+    }
+
+    /** Throws [GenerationCancelledException] once cancelled; call it before every stage with side effects. */
+    fun check(stage: String) {
+        if (isCancelled) throw GenerationCancelledException("YuiAtlas generation cancelled before $stage")
     }
 }
 
@@ -46,6 +53,9 @@ class ActiveAtlas(
  * Bukkit-free so the handover rules are unit-tested.
  *
  * Rules:
+ * - Every generation gets a [GenerationToken]; it is cancelled when shutdown begins ([beginShutdown] /
+ *   [shutdown]) or when the generation is retired, so a build in progress stops at its next checkpoint and a
+ *   cancelled build ([GenerationCancelledException]) completes with `null` instead of failing.
  * - [replace] closes the current generation before building the next, all on the lifecycle thread,
  *   so two generations never hold the port or the stores at the same time.
  * - [shutdown] and publishing are mutually exclusive (one lock): after [shutdown] nothing is published
@@ -66,34 +76,65 @@ internal class GenerationLifecycle<T : Any>(
     private var closed = false
 
     @Volatile
-    var active: T? = null
-        private set
+    private var slot: T? = null
+
+    /** Token of the generation being built or active; guarded by [lock]. */
+    private var token: GenerationToken? = null
+    private var requested = 0L
+    // Unlike lock, this gate can be held across IO. Cancellation never waits for it.
+    private val handover = Any()
+
+    /** The published generation; `null` once shutdown has begun (even before the old one is closed). */
+    val active: T? get() = if (closed) null else slot
 
     val isShutdown: Boolean get() = closed
 
     /**
      * Retires the current generation, then [build]s and publishes the next one and calls [published]
-     * with it. Completes with `null` (nothing published) when [shutdown] won the race.
+     * with it. Completes with `null` (nothing published) when shutdown won the race or [build] observed
+     * its cancelled token.
      */
-    fun replace(build: () -> T, published: (T) -> Unit = {}): CompletableFuture<T?> {
+    fun replace(build: (GenerationToken) -> T, published: (T) -> Unit = {}): CompletableFuture<T?> = synchronized(lock) {
         if (closed) return CompletableFuture.completedFuture(null)
-        return submit {
-            if (closed) return@submit null
-            retire()
-            if (closed) return@submit null
-            val next = build()
-            val ok = synchronized(lock) {
-                if (closed) false else {
-                    active = next
-                    true
+        if (slot == null) token?.cancel() // supersede an unpublished build immediately
+        val request = ++requested
+        submit {
+            synchronized(lock) { if (closed || requested != request) return@submit null }
+            synchronized(handover) { retire() }
+            val current = synchronized(lock) {
+                if (closed || requested != request) null else GenerationToken().also { token = it }
+            } ?: return@submit null
+            val next = try {
+                build(current)
+            } catch (e: GenerationCancelledException) {
+                return@submit null // build cleaned up after itself
+            }
+            synchronized(handover) {
+                val ok = synchronized(lock) {
+                    if (closed || current.isCancelled) false else {
+                        slot = next
+                        true
+                    }
                 }
+                if (!ok) {
+                    closeGeneration(next, closed)
+                    return@submit null
+                }
+                if (!current.isCancelled) published(next)
+                next
             }
-            if (!ok) {
-                closeGeneration(next, true)
-                return@submit null
-            }
-            published(next)
-            next
+        }
+    }
+
+    /**
+     * First step of a plugin disable: stops publishing and cancels the generation token right away, so a
+     * build in progress stops at its next checkpoint and readers see no active generation. [shutdown]
+     * still has to be called to close the generation and stop the lifecycle thread.
+     */
+    fun beginShutdown() {
+        synchronized(lock) {
+            closed = true
+            token?.cancel()
         }
     }
 
@@ -101,7 +142,7 @@ internal class GenerationLifecycle<T : Any>(
      * Runs [action] on the lifecycle thread with the generation that is active *there and then*
      * (`null` when none is running or after [shutdown]).
      */
-    fun <R> withActive(action: (T?) -> R): CompletableFuture<R> = submit { action(if (closed) null else active) }
+    fun <R> withActive(action: (T?) -> R): CompletableFuture<R> = submit { synchronized(handover) { action(active) } }
 
     /**
      * Stops publishing, closes the active generation on the calling thread and waits up to
@@ -109,30 +150,26 @@ internal class GenerationLifecycle<T : Any>(
      * built). Returns `false` when the lifecycle thread did not finish in time.
      */
     fun shutdown(awaitSeconds: Long = 30): Boolean {
-        val old = synchronized(lock) {
-            closed = true
-            active.also { active = null }
-        }
-        try {
-            old?.let { closeGeneration(it, true) }
-        } finally {
-            executor.shutdown()
-        }
+        beginShutdown()
+        executor.shutdown()
+        // Do not hand off the files while a command or detached writer is still committing.
+        // Builds run outside this gate, observe cancellation, and have a bounded drain below.
+        synchronized(handover) { retire() }
         return try {
-            if (executor.awaitTermination(awaitSeconds, TimeUnit.SECONDS)) true
-            else {
-                executor.shutdownNow()
-                executor.awaitTermination(5, TimeUnit.SECONDS)
-            }
+            // Never interrupt lifecycle IO or silently drop queued command futures.
+            executor.awaitTermination(awaitSeconds, TimeUnit.SECONDS)
         } catch (e: InterruptedException) {
-            executor.shutdownNow()
             Thread.currentThread().interrupt()
             false
         }
     }
 
     private fun retire() {
-        val old = synchronized(lock) { active.also { active = null } } ?: return
+        val old = synchronized(lock) {
+            token?.cancel()
+            token = null
+            slot.also { slot = null }
+        } ?: return
         closeGeneration(old, closed)
     }
 
@@ -159,9 +196,14 @@ internal class GenerationLifecycle<T : Any>(
  * overlap: the previous instance is fully closed (port released, stores flushed) before the next one
  * is built. All construction and startup IO happens on that thread.
  */
-class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extensions: AtlasExtensions) {
+class PaperRuntimeHost(
+    private val plugin: YuiAtlasPlugin,
+    private val extensions: AtlasExtensions,
+    private var firstPublication: (() -> Unit)? = null,
+) {
     private val generations = AtomicLong()
-    private val lifecycle = GenerationLifecycle<ActiveAtlas>("YuiAtlas-Lifecycle", ::closeGeneration)
+    private val bakeGate = BakedResourceManager.CacheDir()
+    private val lifecycle = GenerationLifecycle<ActiveAtlas>("YuiAtlas-Lifecycle") { old, _ -> closeGeneration(old) }
 
     /** The published generation; a racy snapshot for read-only callers (listeners, tab completion). */
     val active: ActiveAtlas? get() = lifecycle.active
@@ -180,7 +222,7 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extension
     fun start(serverStart: Boolean = false): CompletableFuture<ActiveAtlas?> {
         if (lifecycle.isShutdown) return CompletableFuture.completedFuture(null)
         val infos = plugin.server.worlds.map(PaperWorldInfo::of)
-        return lifecycle.replace(build = { build(infos) }, published = { announce(it, serverStart) })
+        return lifecycle.replace(build = { token -> build(infos, token) }, published = { announce(it, serverStart) })
     }
 
     /**
@@ -190,7 +232,12 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extension
      */
     fun <R> withActive(action: (ActiveAtlas?) -> R): CompletableFuture<R> = lifecycle.withActive(action)
 
-    private fun build(infos: List<PaperWorldInfo>): ActiveAtlas {
+    /**
+     * Builds one generation on the lifecycle thread. [token] is polled before every stage with side effects
+     * (config files, store directories, capture pool, runtime / stores, resource bake, HTTP bind, publish), so
+     * a disable or reload that begins meanwhile stops the build and releases whatever it already opened.
+     */
+    private fun build(infos: List<PaperWorldInfo>, token: GenerationToken): ActiveAtlas {
         val gen = generations.incrementAndGet()
         val log = plugin.logger
         val warn: (String) -> Unit = { log.warning(it) }
@@ -199,12 +246,15 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extension
         var capture: ChunkSnapshotAdapter? = null
         var runtime: AtlasRuntime? = null
         try {
+            token.check("loading config")
             plugin.saveDefaultConfig()
             plugin.reloadConfig()
             val config = AtlasConfig.parse(plugin.config, data, warn)
-            val worlds = PaperWorldSet.build(infos, config, data, warn)
+            token.check("opening world stores")
+            val worlds = PaperWorldSet.build(infos, config, data, warn, token)
             if (worlds.worlds.isEmpty()) log.warning("没有启用任何世界，地图将为空")
 
+            token.check("starting chunk capture")
             val adapter = ChunkSnapshotAdapter(plugin, config.render.workerThreads, resolveWorld = { id ->
                 worlds.uuidById[id]?.let { plugin.server.getWorld(it) }
             })
@@ -222,13 +272,20 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extension
                 packs = config.resources.resourcePacks,
                 warn = warn,
                 extensions = extensions,
+                bakeGate = bakeGate,
+                cancelled = token::isCancelled,
             )
             val web = config.web
             runtime.start(web.bind, web.port, web.corsOrigins, web.apiToken, web.staticOverrideDir, web.enabled)
+            token.check("publishing")
             return ActiveAtlas(gen, runtime, config, worlds, adapter)
         } catch (t: Throwable) {
-            lastError = t.message ?: t.javaClass.simpleName
-            log.log(Level.SEVERE, "YuiAtlas failed to start", t)
+            if (t is GenerationCancelledException) {
+                log.info("YuiAtlas generation $gen was cancelled while starting (${t.message})")
+            } else {
+                lastError = t.message ?: t.javaClass.simpleName
+                log.log(Level.SEVERE, "YuiAtlas failed to start", t)
+            }
             val shuttingDown = lifecycle.isShutdown
             if (shuttingDown) closeQuietly(t) { capture?.close() }
             closeQuietly(t) { runtime?.close() }
@@ -240,6 +297,8 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extension
     /** Runs on the lifecycle thread right after [next] was published. */
     private fun announce(next: ActiveAtlas, serverStart: Boolean) {
         lastError = null
+        firstPublication?.invoke()
+        firstPublication = null
         val log = plugin.logger
         val keys = next.worlds.worlds.keys
         if (serverStart && next.config.render.initialScanOnStart) {
@@ -253,9 +312,9 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extension
         else log.info("YuiAtlas started without web server, worlds: $keys")
     }
 
-    private fun closeGeneration(old: ActiveAtlas, shuttingDown: Boolean) {
+    private fun closeGeneration(old: ActiveAtlas) {
         try {
-            old.close(shuttingDown)
+            old.close()
         } catch (t: Throwable) {
             plugin.logger.log(Level.WARNING, "YuiAtlas failed to stop runtime generation ${old.generation}", t)
         }
@@ -268,6 +327,12 @@ class PaperRuntimeHost(private val plugin: YuiAtlasPlugin, private val extension
             primary.addSuppressed(c)
         }
     }
+
+    /**
+     * First step of onDisable: no generation is published or visible any more and a build in progress
+     * stops at its next checkpoint. Cheap and non-blocking; [shutdown] does the closing.
+     */
+    fun beginShutdown() = lifecycle.beginShutdown()
 
     /**
      * Called from onDisable: stops publishing, closes the current generation and waits for pending

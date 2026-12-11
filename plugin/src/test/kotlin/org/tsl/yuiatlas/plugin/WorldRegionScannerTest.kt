@@ -132,6 +132,55 @@ class WorldRegionScannerTest {
         assertTrue(blocks(d).any { it.state == GOLD && it.x / 16 == 1 })
     }
 
+    @Test fun `halo and disk fallback open each region file once with one location table read`() {
+        val dir = root.resolve("region")
+        val halo = (-1..32).flatMap { x -> (-1..32).map { z -> x to z } }
+            .filter { (x, z) -> x !in 0..31 || z !in 0..31 }
+        assertEquals(132, halo.size)
+        writeFlat(dir, inner8 + halo)
+        val readers = ArrayList<org.tsl.yuiatlas.core.nbt.RegionReader>()
+        val s = WorldRegionScanner(root, ExtractConfig(Dimension.OVERWORLD)) { p, o, pool ->
+            org.tsl.yuiatlas.core.nbt.RegionReader(p, o, pool).also { readers += it }
+        }
+        val r = s.scanRegion(0, 0)
+        assertTrue(r.errors.isEmpty(), r.errors.joinToString())
+        val haloReaders = readers.filter { it.path.fileName.toString() != "r.0.0.mca" }
+        assertEquals(8, haloReaders.size)
+        for (h in haloReaders) {
+            assertEquals(1, h.openCount, h.path.toString())
+            assertEquals(1, h.locationTableReads, h.path.toString())
+        }
+        assertEquals(haloReaders.map { it.path }.toSet().size, haloReaders.size, "one reader per halo file")
+
+        readers.clear()
+        val failed = HashSet<Pair<Int, Int>>()
+        assertNotNull(s.extractSuperChunk(1, 1, errors = ArrayList(), failed = failed))
+        assertTrue(failed.isEmpty())
+        assertEquals(1, readers.size, "36-chunk ring lives in a single region file")
+        assertEquals(1, readers.single().openCount)
+        assertEquals(1, readers.single().locationTableReads)
+    }
+
+    @Test fun `one corrupt chunk does not poison its neighbours in the same file`() {
+        val dir = root.resolve("region")
+        writeRegion(dir, 0, 0, mapOf(
+            (0 to 0) to chunkNbt(0, 0),
+            (1 to 0) to ByteArray(0), // zero-length payload
+            (2 to 0) to chunkNbt(2, 0),
+        ))
+        val errors = ArrayList<String>()
+        val failed = HashSet<Pair<Int, Int>>()
+        val s = scanner(root)
+        assertNull(s.extractSuperChunk(0, 0, errors = errors, failed = failed))
+        assertEquals(setOf(1 to 0), failed)
+        assertEquals(1, errors.size, errors.joinToString())
+        assertNotNull(s.readChunk(0, 0))
+        assertNotNull(s.readChunk(2, 0))
+        val single = ArrayList<String>()
+        assertNull(s.readChunk(1, 0, single))
+        assertEquals(1, single.size)
+    }
+
     @Test fun `truncated region files are unreadable, not absent`() {
         val dir = root.resolve("region")
         writeFlat(dir, (0..3).flatMap { x -> (0..3).map { z -> x to z } })

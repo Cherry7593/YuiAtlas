@@ -192,10 +192,12 @@ class AtlasServiceTest {
         val store = openedStore
         val localBefore = store.read { it.readDirectory() }
         assertTrue(localBefore.isNotEmpty())
-        store.putAll(
-            listOf(store.readSuperChunk(localBefore.first().key.scX, localBefore.first().key.scZ)!!),
-            9,
-        )
+        val key = localBefore.first().key
+        val chunk = assertNotNull(store.readSuperChunk(key.scX, key.scZ))
+        store.putAll(listOf(chunk), 9)
+        assertEquals(etag, http.exchange("HEAD", path).header("etag"), "unchanged frames keep their validators")
+        chunk.lods.first().heights[0]++
+        store.putAll(listOf(chunk), 10)
         val afterWrite = http.exchange("HEAD", path).header("etag")
         assertTrue(afterWrite != etag)
         assertTrue(rt.pipeline.compactBlocking(worldId))

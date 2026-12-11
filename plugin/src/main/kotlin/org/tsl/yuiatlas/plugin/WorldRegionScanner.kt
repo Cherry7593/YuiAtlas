@@ -33,6 +33,7 @@ class WorldRegionScanner(
     private val folder: Path,
     val config: ExtractConfig,
     private val readOptions: RegionReadOptions = RegionReadOptions(),
+    private val readerFactory: ((Path, RegionReadOptions, StringPool) -> RegionReader)? = null,
 ) {
     private val extractor = SurfaceExtractor(config)
     private val pool = StringPool()
@@ -171,28 +172,30 @@ class WorldRegionScanner(
         for ((region, group) in positions.groupBy { (it.first shr 5) to (it.second shr 5) }) {
             val file = regionFile(region.first, region.second) ?: continue
             val reader = reader(file)
-            for ((cx, cz) in group) {
-                val before = reader.errors.size
-                val chunk = try {
-                    reader.readChunk(cx and 31, cz and 31)
-                } catch (e: Exception) {
+            // One file handle and one location-table read per region file, however many chunks are wanted.
+            val result = try {
+                reader.readSelected(group.map { (it.first and 31) to (it.second and 31) })
+            } catch (e: Exception) {
+                for ((cx, cz) in group) {
                     errors += "chunk ($cx,$cz): ${e.javaClass.simpleName}: ${e.message}"
                     failed?.add(cx to cz)
-                    continue
                 }
-                // readChunk reports some problems (e.g. a truncated region header) without throwing.
-                val problems = reader.errors.drop(before).filterNot { isCorrection(it) }
-                if (problems.isNotEmpty()) {
-                    problems.forEach { errors += "chunk ($cx,$cz): $it" }
+                continue
+            }
+            for ((cx, cz) in group) {
+                val slot = (cx and 31) to (cz and 31)
+                val problem = result.headerProblem ?: result.failures[slot]
+                if (problem != null) {
+                    errors += "chunk ($cx,$cz): $problem"
                     failed?.add(cx to cz)
                     continue
                 }
-                if (chunk != null) into[cx to cz] = chunk
+                result.chunks[slot]?.let { into[cx to cz] = it }
             }
         }
     }
 
-    private fun reader(file: Path) = RegionReader(file, readOptions, pool)
+    private fun reader(file: Path) = readerFactory?.invoke(file, readOptions, pool) ?: RegionReader(file, readOptions, pool)
 
     private fun regionFile(rx: Int, rz: Int): Path? =
         regionDirectory().resolve("r.$rx.$rz.mca").takeIf { Files.isRegularFile(it) }

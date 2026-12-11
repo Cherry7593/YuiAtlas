@@ -115,7 +115,7 @@ private fun zstdSingleFrameLength(bytes: ByteArray): Int {
     return pos
 }
 
-private fun unpack(bytes: ByteArray, size: Int): ByteArray {
+internal fun unpack(bytes: ByteArray, size: Int): ByteArray {
     val frameLen = zstdSingleFrameLength(bytes)
     require(frameLen == bytes.size) { "Expected one complete Zstd frame" }
     val declared = try {

@@ -147,4 +147,36 @@ class LiveRoundsTest {
         assertFalse(rounds.quit(alice, sink))
         assertTrue(out.isEmpty())
     }
+
+    @Test
+    fun `round begun before a reset is never published afterwards`() {
+        val rounds = LiveRounds<Gen>()
+        val gen = Gen("g")
+        val round = rounds.begin(gen, world, listOf(alice), 0, stale).round!!
+        rounds.reset() // collector stopped (plugin disabling) while the round was in flight
+        round.report(alice, player(alice)) // late entity-scheduler callback
+        round.seal()
+        assertFalse(rounds.publish(round, sink))
+        assertTrue(out.isEmpty())
+        assertFalse(rounds.quit(alice, sink))
+
+        // A round started after the reset publishes normally.
+        val next = rounds.begin(gen, world, emptyList(), 1, stale).round!!
+        assertTrue(next.seal())
+        assertTrue(rounds.publish(next, sink))
+        assertEquals(1, out.size)
+    }
+
+    @Test
+    fun `generation numbers are valid keys`() {
+        val rounds = LiveRounds<Long>()
+        val published = ArrayList<Long>()
+        // Outside the Long cache, so each call boxes a distinct object: equality, not identity, must match.
+        val first = rounds.begin(7_000L, world, listOf(alice), 0, stale).round!!
+        assertNull(rounds.begin(7_000L, world, listOf(alice), 1, stale).round, "same generation: round still in flight")
+        assertFalse(first.report(alice, player(alice))) // the starter's seal is still pending
+        assertTrue(first.seal())
+        assertTrue(rounds.publish(first) { g, _, _ -> published += g })
+        assertEquals(listOf(7_000L), published)
+    }
 }

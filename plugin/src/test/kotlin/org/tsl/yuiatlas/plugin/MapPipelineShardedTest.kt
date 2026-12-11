@@ -55,9 +55,9 @@ class MapPipelineShardedTest {
 
     private fun store(w: AtlasWorld) = w.store as ShardedVmapStore
 
-    /** Rewrites superchunk (0,0) straight through the store: pure garbage in shard (0,0). */
-    private fun addGarbage(w: AtlasWorld) {
-        val data = assertNotNull(w.store.readSuperChunk(0, 0))
+    private fun addGarbage(w: AtlasWorld, x: Int = 0) {
+        val data = assertNotNull(w.store.readSuperChunk(x, 0))
+        data.lods.first().heights[0]++
         w.store.putAll(listOf(data), 2)
     }
 
@@ -92,6 +92,7 @@ class MapPipelineShardedTest {
         val garbage = store(w).view().shards.getValue(0 to 0)
         assertTrue(garbage.fileSize > garbage.liveBytes)
 
+        addGarbage(w, 64)
         p.dirty("world", 64, 0) // dirties shard (1,0) only
         p.flushNow()
         assertEquals(1L, p.progress().worlds.single().compactions, "only the rewritten shard (1,0) is compacted")
@@ -104,13 +105,25 @@ class MapPipelineShardedTest {
         assertEquals(m.fileSize, m.liveBytes)
     }
 
+    @Test fun `compaction prioritizes dead bytes among eligible shards`() {
+        val w = world()
+        val p = pipeline(w)
+        p.dirty(w.id, 0, 0); p.dirty(w.id, 64, 0); p.flushNow()
+        addGarbage(w, 0)
+        repeat(3) { addGarbage(w, 64) }
+        val v = store(w).view()
+        val a = 0 to 0; val b = 1 to 0
+        assertTrue(v.shards.getValue(b).deadBytes > v.shards.getValue(a).deadBytes)
+        assertEquals(listOf(b, a), compactionOrder(v, listOf(a, b)))
+    }
+
     @Test fun `live auto compaction honours the per-shard cooldown`() {
         val w = world()
         val p = pipeline(w, ratio = 0.05, cooldown = 60_000)
-        repeat(3) { p.dirty("world", 0, 0); p.flushNow() }
+        repeat(3) { if (it > 0) addGarbage(w); p.dirty("world", 0, 0); p.flushNow() }
         assertEquals(1L, p.progress().worlds.single().compactions, "second and third flush are inside the cooldown")
         // another shard is not affected by shard (0,0)'s cooldown
-        repeat(2) { p.dirty("world", 64, 0); p.flushNow() }
+        repeat(2) { if (it > 0) addGarbage(w, 64); p.dirty("world", 64, 0); p.flushNow() }
         assertEquals(2L, p.progress().worlds.single().compactions)
     }
 
@@ -120,12 +133,11 @@ class MapPipelineShardedTest {
         val release = CountDownLatch(1)
         val puts = AtomicInteger()
         val finished = AtomicInteger()
-        override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>) {
+        override fun putAllChanges(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>): org.tsl.yuiatlas.core.vmap.VmapWriteResult {
             puts.incrementAndGet()
             entered.countDown()
             release.await()
-            inner.putAll(chunks, updatedAtSec, sourceStates)
-            finished.incrementAndGet()
+            return inner.putAllChanges(chunks, updatedAtSec, sourceStates).also { finished.incrementAndGet() }
         }
     }
 
@@ -145,6 +157,7 @@ class MapPipelineShardedTest {
         closer.join(500)
         assertTrue(closer.isAlive, "close returned while a store write was still running")
         assertEquals(0, gated.finished.get())
+        assertTrue(warnings.any { "ms for store writes: live world" in it }, warnings.joinToString())
 
         gated.release.countDown()
         closer.join(30_000)

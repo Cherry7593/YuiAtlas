@@ -32,12 +32,16 @@ data class ShardMeta(
     val fileSize: Long,
     /** Bytes a compacted copy would need: header + live frames + palette + index. */
     val liveBytes: Long,
-)
+) {
+    /** Garbage a compaction would reclaim: superseded frames, old palettes/indexes, unpublished tails. Never negative. */
+    val deadBytes: Long get() = maxOf(0L, fileSize - liveBytes)
+}
 
 /**
  * Immutable, atomically published state of a sharded world. Do not mutate [paletteFrame].
  *
- * [generation] grows by exactly 1 per publish (one `putAll` batch, a palette-only extension) and by 2 when the
+ * [generation] grows by exactly 1 per publish (one `putAll` batch that changed a frame or the palette, a palette-only
+ * extension; an unchanged batch publishes nothing) and by 2 when the
  * legacy compat layout is rebuilt (compaction, bloat), so a legacy client counting one publication per
  * `map_updated` event can never mistake a relayout for an append. After a restart it starts at twice the
  * generation sum derived from the files, which is never below any generation published before.
@@ -75,7 +79,9 @@ data class WorldView(
  * A shard snapshot may briefly be newer than [view]; callers compare its etag with [ShardMeta.etag] and retry.
  * Use one instance per directory and process (reload exclusion is the caller's job).
  */
-class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.OVERWORLD) : WorldMapStore {
+class ShardedVmapStore @JvmOverloads constructor(
+    dir: Path, override val dimension: Dimension = Dimension.OVERWORLD, checkOpening: () -> Unit = {},
+) : WorldMapStore {
     val dir: Path = dir.toAbsolutePath().normalize()
     private val palettePath: Path = this.dir.resolve(PALETTE_FILE)
 
@@ -98,7 +104,9 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
     internal val compat = CompatCache(dimension)
 
     init {
+        checkOpening()
         prepareShardDirectory(this.dir, dimension)
+        checkOpening()
         val found = scan()
         if (Files.notExists(palettePath)) {
             // Rebuilding the palette from shard files could renumber IDs other shards (and clients) depend on.
@@ -111,6 +119,7 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
         val entries = HashMap<Pair<Int, Int>, ShardEntry>()
         var derived = palette.palette.blockStates.size.toLong() + palette.palette.biomes.size
         for ((k, path) in found) {
+            checkOpening()
             val shard = Shard(keyX(k), keyZ(k), path, VmapStore.exclusive(path, dimension)).also { handles[k] = it }
             val e = describe(shard, palette.palette)
             entries[e.key] = e
@@ -145,6 +154,23 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
 
     /** Writes every shard of the batch, then publishes once (generation +1); see the class comment for failures. */
     override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>) {
+        putAllChanges(chunks, updatedAtSec, sourceStates)
+    }
+
+    /**
+     * Incremental [putAll]: each shard compares decompressed payloads ([VmapStore.putAllChanges]). A shard without a
+     * changed frame is neither committed nor re-described; a batch without any change and without new palette names
+     * publishes nothing (generation and etag stay). New names (also from [sourceStates]) still publish the palette, so
+     * `published && changed.isEmpty()` is possible. On failure the shards written before it (and the palette) are
+     * published and the error is rethrown, exactly like [putAll].
+     */
+    override fun putAllChanges(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>): VmapWriteResult =
+        putAllChanges(chunks, updatedAtSec, sourceStates) {}
+
+    /** Check cancellation only between independent commits, never during an append or fsync. */
+    fun putAllChanges(
+        chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>, checkpoint: () -> Unit,
+    ): VmapWriteResult {
         val groups = LinkedHashMap<Long, MutableList<SuperChunkData>>()
         val states = LinkedHashSet<String>(); val biomes = LinkedHashSet<String>()
         for (c in chunks) {
@@ -158,18 +184,28 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
             }
         }
         states.addAll(sourceStates)
+        checkpoint()
         val seed = paletteCovering(states, biomes).palette
         val done = ArrayList<ShardEntry>(groups.size)
+        val changed = LinkedHashSet<Pair<Int, Int>>(); val unchanged = LinkedHashSet<Pair<Int, Int>>()
         var failure: Throwable? = null
         for ((k, list) in groups) {
             try {
+                checkpoint()
                 val shard = handle(k)
-                shard.store.putAll(list, updatedAtSec, seed) // a new shard file is created + directory-synced by VmapStore
-                done += describe(shard, null)
+                val c = shard.store.putAll(list, updatedAtSec, seed) // a new shard file is created + directory-synced by VmapStore
+                changed += c.result.changed; unchanged += c.result.unchanged
+                // An untouched shard is re-described only if its file is ahead of the published view (e.g. an earlier
+                // batch committed it but failed before publishing).
+                val known = state.entries[shard.x to shard.z]?.meta?.generation
+                if (c.result.published || known == null || known < c.generation) done += describe(shard, null, c)
             } catch (t: Throwable) { failure = t; break }
         }
-        try { publish(done) } catch (t: Throwable) { failure?.addSuppressed(t) ?: run { failure = t } }
+        var published = false
+        try { published = publish(done) } catch (t: Throwable) { failure?.addSuppressed(t) ?: run { failure = t } }
         failure?.let { throw it }
+        unchanged.removeAll(changed)
+        return VmapWriteResult(changed, unchanged, published)
     }
 
     /** Rewrites one shard without garbage (one publish, which rebuilds the compat layout). False if the shard does not exist. */
@@ -189,7 +225,10 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
      * after its rewrite, so legacy reads of a replaced file fail (412) only for that shard's short window.
      */
     fun compactAll() {
-        for (e in state.entries.values) if (e.meta.fileSize > e.meta.liveBytes) compactShard(e.meta.x, e.meta.z)
+        for (m in view().shards.values.sortedByDescending { it.deadBytes }) {
+            if (m.deadBytes == 0L) break
+            compactShard(m.x, m.z)
+        }
     }
 
     override fun compact() = compactAll()
@@ -204,8 +243,9 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
     /**
      * The only writer of [state]: O(shards) map copy + O(changed) layout work. A batch whose shards are all already
      * described by a newer publish (and that brings no palette) changes nothing and does not bump the generation.
+     * Returns whether a new state was published.
      */
-    private fun publish(updates: List<ShardEntry>): Unit = synchronized(publishLock) {
+    private fun publish(updates: List<ShardEntry>): Boolean = synchronized(publishLock) {
         val cur = state
         val pal = durable
         val fresh = LinkedHashMap<Pair<Int, Int>, ShardEntry>()
@@ -213,7 +253,7 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
             val known = fresh[e.key] ?: cur.entries[e.key]
             if (known == null || e.meta.generation > known.meta.generation) fresh[e.key] = e
         }
-        if (fresh.isEmpty() && pal === cur.palette) return@synchronized
+        if (fresh.isEmpty() && pal === cur.palette) return@synchronized false
         val entries = HashMap(cur.entries)
         var count = cur.view.totalSuperChunks.toLong()
         var fileBytes = cur.view.totalFileBytes - cur.palette.fileSize + pal.fileSize
@@ -238,6 +278,7 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
         }
         val generation = Math.addExact(cur.view.generation, if (rebuilt) 2L else 1L)
         state = worldState(generation, entries, pal, layout, count, fileBytes, liveBytes, updatedAt)
+        true
     }
 
     /**
@@ -374,23 +415,25 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
     }
 
     /**
-     * Reads one pinned generation's metadata (directory read raw, no entry objects). With [global] (on open) also
-     * validates the directory, key ranges and the palette prefix.
+     * Reads one pinned generation's metadata; the directory is never kept. With [global] (on open) the index is read
+     * once through [VmapReader] (CRC, entry bounds, order, overlap, LOD sets) while key ranges are checked and
+     * compressedSize is summed in the same walk, then the palette prefix is validated. Otherwise the live frame bytes
+     * come from [written] when it describes this very generation, else from one raw index read (no entry objects).
      */
-    private fun describe(shard: Shard, global: VmapPalette?): ShardEntry = shard.store.snapshot { s ->
+    private fun describe(shard: Shard, global: VmapPalette?, written: VmapStore.VmapCommit? = null): ShardEntry = shard.store.snapshot { s ->
         val h = s.header
         require(h.indexCount % 5 == 0) { "Incomplete LOD sets: ${shard.path}" }
+        val frames: Long
         if (global != null) {
-            val reader = VmapReader(s.length) { o, n -> s.read(o, n) }
-            for (e in reader.readDirectory()) require(shardOf(e.key.scX) == shard.x && shardOf(e.key.scZ) == shard.z) { "Super-chunk outside its shard: ${shard.path}" }
-            val own = reader.readPalette()
-            require(own.blockStates.isPrefixOf(global.blockStates) && own.biomes.isPrefixOf(global.biomes)) {
-                "Shard palette is not a prefix of $PALETTE_FILE: ${shard.path}"
-            }
+            frames = validateShard(s, shard, global)
+        } else if (written != null && written.generation == h.generation) {
+            frames = written.liveFrameBytes
+        } else {
+            val raw = le(s.read(h.indexOffset, h.indexCount * VMAP_ENTRY_SIZE))
+            var sum = 0L
+            for (i in 0 until h.indexCount) sum += raw.getInt(i * VMAP_ENTRY_SIZE + 20).toLong() and 0xffff_ffffL
+            frames = sum
         }
-        val raw = le(s.read(h.indexOffset, h.indexCount * VMAP_ENTRY_SIZE))
-        var frames = 0L
-        for (i in 0 until h.indexCount) frames += raw.getInt(i * VMAP_ENTRY_SIZE + 20).toLong() and 0xffff_ffffL
         val live = VMAP_HEADER_SIZE + frames + h.paletteSize + h.indexCount.toLong() * VMAP_ENTRY_SIZE
         val meta = ShardMeta(shard.x, shard.z, s.etag, h.generation, h.indexCount / 5, maxOf(s.length, Files.size(shard.path)), live)
         ShardEntry(shard, meta, s.updatedAt, h.paletteOffset, h.indexOffset, s.fileEpoch, NO_SEGMENTS)
@@ -421,9 +464,27 @@ class ShardedVmapStore(dir: Path, override val dimension: Dimension = Dimension.
         private fun key(sx: Int, sz: Int) = (sx.toLong() shl 32) or (sz.toLong() and 0xffffffffL)
         private fun keyX(k: Long) = (k shr 32).toInt()
         private fun keyZ(k: Long) = k.toInt()
-        private fun <T> List<T>.isPrefixOf(other: List<T>) = size <= other.size && this == other.subList(0, size)
     }
 }
+
+/** One directory fetch: the validated entries supply both membership checks and live-byte accounting. */
+internal fun validateShard(s: VmapSnapshot, shard: Shard, global: VmapPalette): Long {
+    val reader = VmapReader(s.length, s::read)
+    var sum = 0L
+    for (e in reader.readDirectory()) {
+        require(ShardedVmapStore.shardOf(e.key.scX) == shard.x && ShardedVmapStore.shardOf(e.key.scZ) == shard.z) {
+            "Super-chunk outside its shard: ${shard.path}"
+        }
+        sum += e.compressedSize
+    }
+    val own = reader.readPalette()
+    require(own.blockStates.isPrefixOf(global.blockStates) && own.biomes.isPrefixOf(global.biomes)) {
+        "Shard palette is not a prefix of ${ShardedVmapStore.PALETTE_FILE}: ${shard.path}"
+    }
+    return sum
+}
+
+private fun <T> List<T>.isPrefixOf(other: List<T>) = size <= other.size && this == other.subList(0, size)
 
 internal const val PALETTE_FRAME_PREFIX = 8
 internal val NO_SEGMENTS = emptyArray<VSeg>()

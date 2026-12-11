@@ -19,6 +19,10 @@ internal class HttpConnection(val socket: Socket, chunkSize: Int) {
     var closed = false
         private set
 
+    /** 正在处理一个请求（已收到请求首字节、响应尚未结束）；关闭时空闲连接立即断开，忙的等有界 drain */
+    @Volatile
+    var busy = false
+
     private val raw: OutputStream = socket.getOutputStream()
 
     val output: OutputStream = BufferedOutputStream(object : OutputStream() {

@@ -10,11 +10,15 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -23,6 +27,7 @@ class BakedResourceManagerTest {
     private val root: Path = Files.createTempDirectory("baked-mgr-test")
     private val data: Path = root.resolve("data").also { Files.createDirectories(it) }
     private val warnings = ArrayList<String>()
+    private val gate = BakedResourceManager.CacheDir()
 
     @AfterTest
     fun cleanup() {
@@ -66,7 +71,7 @@ class BakedResourceManagerTest {
         zip(data.resolve("resourcepacks").resolve(name), mapOf("assets/minecraft/textures/block/stone.png" to png(argb)))
 
     private fun manager(vanilla: Path?, packs: List<Path> = emptyList()) =
-        BakedResourceManager(data, vanilla, packs) { warnings += it }
+        BakedResourceManager(data, vanilla, packs, { warnings += it }, gate) { false }
 
     private fun text(b: ByteArray) = String(b, Charsets.UTF_8)
 
@@ -266,6 +271,107 @@ class BakedResourceManagerTest {
         val meta = JsonParser.parseString(Files.readString(cache.resolve("baked-resources.meta.json"))).asJsonObject
         assertEquals(2, meta["version"].asInt)
         assertEquals(good.hash, manager(jar).current().hash)
+    }
+
+    private val metaFile get() = cache.resolve("baked-resources.meta.json")
+
+    @Test
+    fun `closed manager neither publishes nor writes the cache`() {
+        val m = manager(vanillaJar())
+        val empty = m.current()
+        assertTrue(m.close(1_000))
+        m.refresh(setOf("minecraft:stone"))
+        assertSame(empty, m.current())
+        assertTrue(Files.notExists(metaFile))
+    }
+
+    @Test
+    fun `cancelled generation neither publishes nor writes the cache`() {
+        var cancelled = false
+        val m = BakedResourceManager(data, vanillaJar(), emptyList(), { warnings += it }, gate) { cancelled }
+        m.refresh(setOf("minecraft:stone"))
+        val first = m.current()
+        val meta = Files.readAllBytes(metaFile)
+        cancelled = true
+        m.refresh(setOf("minecraft:air"))
+        assertSame(first, m.current(), "no late publication after the generation was cancelled")
+        assertContentEquals(meta, Files.readAllBytes(metaFile))
+    }
+
+    @Test
+    fun `superseded manager never overwrites the newer generation's cache`() {
+        val jar = vanillaJar()
+        val old = manager(jar)
+        val oldEmpty = old.current()
+        val fresh = manager(jar) // the next generation claims the cache directory
+        old.refresh(setOf("minecraft:stone"))
+        assertSame(oldEmpty, old.current(), "a superseded generation publishes nothing")
+        assertTrue(Files.notExists(metaFile), "a superseded generation writes nothing")
+
+        fresh.refresh(setOf("minecraft:stone"))
+        val meta = Files.readAllBytes(metaFile)
+        val json = Files.readAllBytes(cache.resolve("baked-resources.json"))
+        old.refresh(setOf("minecraft:stone", "minecraft:air"))
+        assertContentEquals(meta, Files.readAllBytes(metaFile))
+        assertContentEquals(json, Files.readAllBytes(cache.resolve("baked-resources.json")))
+        assertEquals(fresh.current().hash, manager(jar).current().hash)
+    }
+
+    @Test
+    fun `close waits for the refresh in flight, whose result is then discarded`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var calls = 0
+        // The first checkpoint blocks inside refresh (holding the refresh lock) until released.
+        val m = BakedResourceManager(data, null, emptyList(), { warnings += it }, gate) {
+            if (calls++ == 0) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            false
+        }
+        val empty = m.current()
+        val worker = thread { m.refresh(setOf("minecraft:stone")) }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+        assertFalse(m.close(50), "the refresh is still running")
+        release.countDown()
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        assertTrue(m.close(1_000))
+        assertSame(empty, m.current(), "a refresh that saw close() at its next checkpoint publishes nothing")
+        assertTrue(Files.notExists(metaFile))
+    }
+
+    @Test
+    fun `new manager waits for a cache write in progress before loading`() {
+        val jar = vanillaJar()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var blocking = false
+        // Blocks inside the warn callback, which persist() calls while it holds the directory write lock.
+        Files.createDirectories(cache)
+        Files.createDirectories(cache.resolve("baked-resources.atlas-0.png")) // a directory: the atlas write fails
+        val old = BakedResourceManager(data, jar, emptyList(), { msg ->
+            warnings += msg
+            if (blocking && msg.contains("写入磁盘失败")) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        }, gate) { false }
+        blocking = true
+        val writer = thread { old.refresh(setOf("minecraft:stone")) }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+        var fresh: BakedResourceManager? = null
+        val loader = thread { fresh = manager(jar) }
+        loader.join(100)
+        assertTrue(loader.isAlive, "the next generation must not open the cache while the old writer is inside it")
+        release.countDown()
+        writer.join(5_000)
+        loader.join(5_000)
+        assertFalse(loader.isAlive)
+        assertTrue(fresh != null)
     }
 
     @Test
