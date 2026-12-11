@@ -46,10 +46,50 @@ export const SHADOW_ANCHOR_STEP = 16;
 export const SHADOW_CASTER_THROTTLE_MS = 150;
 /** Macro tiles are pushed back in depth so coplanar detail superchunks always win (no z-fighting). */
 export const MACRO_POLYGON_OFFSET: readonly [factor: number, units: number] = [2, 4];
+/** Bidirectional Bayer crossfade & horizon fog-emerge durations (ms). */
+export const DETAIL_FADE_IN_MS = 250;
+export const DETAIL_FADE_OUT_MS = 220;
+export const MACRO_FADE_IN_MS = 280;
+export const MACRO_CROSSFADE_MS = 220;
 /** Detail-coverage mask window edge, in superchunks (one uint32 row per z). */
 const MASK = 32;
 /** Re-render the shadow map once the sun turned by more than ~0.25°. */
 const SUN_EPSILON = 1 - Math.cos(0.25 * Math.PI / 180);
+
+interface FadeAnim {
+  from: number;
+  to: number;
+  start: number;
+  duration: number;
+  fogEmerge: boolean;
+  /** Complementary fade-out: draws [steps, 16) while the replacement draws [0, steps). */
+  invert: boolean;
+}
+interface RetiringChunk { chunk: ChunkBuffer; fade: FadeAnim }
+
+const smoothstep = (t: number) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const overlaps = (a: ChunkBuffer, b: ChunkBuffer) =>
+  a.x < b.x + b.extent && a.x + a.extent > b.x && a.z < b.z + b.extent && a.z + a.extent > b.z;
+
+function fadeProgress(f: FadeAnim, now: number): number {
+  if (f.start < 0) f.start = now;
+  if (f.duration <= 0 || now - f.start >= f.duration) return f.to;
+  return f.from + (f.to - f.from) * smoothstep((now - f.start) / f.duration);
+}
+
+const fadeDone = (f: FadeAnim, now: number) => f.start >= 0 && (f.duration <= 0 || now - f.start >= f.duration);
+
+function applyFade(c: ChunkBuffer, f: FadeAnim, value: number): number {
+  const s = f.invert
+    ? Math.max(1, Math.min(15, Math.floor((1 - value) * 15) + 1))
+    : f.to > f.from
+      ? Math.max(1, Math.min(15, Math.floor(value * 15) + 1))
+      : Math.max(1, Math.min(15, Math.ceil(value * 15)));
+  c.fadeMin = f.invert ? s : 0;
+  c.fadeMax = f.invert ? 16 : s;
+  c.fogEmerge = f.fogEmerge ? value : 1;
+  return f.invert ? 16 - s : s;
+}
 
 type GL = WebGL2RenderingContext;
 function program(gl: GL, vs: string, fs: string) {
@@ -127,14 +167,25 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     let materials = allocateMaterials(gl, null);
     let generation = 0, dead = false;
     const chunks = new Map<string, ChunkBuffer>();
-    const resetChunks = () => { chunks.forEach(c => geo.remove(c)); chunks.clear(); shadowKey.valid = false; };
+    const fades = new Map<string, FadeAnim>();
+    const retiring = new Map<string, RetiringChunk>();
+    const prevVisible = new Set<string>();
+    const resetChunks = () => {
+      chunks.forEach(c => geo.remove(c)); chunks.clear();
+      retiring.forEach(r => geo.remove(r.chunk)); retiring.clear();
+      fades.clear(); prevVisible.clear();
+      shadowKey.valid = false;
+    };
     let eye: Vec3 | null = null;
     // Per-frame scratch, reused to keep the render loop free of garbage.
     const proj = mat4(), view = mat4(), vp = mat4(), inv = mat4(), shift = mat4(), mainShadow = mat4();
     let light = mat4(), cachedLight = light;
     const frustum = new Float64Array(24), lightFrustum = new Float64Array(24);
     const viewed: ChunkBuffer[] = [], macros: ChunkBuffer[] = [], casters: ChunkBuffer[] = [], transparent: ChunkBuffer[] = [];
+    const visibleMacros: ChunkBuffer[] = [], enteredMacro: string[] = [], leftMacro: string[] = [];
+    const enteredDetail: string[] = [], leftDetail: string[] = [];
     const mask = new Uint32Array(MASK);
+    const fadeMask = new Uint32Array(MASK * 4);
     let cssW = 0, cssH = 0;
     const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0 };
     /** What the cached shadow map was rendered for. */
@@ -152,12 +203,18 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       f: Vec3 | null, textured: boolean, shadowPass: boolean, sortBudget?: { left: number }) => {
       gl.uniform1i(p.u('uPass'), layer);
       const uOffset = p.u('uOffset'), uScale = p.u('uUnitScale');
-      let bound = -1, scale = -1;
+      const uFade = shadowPass ? null : p.u('uFadeSteps');
+      const uFogEmerge = shadowPass ? null : p.u('uFogEmerge');
+      let bound = -1, scale = -1, fMin = -1, fMax = -1, fFog = -1;
       for (const c of list) {
         const l: LayerBuffer | null | undefined = c.layers[layer];
         if (!l) continue;
         if (f) l.sort?.(f, sortBudget);
         if (c.unitScale !== scale) { gl.uniform1f(uScale, c.unitScale); scale = c.unitScale; }
+        if (!shadowPass) {
+          if (c.fadeMin !== fMin || c.fadeMax !== fMax) { gl.uniform2i(uFade, c.fadeMin, c.fadeMax); fMin = c.fadeMin; fMax = c.fadeMax; }
+          if (c.fogEmerge !== fFog) { gl.uniform1f(uFogEmerge, c.fogEmerge); fFog = c.fogEmerge; }
+        }
         gl.bindVertexArray(l.vao);
         gl.uniform3f(uOffset, c.x - ox, c.yBase - oy, c.z - oz);
         if (!textured) {
@@ -200,8 +257,92 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       const shadows = settings.shadows && !fast && env.castsShadow;
       frustumPlanes(vp, frustum);
       viewed.length = 0; macros.length = 0; casters.length = 0;
-      mask.fill(0);
+      mask.fill(0); fadeMask.fill(0);
+      const now = clock();
       const mox = Math.floor(e[0] / 64) - MASK / 2, moz = Math.floor(e[2] / 64) - MASK / 2;
+      const writeMask = (c: ChunkBuffer, steps: number) => {
+        if (steps <= 0) return;
+        const mx = Math.round(c.x / 64) - mox, mz = Math.round(c.z / 64) - moz;
+        if (mx < 0 || mx >= MASK || mz < 0 || mz >= MASK) return;
+        const idx = mz * 4 + (mx >> 3), sh = (mx & 7) * 4;
+        const prevBit = (mask[mz]! >>> mx) & 1;
+        const prevSteps = prevBit ? (((fadeMask[idx]! >>> sh) & 15) + 1) : 0;
+        const nextSteps = Math.max(prevSteps, steps);
+        mask[mz] = (mask[mz]! | (1 << mx)) >>> 0;
+        fadeMask[idx] = ((fadeMask[idx]! & ~(15 << sh)) | ((nextSteps - 1) << sh)) >>> 0;
+      };
+      const pushVisible = (c: ChunkBuffer) => {
+        const x = c.x - e[0], z = c.z - e[2], y = c.minY - e[1], top = c.maxY - e[1], ext = c.extent;
+        // Baked custom models (fences, signs, etc.) can extend outside their nominal cell.
+        if (boxVisible(frustum, x - 2, y - 2, z - 2, x + ext + 2, top + 2, z + ext + 2)) {
+          (c.unitScale !== 1 ? macros : viewed).push(c);
+        }
+      };
+
+      // Update bidirectional crossfade & fog-emerge state for newly entering / leaving chunks.
+      visibleMacros.length = 0; enteredMacro.length = 0; leftMacro.length = 0;
+      enteredDetail.length = 0; leftDetail.length = 0;
+      for (const key of visible) {
+        const c = chunks.get(key);
+        if (!c) continue;
+        const macro = c.unitScale !== 1;
+        if (macro) visibleMacros.push(c);
+        if (!prevVisible.has(key)) (macro ? enteredMacro : enteredDetail).push(key);
+      }
+      for (const key of prevVisible) {
+        if (visible.has(key)) continue;
+        const c = chunks.get(key);
+        if (!c) continue;
+        (c.unitScale !== 1 ? leftMacro : leftDetail).push(key);
+      }
+      const overlapsAny = (c: ChunkBuffer, list: readonly ChunkBuffer[]) => list.some(o => o !== c && overlaps(c, o));
+      const overlapsOutgoingMacro = (c: ChunkBuffer) => {
+        for (const k of leftMacro) {
+          const o = chunks.get(k);
+          if (o && o !== c && overlaps(c, o)) return true;
+        }
+        for (const [k, f] of fades) {
+          if (f.to !== 0) continue;
+          const o = chunks.get(k);
+          if (o && o !== c && o.unitScale !== 1 && overlaps(c, o)) return true;
+        }
+        return false;
+      };
+      const dropRetiring = (key: string) => {
+        const r = retiring.get(key);
+        if (r) { geo.remove(r.chunk); retiring.delete(key); }
+      };
+      const startLeave = (key: string, duration: number, fogEmerge: boolean, invert: boolean) => {
+        dropRetiring(key);
+        const prev = fades.get(key);
+        const cur = prev ? fadeProgress(prev, now) : 1;
+        if (cur <= 0.001) { fades.delete(key); return; }
+        fades.set(key, { from: cur, to: 0, start: now, duration: duration * cur, fogEmerge, invert });
+      };
+      const startEnter = (key: string, freshDuration: number, fogEmerge: boolean) => {
+        const existing = fades.get(key);
+        if (existing && existing.start < 0) return;
+        const cur = existing ? fadeProgress(existing, now) : 0;
+        const fog = existing ? existing.fogEmerge : fogEmerge;
+        fades.set(key, { from: cur, to: 1, start: now, duration: freshDuration * (1 - cur), fogEmerge: fog, invert: false });
+      };
+      for (const key of leftMacro) {
+        const replaced = overlapsAny(chunks.get(key)!, visibleMacros);
+        startLeave(key, MACRO_CROSSFADE_MS, !replaced, replaced);
+      }
+      for (const key of enteredMacro) {
+        const hasPrev = overlapsOutgoingMacro(chunks.get(key)!);
+        startEnter(key, hasPrev ? MACRO_CROSSFADE_MS : MACRO_FADE_IN_MS, !hasPrev);
+      }
+      for (const key of leftDetail) {
+        startLeave(key, DETAIL_FADE_OUT_MS, !overlapsAny(chunks.get(key)!, visibleMacros), false);
+      }
+      for (const key of enteredDetail) {
+        startEnter(key, DETAIL_FADE_IN_MS, !overlapsAny(chunks.get(key)!, visibleMacros));
+      }
+      prevVisible.clear();
+      for (const key of visible) if (chunks.has(key)) prevVisible.add(key);
+
       anchor[0] = snap(focus[0]); anchor[1] = snap(focus[1]); anchor[2] = snap(focus[2]);
       if (shadows) {
         light = shadowMatrix(anchor, anchor, env.sun);
@@ -212,14 +353,24 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       for (const key of visible) {
         const c = chunks.get(key);
         if (!c) continue;
-        const x = c.x - e[0], z = c.z - e[2], y = c.minY - e[1], top = c.maxY - e[1], ext = c.extent;
+        const f = fades.get(key);
+        let steps = 16;
+        if (f) {
+          const val = fadeProgress(f, now);
+          if (fadeDone(f, now)) {
+            fades.delete(key);
+            c.fadeMin = 0; c.fadeMax = 16; c.fogEmerge = 1;
+          } else {
+            steps = applyFade(c, f, val);
+          }
+        } else {
+          c.fadeMin = 0; c.fadeMax = 16; c.fogEmerge = 1;
+        }
         const macro = c.unitScale !== 1;
-        // Baked custom models (fences, signs, etc.) can extend outside their nominal cell.
-        if (boxVisible(frustum, x - 2, y - 2, z - 2, x + ext + 2, top + 2, z + ext + 2)) (macro ? macros : viewed).push(c);
+        pushVisible(c);
         if (!macro) {
-          // Detail coverage: the macro pass discards its surface under every displayed detail superchunk.
-          const mx = Math.round(c.x / 64) - mox, mz = Math.round(c.z / 64) - moz;
-          if (mx >= 0 && mx < MASK && mz >= 0 && mz < MASK) mask[mz] = (mask[mz]! | (1 << mx)) >>> 0;
+          // Detail coverage: the macro pass discards complementarily under every displayed detail superchunk.
+          writeMask(c, retiring.has(key) ? 16 : steps);
         }
         if (!shadows || macro || c.lod > SHADOW_CASTER_MAX_LOD) continue;
         const ax = c.x - anchor[0], az = c.z - anchor[2];
@@ -228,6 +379,24 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         if (!boxVisible(lightFrustum, ax - 2, c.minY - anchor[1] - 2, az - 2, ax + 66, c.maxY - anchor[1] + 2, az + 66)) continue;
         casters.push(c);
         count++; sum = (sum + c.id) % 2147483647; mix = (mix ^ Math.imul(c.id, 2654435761)) >>> 0;
+      }
+      // Keep fading-out resident chunks drawing until their dissolve finishes.
+      for (const [key, f] of fades) {
+        if (visible.has(key)) continue;
+        const c = chunks.get(key);
+        if (!c || f.to > 0) { fades.delete(key); continue; }
+        const val = fadeProgress(f, now);
+        if (fadeDone(f, now)) { fades.delete(key); continue; }
+        const steps = applyFade(c, f, val);
+        pushVisible(c);
+        if (c.unitScale === 1) writeMask(c, steps);
+      }
+      // Keep replaced same-key LOD meshes drawing complementarily until crossfade finishes, then free GPU buffers.
+      for (const [key, r] of retiring) {
+        const val = fadeProgress(r.fade, now);
+        if (fadeDone(r.fade, now)) { geo.remove(r.chunk); retiring.delete(key); continue; }
+        applyFade(r.chunk, r.fade, val);
+        pushVisible(r.chunk);
       }
       stats.chunks = viewed.length + macros.length;
       stats.macroChunks = macros.length;
@@ -316,6 +485,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       if (macros.length) {
         gl.uniform1f(main.u('uMacro'), 1);
         gl.uniform1uiv(main.u('uMask'), mask);
+        gl.uniform4uiv(main.u('uFadeMask'), fadeMask);
         gl.uniform2f(main.u('uMaskOrigin'), mox * 64 - e[0], moz * 64 - e[2]);
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset(MACRO_POLYGON_OFFSET[0], MACRO_POLYGON_OFFSET[1]);
@@ -378,10 +548,29 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         if (dead) return;
         const next = geo.upload(mesh, materials);
         const prev = chunks.get(key);
-        if (prev) geo.remove(prev);
+        if (prev) {
+          const oldRet = retiring.get(key);
+          if (oldRet) { geo.remove(oldRet.chunk); retiring.delete(key); }
+          if (prevVisible.has(key) && prev.lod !== next.lod) {
+            retiring.set(key, {
+              chunk: prev,
+              fade: { from: 1, to: 0, start: -1, duration: MACRO_CROSSFADE_MS, fogEmerge: false, invert: true },
+            });
+            fades.set(key, { from: 0, to: 1, start: -1, duration: MACRO_CROSSFADE_MS, fogEmerge: false, invert: false });
+          } else {
+            geo.remove(prev);
+          }
+        }
         chunks.set(key, next);
       },
-      remove(key) { const c = chunks.get(key); if (c) { geo.remove(c); chunks.delete(key); } },
+      remove(key) {
+        const c = chunks.get(key);
+        if (c) { geo.remove(c); chunks.delete(key); }
+        const r = retiring.get(key);
+        if (r) { geo.remove(r.chunk); retiring.delete(key); }
+        fades.delete(key);
+        prevVisible.delete(key);
+      },
       draw,
       project(p) {
         if (!eye || dead) return null;

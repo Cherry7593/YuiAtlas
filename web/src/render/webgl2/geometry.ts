@@ -29,6 +29,10 @@ export interface ChunkBuffer {
   maxY: number;
   /** Per-frame scratch: view depth used to order translucent chunks (no Map lookups in the sort). */
   sortDepth: number;
+  /** Per-frame scratch: Bayer crossfade window [fadeMin, fadeMax) in 0..16, and fog-emerge factor 0..1. */
+  fadeMin: number;
+  fadeMax: number;
+  fogEmerge: number;
   layers: (LayerBuffer | null)[];
 }
 
@@ -146,7 +150,8 @@ export class Geometry {
     if (!(unitScale >= 1 && unitScale <= 64 && Number.isInteger(unitScale))) throw new Error('无效的网格单位缩放');
     const c: ChunkBuffer = {
       id: nextChunkId++, x: mesh.scX * 64, z: mesh.scZ * 64, lod: mesh.lod, unitScale, extent: 64 * unitScale,
-      yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, sortDepth: 0, layers: [],
+      yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, sortDepth: 0,
+      fadeMin: 0, fadeMax: 16, fogEmerge: 1, layers: [],
     };
     try {
       for (const [i, layer] of [mesh.solid, mesh.cutout, mesh.translucent].entries()) c.layers.push(this.layer(layer, m, i === 2));

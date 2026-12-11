@@ -98,8 +98,14 @@ uniform float uShadowTexel;
 /** Macro pass: discard where a resident detail superchunk (bit set in the 32×32 window) already draws. */
 uniform float uMacro;
 uniform uint uMask[32];
+/** Packed 4-bit detail coverage steps (steps - 1 in 0..15) per mask cell for complementary Bayer crossfades. */
+uniform uvec4 uFadeMask[32];
 /** Mask window origin relative to the eye (blocks). */
 uniform vec2 uMaskOrigin;
+/** Screen-space Bayer crossfade window [minStep, maxStep) in 0..16; steady state is (0, 16). */
+uniform ivec2 uFadeSteps;
+/** Horizon mist emergence factor (0 = horizon mist, 1 = normal fog). */
+uniform float uFogEmerge;
 in vec2 vUV;
 flat in vec4 vTileAB;
 flat in vec2 vTileC;
@@ -117,16 +123,36 @@ float lightCurve(float l) {
   return mix(x, l, 0.38);
 }
 
-bool detailAt(vec2 p) {
+/** 4×4 Bayer ordered-dither threshold (0..15) in O(1) bit ops — exact integer partition for crossfades. */
+int bayer4(ivec2 p) {
+  int x = p.x & 3;
+  int y = p.y & 3;
+  int q = x ^ y;
+  return ((q & 1) << 3) | ((y & 1) << 2) | (q & 2) | ((y & 2) >> 1);
+}
+
+int detailStepsAt(vec2 p) {
   vec2 c = floor(p / 64.0);
-  if (c.x < 0.0 || c.y < 0.0 || c.x > 31.0 || c.y > 31.0) return false;
-  return ((uMask[int(c.y)] >> uint(c.x)) & 1u) != 0u;
+  if (c.x < 0.0 || c.y < 0.0 || c.x > 31.0 || c.y > 31.0) return 0;
+  int cx = int(c.x);
+  int cy = int(c.y);
+  if (((uMask[cy] >> uint(cx)) & 1u) == 0u) return 0;
+  uvec4 row = uFadeMask[cy];
+  int w = cx >> 3;
+  uint word = w == 0 ? row.x : w == 1 ? row.y : w == 2 ? row.z : row.w;
+  return int((word >> uint((cx & 7) * 4)) & 15u) + 1;
 }
 
 /** Strictly inside the detail area (boundary walls of the macro surface stay to seal the seam). */
-bool underDetail(vec2 p) {
+int underDetailSteps(vec2 p) {
   const float e = 0.04;
-  return detailAt(p + vec2(-e, -e)) && detailAt(p + vec2(e, -e)) && detailAt(p + vec2(-e, e)) && detailAt(p + vec2(e, e));
+  int s = detailStepsAt(p + vec2(-e, -e));
+  if (s == 0) return 0;
+  s = min(s, detailStepsAt(p + vec2(e, -e)));
+  if (s == 0) return 0;
+  s = min(s, detailStepsAt(p + vec2(-e, e)));
+  if (s == 0) return 0;
+  return min(s, detailStepsAt(p + vec2(e, e)));
 }
 
 float shadeOf(int d) {
@@ -158,7 +184,19 @@ float shadowFactor(vec3 n) {
 }
 
 void main() {
-  if (uMacro > 0.5 && underDetail(vRel.xz - uMaskOrigin)) discard;
+  int bayer = -1;
+  if (uMacro > 0.5) {
+    int ds = underDetailSteps(vRel.xz - uMaskOrigin);
+    if (ds >= 16) discard;
+    if (ds > 0) {
+      bayer = bayer4(ivec2(gl_FragCoord.xy));
+      if (bayer < ds) discard;
+    }
+  }
+  if (uFadeSteps.x > 0 || uFadeSteps.y < 16) {
+    if (bayer < 0) bayer = bayer4(ivec2(gl_FragCoord.xy));
+    if (bayer < uFadeSteps.x || bayer >= uFadeSteps.y) discard;
+  }
   int flags = vFlags;
   vec2 uv;
   vec2 gx;
@@ -223,6 +261,7 @@ void main() {
   float dist = length(vRel);
   float fog = smoothstep(uFog.x, uFog.y, dist);
   fog *= fog;
+  if (uFogEmerge < 0.999) fog = max(fog, (1.0 - uFogEmerge) * 0.72);
   color = mix(color, uFogColor, fog);
   outColor = vec4(color, uPass == 2 ? alpha : 1.0);
 }

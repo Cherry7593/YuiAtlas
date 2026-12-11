@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { decodeVertex, emptyMesh, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, VertexWriter, type MeshResult } from '../src/mesh/vertex';
 import { Camera } from '../src/render/camera';
-import { initRenderer, SHADOW_CASTER_THROTTLE_MS, type RenderSettings } from '../src/render/renderer';
+import {
+  DETAIL_FADE_IN_MS, DETAIL_FADE_OUT_MS, initRenderer, MACRO_CROSSFADE_MS, MACRO_FADE_IN_MS,
+  SHADOW_CASTER_THROTTLE_MS, type RenderSettings,
+} from '../src/render/renderer';
 import { Geometry } from '../src/render/webgl2/geometry';
 import { allocateMaterials, animator, mipChain, type Animation } from '../src/render/webgl2/materials';
 import { AFFINE_TOP, type BakedJson } from '../src/resources/baked';
@@ -286,5 +289,206 @@ describe('renderer frame costs', () => {
     l.sort!([0.7071, -0.7071, 0], budget);
     expect(budget.left).toBe(1);
     expect(fake.count('bufferData') + fake.count('bufferSubData')).toBe(2);
+  });
+});
+
+describe('bidirectional LOD crossfade and macro fog emergence', () => {
+  const noon: RenderSettings = { time: 6000, dimension: 'overworld', shadows: false, raining: false, quality: 'fancy' };
+
+  function solidMesh(scX: number, scZ: number, lod: number, unitScale = 1): MeshResult {
+    const w = new VertexWriter(4);
+    const v = w.beginQuad();
+    [[0, 0], [0, 64], [64, 64], [64, 0]].forEach(([a, b], k) =>
+      w.vertex(v + k, a!, 64, b!, 0, 0, -1, 0, 0xffffff, 255, 255, 0, 1, 0));
+    const m = emptyMesh(scX, scZ, lod);
+    m.solid = { vertices: w.take(), quads: 1 };
+    m.minY = 64; m.maxY = 64;
+    if (unitScale !== 1) m.unitScale = unitScale;
+    return m;
+  }
+
+  function setup() {
+    const fake = fakeGl();
+    const canvas = { clientWidth: 800, clientHeight: 600, width: 0, height: 0 } as unknown as HTMLCanvasElement;
+    let now = 1000;
+    const r = initRenderer(canvas, fake.gl, { now: () => now });
+    const visible = new Set<string>();
+    const camera = new Camera();
+    camera.jumpTo([32, 64, 32], 120);
+    const fadeSteps = () => fake.calls
+      .filter(c => c.name === 'uniform2i' && (c.args[0] as { name: string }).name === 'uFadeSteps')
+      .map(c => [c.args[1], c.args[2]] as [number, number]);
+    const fogEmerges = () => fake.calls
+      .filter(c => c.name === 'uniform1f' && (c.args[0] as { name: string }).name === 'uFogEmerge')
+      .map(c => c.args[1] as number);
+    const maskStepsAt = (scX: number, scZ: number) => {
+      const e = camera.eye();
+      const mox = Math.floor(e[0] / 64) - 16, moz = Math.floor(e[2] / 64) - 16;
+      const mx = scX - mox, mz = scZ - moz;
+      const maskCall = fake.calls.find(c => c.name === 'uniform1uiv');
+      const fadeCall = fake.calls.find(c => c.name === 'uniform4uiv');
+      if (!maskCall || !fadeCall) return 0;
+      const mask = maskCall.args[1] as Uint32Array;
+      const fm = fadeCall.args[1] as Uint32Array;
+      if (((mask[mz]! >>> mx) & 1) === 0) return 0;
+      return ((fm[mz * 4 + (mx >> 3)]! >>> ((mx & 7) * 4)) & 15) + 1;
+    };
+    return { fake, r, visible, camera, tick: (ms: number) => { now += ms; }, fadeSteps, fogEmerges, maskStepsAt };
+  }
+
+  it('crossfades detail in and out complementarily against the macro mask, and reverses smoothly mid-fade', () => {
+    const { fake, r, visible, camera, tick, fadeSteps, fogEmerges, maskStepsAt } = setup();
+    r.put('m', solidMesh(0, 0, 2, 8));
+    visible.add('m');
+    r.draw(camera, noon, visible);
+    tick(MACRO_FADE_IN_MS + 10);
+    r.draw(camera, noon, visible); // macro is now fully steady
+
+    // Detail enters over macro: pure complementary crossfade (no fog-emerge tint).
+    r.put('d', solidMesh(0, 0, 0, 1));
+    visible.add('d');
+    fake.reset();
+    r.draw(camera, noon, visible);
+    const startStep = fadeSteps()[0]![1];
+    expect(startStep).toBe(1);
+    expect(maskStepsAt(0, 0)).toBe(1);
+    expect(fogEmerges()[0]).toBe(1);
+
+    // Halfway through DETAIL_FADE_IN_MS: detail and macro mask share the exact same mid step.
+    tick(DETAIL_FADE_IN_MS / 2);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    const midIn = fadeSteps()[0]![1];
+    expect(midIn).toBeGreaterThan(4);
+    expect(midIn).toBeLessThan(14);
+    expect(maskStepsAt(0, 0)).toBe(midIn);
+
+    // Finish fade-in: detail reaches steady [0, 16) and mask reaches 16.
+    tick(DETAIL_FADE_IN_MS);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(fadeSteps()[0]).toEqual([0, 16]);
+    expect(maskStepsAt(0, 0)).toBe(16);
+
+    // Detail leaves visible (stays GPU-resident): keeps drawing while dissolving out over DETAIL_FADE_OUT_MS.
+    visible.delete('d');
+    r.draw(camera, noon, visible); // frame 0 of fade-out
+    tick(DETAIL_FADE_OUT_MS / 2);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    const midOut = fadeSteps()[0]![1];
+    expect(midOut).toBeGreaterThan(4);
+    expect(midOut).toBeLessThan(12);
+    expect(maskStepsAt(0, 0)).toBe(midOut);
+    expect(r.stats.chunks).toBe(2); // retiring detail + macro
+
+    // Re-enter mid-fade: reverses from current progress instead of snapping back to step 1.
+    visible.add('d');
+    r.draw(camera, noon, visible);
+    tick(20);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(fadeSteps()[0]![1]).toBeGreaterThan(midOut);
+
+    // Complete fade-in, then fade all the way out cleanly.
+    tick(DETAIL_FADE_IN_MS);
+    r.draw(camera, noon, visible);
+    visible.delete('d');
+    r.draw(camera, noon, visible);
+    tick(DETAIL_FADE_OUT_MS + 10);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(r.stats.chunks).toBe(1); // macro only
+    expect(maskStepsAt(0, 0)).toBe(0);
+  });
+
+  it('emerges fresh macro tiles from horizon mist and clears to steady state', () => {
+    const { fake, r, visible, camera, tick, fadeSteps, fogEmerges } = setup();
+    r.put('m', solidMesh(0, 0, 2, 8));
+    visible.add('m');
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(fadeSteps()[0]).toEqual([0, 1]);
+    expect(fogEmerges()[0]).toBeLessThan(0.1);
+
+    tick(MACRO_FADE_IN_MS / 2);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(fadeSteps()[0]![1]).toBeGreaterThan(4);
+    expect(fogEmerges()[0]).toBeGreaterThan(0.3);
+    expect(fogEmerges()[0]).toBeLessThan(0.8);
+
+    tick(MACRO_FADE_IN_MS);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(fadeSteps()[0]).toEqual([0, 16]);
+    expect(fogEmerges()[0]).toBe(1);
+  });
+
+  it('crossfades same-key macro LOD upgrades complementarily without fog tint and frees the retiring mesh', () => {
+    const { fake, r, visible, camera, tick, fadeSteps, fogEmerges } = setup();
+    r.put('m8:0:0', solidMesh(0, 0, 2, 8));
+    visible.add('m8:0:0');
+    r.draw(camera, noon, visible);
+    tick(MACRO_FADE_IN_MS + 10);
+    r.draw(camera, noon, visible);
+
+    // Upgrade LOD2 -> LOD1 in place on the same key while visible.
+    r.put('m8:0:0', solidMesh(0, 0, 1, 8));
+    r.draw(camera, noon, visible); // starts paired crossfade
+    tick(MACRO_CROSSFADE_MS / 2);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    const steps = fadeSteps();
+    expect(steps).toHaveLength(2);
+    // Replacement owns [0, s) and retiring old LOD owns [s, 16) — exact partition with zero overlap.
+    expect(steps[0]![0]).toBe(0);
+    expect(steps[1]![1]).toBe(16);
+    expect(steps[0]![1]).toBe(steps[1]![0]);
+    expect(steps[0]![1]).toBeGreaterThan(4);
+    expect(steps[0]![1]).toBeLessThan(12);
+    expect(fogEmerges().every(v => v === 1)).toBe(true);
+    expect(fake.count('deleteVertexArray')).toBe(0);
+
+    // Once crossfade ends, retiring mesh GPU buffers are freed immediately.
+    tick(MACRO_CROSSFADE_MS);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(fake.count('deleteVertexArray')).toBe(1);
+    expect(r.stats.macroChunks).toBe(1);
+    expect(fadeSteps()).toEqual([[0, 16]]);
+  });
+
+  it('crossfades span-16 to span-8 macro swaps without fog flash and cancels cleanly on remove()', () => {
+    const { fake, r, visible, camera, tick, fadeSteps, fogEmerges } = setup();
+    r.put('m16:0:0', solidMesh(0, 0, 4, 16));
+    visible.add('m16:0:0');
+    r.draw(camera, noon, visible);
+    tick(MACRO_FADE_IN_MS + 10);
+    r.draw(camera, noon, visible);
+
+    // Atomic swap from span-16 parent to span-8 child covering the same footprint.
+    r.put('m8:0:0', solidMesh(0, 0, 2, 8));
+    visible.delete('m16:0:0');
+    visible.add('m8:0:0');
+    r.draw(camera, noon, visible); // starts paired crossfade
+    tick(MACRO_CROSSFADE_MS / 2);
+    fake.reset();
+    r.draw(camera, noon, visible);
+    const steps = fadeSteps();
+    expect(steps).toHaveLength(2);
+    expect(steps[0]![0]).toBe(0);
+    expect(steps[1]![1]).toBe(16);
+    expect(steps[0]![1]).toBe(steps[1]![0]);
+    expect(steps[0]![1]).toBeGreaterThan(4);
+    expect(steps[0]![1]).toBeLessThan(12);
+    expect(fogEmerges().every(v => v === 1)).toBe(true);
+
+    // Explicit remove() cancels fading immediately and releases GPU buffers.
+    fake.reset();
+    r.remove('m16:0:0');
+    r.draw(camera, noon, visible);
+    expect(fake.count('deleteVertexArray')).toBe(1);
+    expect(r.stats.macroChunks).toBe(1);
   });
 });
