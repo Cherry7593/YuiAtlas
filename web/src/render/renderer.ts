@@ -37,7 +37,8 @@ export interface Renderer {
   readonly gpuRenderer: string | null;
   /** True while crossfades, fog-emerge animations, or recent mesh/resource mutations require fresh frames. */
   readonly needsDraw: boolean;
-  loadResources(json: BakedJson | null): Promise<CompiledResources>;
+  /** `signal` (optional) cancels the atlas downloads; the call then rejects with an `AbortError`. */
+  loadResources(json: BakedJson | null, signal?: AbortSignal): Promise<CompiledResources>;
   put(key: string, mesh: MeshResult): void;
   remove(key: string): void;
   draw(camera: Camera, settings: RenderSettings, visible: Set<string>): void;
@@ -708,13 +709,14 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       stats,
       gpuRenderer,
       get needsDraw() { return dirty || fades.size > 0 || retiring.size > 0; },
-      async loadResources(json) {
+      async loadResources(json, signal) {
         if (dead) throw new Error('渲染器已释放');
         const ticket = ++generation;
         const next = allocateMaterials(gl, json);
+        const active = () => generation === ticket && !dead && !signal?.aborted;
         try {
-          if (json) await decodeMaterials(gl, json, next, () => generation === ticket && !dead);
-          if (generation !== ticket || dead) throw new DOMException('资源加载已取消', 'AbortError');
+          if (json) await decodeMaterials(gl, json, next, active, signal);
+          if (!active()) throw new DOMException('资源加载已取消', 'AbortError');
           resetChunks(); materials.dispose(); materials = next;
           return next.resources;
         } catch (err) { next.dispose(); throw err; }

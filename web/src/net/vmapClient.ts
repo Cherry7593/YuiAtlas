@@ -69,6 +69,37 @@ export interface SnapshotChange {
 
 export type ClientState = 'idle' | 'opening' | 'ready' | 'missing' | 'error';
 
+/** One macro tile of a first-view prefetch (the same parameters `fetchMacro` takes). */
+export interface PrefetchTile { lod: number; span: number; mx: number; mz: number }
+/**
+ * What the opening view will ask for first (see `VmapClient.setFirstView`): the shards under the screen centre
+ * (their coordinate lists) and the centre macro tiles, most urgent first.
+ */
+export interface PrefetchPlan {
+  shards: readonly (readonly [number, number])[];
+  macro: readonly PrefetchTile[];
+}
+/** A prefetch never asks for more than this many coordinate lists / macro tiles. */
+export const PREFETCH_MAX_SHARDS = 4;
+export const PREFETCH_MAX_TILES = 4;
+
+/**
+ * One prefetched pinned response. While `promise` is pending the regular request of the same URL joins it instead
+ * of asking the network twice. Afterwards the bytes live in the tile cache; without one, `bytes` keeps them until
+ * the first taker (or `cancelPrefetch`).
+ */
+interface PrefetchSlot {
+  etag: string;
+  /** Shard the response belongs to (dropped when that shard's ETag moves); null = pinned to the snapshot ETag. */
+  shard: string | null;
+  abort: AbortController;
+  promise: Promise<Uint8Array<ArrayBuffer> | null>;
+  /** Without a tile cache: the fetched bytes, owned by the slot until exactly one request takes them. */
+  bytes: Uint8Array<ArrayBuffer> | null;
+  /** The tile cache holds its own copy: every request joining `promise` gets a private copy of its result. */
+  shared: boolean;
+}
+
 export interface VmapClientOptions {
   /** Directory route (§5.4). Default: `…/index` next to a `…/map.vmap` URL; null disables it. */
   indexUrl?: string | null;
@@ -351,7 +382,11 @@ export class VmapClient {
   // Do not send a rejected offset/size again under the same ETag, even after rereading the header.
   private rejectedTag: string | null = null;
   private readonly rejectedRanges = new Set<string>();
-  readonly stats = { header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0, coords: 0, manifest: 0, shardCoords: 0 };
+  readonly stats = {
+    header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0, coords: 0, manifest: 0, shardCoords: 0,
+    /** First-view prefetches started / regular requests answered by one. */
+    prefetch: 0, prefetchHits: 0,
+  };
   readonly indexUrl: string | null;
   readonly macroUrl: string | null;
   readonly coordsUrl: string | null;
@@ -393,6 +428,9 @@ export class VmapClient {
   // Only a second 412 on a *rebuilt* snapshot with the same ETag disables that packet route.
   private readonly packetRejected: Partial<Record<'macro' | 'frame', { etag: string; snapshot: number }>> = {};
   private readonly tileCache: TileCache | null;
+  /** Armed first-view planner (one shot) and the responses it fetched ahead, by pinned URL. */
+  private firstView: (() => PrefetchPlan | null) | null = null;
+  private readonly prefetched = new Map<string, PrefetchSlot>();
 
   constructor(readonly url: string, private readonly fetchFn: FetchFn, opts: VmapClientOptions = {}) {
     this.concurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
@@ -633,6 +671,8 @@ export class VmapClient {
       if (batch.kind !== 'partial' && this.shardsSupported !== false) {
         const manifest = await this.fetchManifest(signal);
         checked(signal);
+        // The manifest pins every shard: the centre coordinate lists and macro tiles load next to the palette.
+        if (manifest) this.startPrefetch(manifest);
         if (manifest && await this.openSharded(batch, manifest, signal)) return;
         checked(signal);
       }
@@ -661,6 +701,8 @@ export class VmapClient {
       this.lastError = null;
       this.refresh = null;
       const event = { ...change, snapshot: this.snapshot, etag: next.etag };
+      // Single-file snapshot: the coordinates are in, the centre macro tiles can load before the first frame.
+      this.startPrefetch(null);
       for (const cb of [...this.listeners]) cb(event);
       batch.result.resolve();
       this.pump();
@@ -671,6 +713,8 @@ export class VmapClient {
         this.lastError = err;
         this.state = err instanceof HttpError && err.status === 404 ? 'missing' : 'error';
         this.refresh = null;
+        // The open failed after its manifest was read: nothing fetched ahead for it stays in flight or parked.
+        this.clearPrefetch();
         this.failQueue(err);
       }
       batch.result.reject(err);
@@ -688,6 +732,7 @@ export class VmapClient {
     this.coords = NO_COORDS;
     this.palette = null;
     this.length = 0n;
+    this.clearPrefetch();
     this.leaveShards();
   }
 
@@ -773,6 +818,8 @@ export class VmapClient {
         this.stats.stale++;
         const next = await this.fetchManifest(signal);
         checked(signal);
+        // Prefetched against the manifest that just proved outdated: never carried over to the next one.
+        this.clearPrefetch();
         if (!next) return false;
         manifest = next;
       }
@@ -897,6 +944,7 @@ export class VmapClient {
 
   /** The shard ETag moved on: its old load and frame attempts can never succeed. Old coordinates stay until reload. */
   private shardChanged(s: ShardState): void {
+    this.dropPrefetch(s.key);
     this.abortLoad(s);
     s.failures = 0;
     s.retryAt = -Infinity;
@@ -913,6 +961,7 @@ export class VmapClient {
   private dropShard(s: ShardState, remove: boolean): void {
     const table = this.table;
     if (!table) return;
+    if (remove) this.dropPrefetch(s.key);
     this.abortLoad(s);
     const had = s.coords !== null;
     if (had) table.setCoords(s, null, null);
@@ -1307,20 +1356,54 @@ export class VmapClient {
   /**
    * One pinned GET with transient retries. 204/400/404/405/412/501, and a 200 for another ETag, are returned
    * without a body for the caller to interpret; a 200 for `etag` carries its bytes. Throws StaleSnapshotError
-   * as soon as `current()` turns false.
+   * as soon as `current()` turns false. A first-view prefetch of the same URL and ETag (in flight or done) and the
+   * tile cache answer before the network does.
    */
   private async getPinned(url: string, etag: string, max: number, signal: AbortSignal, current: () => boolean, label: string,
     onAttempt?: () => void): Promise<{ status: number; tag: string | null; bytes: Uint8Array<ArrayBuffer> | null }> {
-    const cache = this.tileCache;
-    if (cache) {
-      // Immutable for this ETag: an L1/L2 hit skips the network (the returned buffer is a private copy).
-      const hit = await cache.get(url, etag);
+    const slot = this.prefetched.get(url);
+    if (slot && slot.etag === etag) {
+      const got = await abortable(slot.promise, signal);
       checked(signal);
-      if (hit && hit.byteLength <= max) {
+      let bytes: Uint8Array<ArrayBuffer> | null = null;
+      if (got && got.byteLength <= max) {
+        // Callers transfer their buffer to a worker, so nobody may share one. With a tile cache (which holds its own
+        // copy) every joiner gets a private copy; without one the slot's bytes go to exactly one taker, and anyone
+        // else (a second joiner, or a slot cancelled meanwhile) falls through to the network.
+        if (slot.shared) bytes = got.slice();
+        else if (slot.bytes === got && this.prefetched.get(url) === slot) {
+          this.prefetched.delete(url);
+          slot.bytes = null;
+          bytes = got;
+        }
+      }
+      if (bytes) {
         if (!current()) throw new StaleSnapshotError();
-        return { status: 200, tag: etag, bytes: new Uint8Array(hit) };
+        this.stats.prefetchHits++;
+        return { status: 200, tag: etag, bytes };
       }
     }
+    // Without a cache the request leaves in this very turn (no extra microtask hop).
+    const hit = this.tileCache ? await this.cached(url, etag, max, signal) : null;
+    if (hit) {
+      if (!current()) throw new StaleSnapshotError();
+      return { status: 200, tag: etag, bytes: hit };
+    }
+    return this.fetchPinned(url, etag, max, signal, current, label, this.retries, onAttempt);
+  }
+
+  /** Immutable for this ETag: an L1/L2 hit skips the network (the returned buffer is a private copy). */
+  private async cached(url: string, etag: string, max: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null> {
+    const cache = this.tileCache;
+    if (!cache) return null;
+    const hit = await cache.get(url, etag);
+    checked(signal);
+    return hit && hit.byteLength <= max ? new Uint8Array(hit) : null;
+  }
+
+  /** The network half of `getPinned`. */
+  private async fetchPinned(url: string, etag: string, max: number, signal: AbortSignal, current: () => boolean, label: string,
+    retries: number, onAttempt?: () => void): Promise<{ status: number; tag: string | null; bytes: Uint8Array<ArrayBuffer> | null }> {
     for (let attempt = 0; ; attempt++) {
       checked(signal);
       onAttempt?.();
@@ -1348,12 +1431,153 @@ export class VmapClient {
         return { status: 200, tag, bytes };
       } catch (e) {
         checked(signal);
-        if (!(e instanceof HttpError) || !transient(e.status) || attempt >= this.retries) throw e;
+        if (!(e instanceof HttpError) || !transient(e.status) || attempt >= retries) throw e;
       } finally {
         if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
       }
       await this.backoff(delay, signal);
     }
+  }
+
+  /**
+   * Arms the first-view prefetch of this client (one shot): `plan` is called once, as soon as the versions are
+   * known (the shard manifest of a sharded world, the pinned snapshot of a single-file one), and the centre
+   * coordinate lists and macro tiles it names are fetched right away, in parallel with the palette, instead of
+   * waiting for the first rendered frame to ask for them.
+   *
+   * The channel is separate from the regular loads: it touches no shard state, never holds a frame or macro
+   * request back, and never reaches a worker. Each response is pinned to the ETag the manifest (or snapshot) gave
+   * it, validated, and parked in the tile cache (or, without one, in a slot): the regular request for the same
+   * URL under the same ETag then answers without the network; any other version can never match it. A shard whose
+   * ETag moves, a retired snapshot, `cancelPrefetch` and `dispose` abort and drop it at once.
+   */
+  setFirstView(plan: (() => PrefetchPlan | null) | null): void {
+    this.firstView = plan;
+  }
+
+  /** Prefetched responses in flight or parked in a slot. */
+  get prefetching(): number {
+    return this.prefetched.size;
+  }
+
+  /** Disarms the planner and drops whatever it fetched (camera moved away, resources reloaded, first view shown). */
+  cancelPrefetch(): void {
+    this.firstView = null;
+    this.clearPrefetch();
+  }
+
+  private clearPrefetch(): void {
+    if (!this.prefetched.size) return;
+    const slots = [...this.prefetched.values()];
+    this.prefetched.clear();
+    for (const slot of slots) {
+      slot.bytes = null;
+      slot.abort.abort();
+    }
+  }
+
+  private dropPrefetch(shard: string): void {
+    for (const [url, slot] of this.prefetched) {
+      if (slot.shard !== shard) continue;
+      this.prefetched.delete(url);
+      slot.bytes = null;
+      slot.abort.abort();
+    }
+  }
+
+  /** Runs the armed planner against `manifest` (sharded) or the pinned single-file snapshot (null). */
+  private startPrefetch(manifest: ShardManifest | null): void {
+    const planner = this.firstView;
+    if (!planner || this.disposed) return;
+    this.firstView = null;
+    let plan: PrefetchPlan | null;
+    try { plan = planner(); } catch { return; }
+    if (!plan) return;
+    const tiles = plan.macro.filter(t => [1, 2, 3, 4].includes(t.lod) && [8, 16].includes(t.span) &&
+      Number.isSafeInteger(t.mx) && Number.isSafeInteger(t.mz) && Math.abs(t.mx) < 2 ** 31 && Math.abs(t.mz) < 2 ** 31)
+      .slice(0, PREFETCH_MAX_TILES);
+    const macro = this.macroUrl !== null && this.macroSupported !== false;
+    const macroUrl = (t: PrefetchTile, etag: string) => versioned(this.macroUrl!, etag, `lod=${t.lod}&mx=${t.mx}&mz=${t.mz}&span=${t.span}`);
+    // A packet whose framing does not check out (truncated in transit) is dropped here: the regular request then
+    // fetches a fresh one instead of handing the bad copy to a worker.
+    const macroOk = (t: PrefetchTile, url: string, etag: string, body: Uint8Array<ArrayBuffer>) => {
+      try { decodeMacro(body, t); } catch { return false; }
+      this.keep(url, etag, body);
+      return true;
+    };
+    if (!manifest) {
+      const etag = this.etag;
+      if (!macro || !etag || this.table) return;
+      for (const t of tiles) {
+        // Only tiles holding a superchunk exist; an empty one would be answered with an error.
+        if (!this.tileHasCoords(t)) continue;
+        const url = macroUrl(t, etag);
+        this.prefetch(url, etag, null, MACRO_MAX_BYTES, 'macro', body => macroOk(t, url, etag, body));
+      }
+      return;
+    }
+    if (!this.coordsUrl) return;
+    const byKey = new Map(manifest.shards.map(m => [shardKey(m.x, m.z), m] as const));
+    for (const [sx, sz] of plan.shards.slice(0, PREFETCH_MAX_SHARDS)) {
+      const m = byKey.get(shardKey(sx, sz));
+      if (!m || !m.count) continue;
+      const url = versioned(this.coordsUrl, m.etag, `sx=${m.x}&sz=${m.z}`);
+      this.prefetch(url, m.etag, shardKey(m.x, m.z), 8 + 8 * SHARD_MAX_COUNT, 'coords', body => {
+        const coords = decodeCoords(body, m.count);
+        if (!coords || !inShard(coords, m.x, m.z)) return false;
+        this.keep(url, m.etag, body);
+        return true;
+      });
+    }
+    if (!macro) return;
+    for (const t of tiles) {
+      // A macro tile lies in exactly one shard and is pinned to that shard's ETag.
+      const m = byKey.get(shardKey(shardOf(t.mx * t.span), shardOf(t.mz * t.span)));
+      if (!m || !m.count) continue;
+      const url = macroUrl(t, m.etag);
+      this.prefetch(url, m.etag, shardKey(m.x, m.z), MACRO_MAX_BYTES, 'macro', body => macroOk(t, url, m.etag, body));
+    }
+  }
+
+  /** Whether the single-file snapshot has a superchunk inside macro tile `t`. */
+  private tileHasCoords(t: PrefetchTile): boolean {
+    const c = this.coords, x0 = t.mx * t.span, z0 = t.mz * t.span;
+    for (let i = 0; i < c.length; i += 2) {
+      const x = c[i]!, z = c[i + 1]!;
+      if (x >= x0 && x < x0 + t.span && z >= z0 && z < z0 + t.span) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Fetches one pinned URL ahead of its regular request (single try, no retries: a failure just leaves the regular
+   * path to do its own work). `admit` validates the body and puts it into the tile cache; a body it refuses is
+   * dropped. Anything but a 200 for `etag` — including a 412 — is dropped silently: the regular request
+   * will get, and handle, the authoritative answer.
+   */
+  private prefetch(url: string, etag: string, shard: string | null, max: number, label: string,
+    admit: (body: Uint8Array<ArrayBuffer>) => boolean): void {
+    if (this.prefetched.has(url)) return;
+    const abort = new AbortController(), signal = abort.signal;
+    const slot: PrefetchSlot = { etag, shard, abort, bytes: null, shared: false, promise: Promise.resolve(null) };
+    const live = () => !this.disposed && this.prefetched.get(url) === slot;
+    this.prefetched.set(url, slot);
+    this.stats.prefetch++;
+    slot.promise = (async () => {
+      try {
+        let body = this.tileCache ? await this.cached(url, etag, max, signal) : null;
+        if (!body) body = (await this.fetchPinned(url, etag, max, signal, live, label, 0)).bytes;
+        if (!body || !live() || !admit(body)) return null;
+        // With a tile cache the validated bytes are in L1 now: the slot only bridged the request in flight.
+        if (this.tileCache) { slot.shared = true; this.prefetched.delete(url); }
+        else slot.bytes = body;
+        return body;
+      } catch {
+        return null;
+      } finally {
+        if (!slot.bytes && this.prefetched.get(url) === slot) this.prefetched.delete(url);
+      }
+    })();
   }
 
   /** Both optional packet routes share retry, version checks and capability detection.
@@ -1537,6 +1761,7 @@ export class VmapClient {
     this.failQueue(err);
     this.listeners.length = 0;
     this.invalidListeners.length = 0;
+    this.firstView = null;
     this.dropSnapshot();
     this.state = 'idle';
   }

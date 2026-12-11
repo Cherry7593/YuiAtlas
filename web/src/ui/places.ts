@@ -1,10 +1,8 @@
 import type { Marker, Player } from '../net/api';
 import type { Vec3 } from '../render/math';
+import { avatarColor, PlaceIndex, type Place, type PlaceKind as Kind } from './placeIndex';
 
-type Kind = 'player' | 'marker';
-/** `yaw` is the Minecraft body yaw in degrees (0 = south/+Z, 90 = west/−X); null for markers. */
-/** `pinned`: false for extension markers, which the extension layer draws itself (they are only indexed here). */
-type Place = { key: string; kind: Kind; name: string; search: string; point: Vec3; yaw: number | null; color: string; pinned: boolean };
+export { avatarColor };
 type Pin = { el: HTMLSpanElement; name: HTMLSpanElement; dir: HTMLElement | null };
 const PAGE = 50, MAX_PINS = 120, DEG = Math.PI / 180;
 const EMPTY: Record<Kind, string> = { player: '当前暂无在线玩家', marker: '当前世界还没有地标' };
@@ -15,12 +13,6 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, te
 }
 function setText(node: Element, text: string): void { if (node.textContent !== text) node.textContent = text; }
 
-/** Stable per-player colour so the avatar block, pin and list row agree across reconnects. */
-export function avatarColor(id: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < id.length; i++) { h ^= id.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return `hsl(${(h >>> 0) % 360} 46% 40%)`;
-}
 function initial(name: string): string { return (Array.from(name.trim())[0] ?? '?').toUpperCase(); }
 
 /** Screen rotation (deg, clockwise from up) of a Minecraft facing, relative to the camera heading. */
@@ -35,8 +27,7 @@ function avatar(p: Place): HTMLElement {
 
 /** Both the accessible index and the lightweight visual labels use the same current-world snapshot. */
 export class Places {
-  private entries = new Map<string, Place>();
-  private groups: Record<Kind, Place[]> = { player: [], marker: [] };
+  private index = new PlaceIndex();
   private tab: Kind = 'player';
   private limit = PAGE;
   private query = '';
@@ -71,21 +62,17 @@ export class Places {
 
   private get open(): boolean { return this.panel.dataset.open !== 'false'; }
 
-  live(players: Player[], markers: Marker[], world: string, listed: readonly Marker[] = []): void {
-    this.entries.clear(); this.groups = { player: [], marker: [] };
-    const add = (kind: Kind, id: string, name: string, point: Vec3, yaw: number | null, pinned = true) => {
-      const key = `${kind}:${id}`;
-      if (this.entries.has(key) || !point.every(Number.isFinite)) return;
-      const entry: Place = { key, kind, name, search: name.toLocaleLowerCase(), point, yaw: yaw !== null && Number.isFinite(yaw) ? yaw : null, color: avatarColor(id), pinned };
-      this.entries.set(key, entry); this.groups[kind].push(entry);
-    };
-    for (const p of players) if (p.world === world) add('player', p.uuid, p.name, [p.x, p.y, p.z], p.yaw);
-    for (const m of markers) add('marker', m.id, m.label, [m.x, m.y, m.z], null);
-    for (const m of listed) add('marker', m.id, m.label, [m.x, m.y, m.z], null, false);
+  /**
+   * `markers` and `listed` are the static half: pass the same arrays again while they are unchanged and only the
+   * players are refreshed (see `PlaceIndex`).
+   */
+  live(players: readonly Player[], markers: readonly Marker[], world: string, listed?: readonly Marker[]): void {
+    const rebuilt = this.index.update(players, markers, world, listed);
     this.dirty = true;
-    setText(document.getElementById('players-count')!, String(this.groups.player.length));
-    setText(document.getElementById('markers-count')!, String(this.groups.marker.length));
-    if (this.open) this.renderList();
+    setText(document.getElementById('players-count')!, String(this.index.groups.player.length));
+    setText(document.getElementById('markers-count')!, String(this.index.groups.marker.length));
+    // The marker list shows nothing a player update can change.
+    if (this.open && (rebuilt || this.tab === 'player')) this.renderList();
   }
 
   private select(kind: Kind): void {
@@ -96,8 +83,7 @@ export class Places {
   }
 
   private filtered(): Place[] {
-    const all = this.groups[this.tab];
-    return this.query ? all.filter(p => p.search.includes(this.query)) : all;
+    return this.index.filtered(this.tab, this.query);
   }
 
   // Keyed rows preserve keyboard focus and scroll position during player position updates.
@@ -113,7 +99,7 @@ export class Places {
         const text = el('span', 'name'); text.append(el('span', 'label'), el('small', 'xyz'));
         row.append(p.kind === 'player' ? avatar(p) : el('i', 'avatar marker', '◆'), text);
         const key = p.key;
-        row.onclick = () => { const place = this.entries.get(key); if (place) this.go(place.point); };
+        row.onclick = () => { const place = this.index.get(key); if (place) this.go(place.point); };
         this.rows.set(key, row);
       }
       if (p.kind === 'player') setText(row.firstElementChild!, initial(p.name));
@@ -123,7 +109,7 @@ export class Places {
       if (this.list.children[i] !== row) this.list.insertBefore(row, this.list.children[i] ?? null);
     }
     if (!places.length) {
-      setText(this.empty, this.query && this.groups[this.tab].length ? NO_MATCH[this.tab] : EMPTY[this.tab]);
+      setText(this.empty, this.query && this.index.groups[this.tab].length ? NO_MATCH[this.tab] : EMPTY[this.tab]);
       this.list.append(this.empty);
     }
     if (places.length > page.length) { if (!this.more.isConnected) this.list.append(this.more); } else this.more.remove();
@@ -137,14 +123,15 @@ export class Places {
     }
     node.append(name); this.layer.append(node);
     const key = p.key;
-    node.onclick = () => { const place = this.entries.get(key); if (place) this.go(place.point); };
+    node.onclick = () => { const place = this.index.get(key); if (place) this.go(place.point); };
     return { el: node, name, dir };
   }
 
   project(center: Vec3, project: (p: Vec3) => [number, number] | null, cameraYaw = 0): void {
     // Do not create thousands of label nodes for a marker-heavy world. Keep all entries in the index.
-    if (this.dirty || (!this.lastCenter || Math.hypot(center[0] - this.lastCenter[0], center[2] - this.lastCenter[2]) > 24) && this.entries.size > MAX_PINS) {
-      const pool = [...(this.showPlayers.checked ? this.groups.player : []), ...(this.showMarkers.checked ? this.groups.marker : [])].filter(p => p.pinned);
+    if (this.dirty || (!this.lastCenter || Math.hypot(center[0] - this.lastCenter[0], center[2] - this.lastCenter[2]) > 24) && this.index.size > MAX_PINS) {
+      // Extension markers draw themselves: only players and server markers are pin candidates.
+      const pool = [...(this.showPlayers.checked ? this.index.groups.player : []), ...(this.showMarkers.checked ? this.index.pinnedMarkers : [])];
       const distance = (p: Place) => (p.point[0] - center[0]) ** 2 + (p.point[2] - center[2]) ** 2;
       if (pool.length > MAX_PINS) pool.sort((a, b) => distance(a) - distance(b));
       this.candidates = pool.slice(0, MAX_PINS); this.lastCenter = [...center]; this.dirty = false;

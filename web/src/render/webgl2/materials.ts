@@ -300,7 +300,8 @@ export async function decodePngRedChannel(bytes: Uint8Array): Promise<Uint8Array
  * Index pages are all fetched + decoded in parallel (raw pixels), then read back one at a time with a single
  * full-page getImageData each. Legacy base64 sheets are decoded one by one exactly as before.
  */
-export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJson, m: Materials, active: () => boolean): Promise<void> {
+export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJson, m: Materials, active: () => boolean,
+  signal?: AbortSignal): Promise<void> {
   const atlasGroups = new Map<number, string[]>();
   const pngGroups = new Map<number, string[]>();
   const layers = new Map(m.resources.layerIds.map((id, i) => [id, i] as const));
@@ -364,6 +365,9 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
     if (rgb.length !== alpha.length * 3) throw new Error('材质调色板长度不一致');
   }
   const abort = new AbortController();
+  // The owner's signal (page session) stops the page downloads at once, not only at the next `check()`.
+  const cancel = () => abort.abort();
+  if (signal?.aborted) cancel(); else signal?.addEventListener('abort', cancel, { once: true });
   type AtlasPage = { red: Uint8Array } | { bitmap: ImageBitmap };
   const pages = [...atlasGroups.keys()].map(async (page): Promise<AtlasPage> => {
     const url = json.atlases?.[page]?.url;
@@ -439,6 +443,8 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
     abort.abort();
     for (const p of pages.slice(next)) p.then(d => { if ('bitmap' in d) d.bitmap.close(); }, () => {});
     throw err;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
   // One-time load step for the static layers; animations refresh their own mip chains afterwards.
   for (const p of m.pages) {

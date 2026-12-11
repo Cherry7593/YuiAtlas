@@ -92,8 +92,9 @@ export async function getJson<T>(fetchFn: FetchFn, url: string, init?: RequestIn
 export class Api {
   constructor(readonly base: string, readonly fetchFn: FetchFn) {}
 
-  meta(): Promise<Meta> {
-    return getJson<Meta>(this.fetchFn, apiUrl(this.base, 'api/v1/meta'), { cache: 'default' });
+  /** Every request takes an optional `signal` (page session or current world): aborting rejects with `AbortError`. */
+  meta(signal?: AbortSignal): Promise<Meta> {
+    return getJson<Meta>(this.fetchFn, apiUrl(this.base, 'api/v1/meta'), { cache: 'default', signal });
   }
 
   markers(world: string): Promise<Marker[]> {
@@ -101,8 +102,8 @@ export class Api {
   }
 
   /** Extension marker sets (raw JSON; validated by `ext/markerSets`). 404 for unknown worlds and older servers. */
-  markerSets(world: string): Promise<unknown> {
-    return getJson<unknown>(this.fetchFn, apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/marker-sets`));
+  markerSets(world: string, signal?: AbortSignal): Promise<unknown> {
+    return getJson<unknown>(this.fetchFn, apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/marker-sets`), { signal });
   }
 
   players(): Promise<Player[]> {
@@ -110,9 +111,9 @@ export class Api {
   }
 
   /** The query is a cache hint; only the response ETag identifies the returned body. */
-  async baked(hash: string): Promise<{ hash: string; json: BakedJson }> {
+  async baked(hash: string, signal?: AbortSignal): Promise<{ hash: string; json: BakedJson }> {
     const url = apiUrl(this.base, `api/v1/resources/baked.json${hash ? `?v=${encodeURIComponent(hash)}` : ''}`);
-    const r = await this.fetchFn(url, { cache: hash ? 'default' : 'no-cache' });
+    const r = await this.fetchFn(url, { cache: hash ? 'default' : 'no-cache', signal });
     if (!r.ok) throw new HttpError(r.status, `${r.status} baked.json`);
     const tag = r.headers.get('ETag');
     if (!tag || !/^"[^"\r\n]+"$/.test(tag)) throw new HttpError(r.status, 'missing baked resource ETag');

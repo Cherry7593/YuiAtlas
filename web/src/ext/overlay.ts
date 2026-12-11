@@ -7,8 +7,8 @@ import type { Marker } from '../net/api';
 import type { Camera } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import type { LayerStore } from './layers';
-import { anchorOf, inRange, type PoiMarker, type VectorMarker } from './markerSets';
-import { drawVectors, type Clip } from './vectorLayer';
+import { anchorOf, inRange, poiInRange, type PoiMarker, type VectorMarker } from './markerSets';
+import { clipView, drawVectors, mayShow, type Clip } from './vectorLayer';
 
 /** At most this many POI elements are placed per frame (distance culling normally keeps far fewer). */
 const MAX_PINS = 400;
@@ -78,7 +78,7 @@ export class ExtOverlay {
     s[0] = eye[0]; s[1] = eye[1]; s[2] = eye[2]; s[3] = camera.yaw; s[4] = camera.pitch; s[5] = camera.fov;
     s[6] = w; s[7] = h; s[8] = dpr; s[9] = this.version;
     this.paint(eye, clip, w, h, dpr);
-    this.place(eye, project, w, h);
+    this.place(eye, clip, project, w, h);
   }
 
   private rebuild(): void {
@@ -137,15 +137,20 @@ export class ExtOverlay {
     }
     if (this.canvas.width !== pw) this.canvas.width = pw;
     if (this.canvas.height !== ph) this.canvas.height = ph;
-    drawVectors(ctx, visible, clip, w, h, dpr);
+    drawVectors(ctx, visible, clip, w, h, dpr, eye);
     this.painted = true;
   }
 
-  private place(eye: Vec3, project: (p: Vec3) => [number, number] | null, w: number, h: number): void {
+  private place(eye: Vec3, clip: Clip, project: (p: Vec3) => [number, number] | null, w: number, h: number): void {
+    if (!this.pois.length && !this.pins.size && !this.openPoint) return;
     const shown = new Set<string>();
+    // Thousands of POIs: range and view are checked inline (no array, no call into the renderer) and only the few
+    // that may be on screen get the exact projection.
+    const view = this.pois.length ? clipView(clip, w, h, eye) : null;
+    const ex = eye[0], ey = eye[1], ez = eye[2];
     for (const { key, m } of this.pois) {
       if (shown.size >= MAX_PINS) break;
-      if (!inRange(m, eye)) continue;
+      if (!poiInRange(m, ex, ey, ez) || (view && !mayShow(view, m.x, m.y, m.z))) continue;
       const pos = project([m.x, m.y, m.z]);
       if (!pos || pos[0] < -64 || pos[1] < -64 || pos[0] > w + 64 || pos[1] > h + 64) continue;
       const pin = this.pins.get(key) ?? this.pin(key, m);
