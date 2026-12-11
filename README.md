@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/icon.svg" alt="YuiAtlas" width="72" height="72" />
+
 # YuiAtlas
 
 **A lightweight, high-definition 3D voxel web map for Paper & Folia.**

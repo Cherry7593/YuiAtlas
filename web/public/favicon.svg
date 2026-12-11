@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" stroke-linejoin="miter">
+  <path d="M10 1.5H62.5V54L54 62.5H1.5V10Z" fill="#fafafa" stroke="#cfd3dc" stroke-width="1.5" />
+  <path d="M55 1.5H62.5V9M1.5 55V62.5H9" fill="none" stroke="#1e2026" stroke-width="2" />
+  <!-- 底层等距地图格网 -->
+  <path d="M32 16L52 27.5L32 39L12 27.5Z" fill="#eceef2" stroke="#1e2026" stroke-width="1.8" />
+  <!-- 左侧体素高块 -->
+  <path d="M14 28.5L32 39V51L14 40.5Z" fill="#1e2026" />
+  <!-- 右侧体素阴影面 -->
+  <path d="M50 28.5L32 39V51L50 40.5Z" fill="#3a3e48" />
+  <!-- 凸起体素塔 -->
+  <path d="M32 13L43 19.3L32 25.6L21 19.3Z" fill="#ffffff" stroke="#1e2026" stroke-width="1.8" />
+  <path d="M21 19.3L32 25.6V35.2L21 28.9Z" fill="#1e2026" />
+  <path d="M43 19.3L32 25.6V35.2L43 28.9Z" fill="#525765" />
+  <!-- 坐标点睛：天蓝定位棱镜 -->
+  <path d="M32 15.8L37 18.8L32 21.8L27 18.8Z" fill="#0ea5e9" />
+</svg>
