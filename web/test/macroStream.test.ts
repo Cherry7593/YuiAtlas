@@ -6,8 +6,11 @@ import {
 } from '../src/net/vmapClient';
 import { Camera, START_DISTANCE } from '../src/render/camera';
 import type { Renderer } from '../src/render/renderer';
-import { DETAIL_RANGES, MAX_DETAIL, STREAM_QUALITY_PRESETS, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
-import type { MacroJob, MeshJob, MeshWorkerPool } from '../src/worker/pool';
+import {
+  DETAIL_RANGES, LOOKAHEAD_MAX, LOOKAHEAD_PROTECT, MAX_DETAIL, MAX_MACRO_TASKS, MAX_UPLOADS_PER_FRAME, STREAM_QUALITY_PRESETS,
+  UPLOAD_BUDGET_MS, WorldStream, rectDistance, type WorldStreamOptions,
+} from '../src/stream/worldStream';
+import { MeshJobError, type JobOptions, type MacroJob, type MeshJob, type MeshWorkerPool } from '../src/worker/pool';
 import { snapshot } from './vmapFixture';
 
 function deferred<T>() {
@@ -326,7 +329,7 @@ describe('dual-layer WorldStream', () => {
     camera.jumpTo([0, 64, 0], 860);
     s.stream.update(camera, 0);
     expect(s.client.macros.size).toBeGreaterThan(0);
-    expect(s.client.macros.size).toBeLessThanOrEqual(6); // 6 concurrent tile requests
+    expect(s.client.macros.size).toBeLessThanOrEqual(MAX_MACRO_TASKS); // concurrent tile requests
     await settle(s, camera, 1);
     expect(s.client.frameLog).toEqual([]); // not a single LOD0 (or any) superchunk request
     expect(s.client.macroLog.length).toBeLessThanOrEqual(25);
@@ -380,7 +383,7 @@ describe('dual-layer WorldStream', () => {
     expect(s.stream.macroActive).toBe(true);
     await settle(s, camera, 1, 'missing');
     expect(s.stream.macroActive).toBe(false);
-    expect(s.client.macroLog.length).toBeLessThanOrEqual(6); // only the first batch was ever asked
+    expect(s.client.macroLog.length).toBeLessThanOrEqual(MAX_MACRO_TASKS); // only the first batch was ever asked
     expect(s.client.frameLog.length).toBeGreaterThan(0);
     expect(s.client.frameLog.some(k => Number(k.split(':')[0]) >= 2)).toBe(true); // far LODs per superchunk again
     expect(s.stream.macroCount + s.stream.detailCount).toBe(s.stream.visible.size); // far LOD2+ count as the base
@@ -622,3 +625,191 @@ describe('dual-layer WorldStream', () => {
     expect(s.client.macroLog.some(k => k.endsWith('@1'))).toBe(true);
   });
 });
+
+// ------------------------------------------------------------------ frame-time upload budget
+
+describe('time-budgeted uploads', () => {
+  /** A stream whose renderer.put costs `cost` ms on a fake clock; `ready` macro meshes finish at once. */
+  async function burst(cost: number, ready: number, options: WorldStreamOptions = {}) {
+    let now = 0;
+    const s = setup(world(-16, 15), { clock: () => now, maxMacroTasks: ready, ...options });
+    const put = s.renderer.put.bind(s.renderer);
+    s.renderer.put = (k, m) => { now += cost; put(k, m); };
+    const camera = new Camera();
+    camera.jumpTo([0, 64, 0], 860);
+    s.stream.update(camera, 0);
+    expect(s.client.macros.size).toBe(ready);
+    for (const k of [...s.client.macros.keys()]) s.client.resolveMacro(k);
+    await flush();
+    s.pool.finishAll();
+    await flush();
+    const queued = () => (s.stream as unknown as { macroFinished: Map<string, unknown> }).macroFinished.size;
+    return { s, camera, queued };
+  }
+
+  it('defaults to a 2.5 ms budget capped at 10 uploads per frame', () => {
+    expect(UPLOAD_BUDGET_MS).toBe(2.5);
+    expect(MAX_UPLOADS_PER_FRAME).toBe(10);
+  });
+
+  it('light meshes: up to 10 uploads in one frame, the rest on the next', async () => {
+    const { s, camera, queued } = await burst(0.1, 16);
+    expect(s.renderer.puts).toHaveLength(MAX_UPLOADS_PER_FRAME);
+    expect(queued()).toBe(6);
+    s.stream.update(camera, 16);
+    expect(s.renderer.puts).toHaveLength(16);
+    expect(queued()).toBe(0);
+  });
+
+  it('heavy meshes yield the frame once the budget is spent (but always upload at least one)', async () => {
+    const medium = await burst(1.5, 8); // 1.5 ms: the second upload ends at 3 ms ≥ 2.5 ms
+    expect(medium.s.renderer.puts).toHaveLength(2);
+    expect(medium.queued()).toBe(6);
+    medium.s.stream.update(medium.camera, 16);
+    expect(medium.s.renderer.puts).toHaveLength(4);
+    const heavy = await burst(6, 8); // one huge redstone mesh blows the budget alone
+    expect(heavy.s.renderer.puts).toHaveLength(1);
+    for (let f = 1; f <= 3; f++) heavy.s.stream.update(heavy.camera, 16 * f);
+    expect(heavy.s.renderer.puts).toHaveLength(4); // one per frame: still progressing
+  });
+
+  it('an explicit uploadsPerFrame is a strict count, whatever the clock says', async () => {
+    const { s, queued } = await burst(50, 8, { uploadsPerFrame: 3 });
+    expect(s.renderer.puts).toHaveLength(3);
+    expect(queued()).toBe(5);
+  });
+});
+
+// ------------------------------------------------------------------ velocity lookahead
+
+describe('velocity lookahead', () => {
+  type Internals = { wants: Map<string, { coord: string; scX: number; scZ: number; priority: number }>;
+    macroWants: Map<string, { key: string; span: number; mx: number; mz: number; priority: number }> };
+
+  /** Pans the focus east at `speed` blocks/ms in 16 ms frames, ending at the centre of superchunk (0, 0). */
+  function pan(s: ReturnType<typeof setup>, camera: Camera, speed: number, frames = 12): number {
+    let t = 0;
+    camera.target[0] = 32 - speed * 16 * frames;
+    for (let f = 0; f <= frames; f++) {
+      s.stream.update(camera, t);
+      camera.target[0] += f < frames ? speed * 16 : 0;
+      t += 16;
+    }
+    camera.target[0] = 32;
+    s.stream.update(camera, (t += 60)); // replans at the final focus, still within the motion window
+    return t;
+  }
+
+  it('leans loading toward the motion but never past the squares around the focus', () => {
+    const s = setup(world(-24, 23));
+    const camera = new Camera();
+    camera.jumpTo([32, 64, 32], 160);
+    camera.yaw = 0;
+    camera.pitch = -1.45; // near top-down, looking north: symmetric east / west
+    pan(s, camera, 0.8);
+    const [lx, lz] = s.stream.lookahead;
+    expect(lx).toBeCloseTo(LOOKAHEAD_MAX, 6); // 0.8 blocks/ms × 600 ms, capped at 192
+    expect(Math.abs(lz)).toBeLessThan(1e-6);
+    const st = s.stream as unknown as Internals;
+    // Detail: the focus superchunk is the most urgent; every protected square precedes every leaned one.
+    const order = [...st.wants.values()].sort((a, b) => a.priority - b.priority);
+    expect(order[0]!.coord).toBe('0:0');
+    const isProtected = (scX: number, scZ: number) => rectDistance(32, 32, 0, scX * 64, scZ * 64, 64) <= LOOKAHEAD_PROTECT;
+    const lastProtected = Math.max(...order.map((w, i) => isProtected(w.scX, w.scZ) ? i : -1));
+    const firstLeaned = order.findIndex(w => !isProtected(w.scX, w.scZ) && w.scX > 0);
+    expect(lastProtected).toBeGreaterThanOrEqual(0);
+    expect(firstLeaned).toBeGreaterThan(lastProtected);
+    // Ahead beats behind at equal distance.
+    expect(st.wants.get('3:0')!.priority).toBeLessThan(st.wants.get('-3:0')!.priority);
+    // Macro layer: no leaned tile ahead overtakes the tile under the focus; ahead beats behind.
+    const focusTile = st.macroWants.get('8:0:0')!;
+    const leaned = [...st.macroWants.values()].filter(w => rectDistance(32, 32, 0, w.mx * w.span * 64, w.mz * w.span * 64, w.span * 64) > LOOKAHEAD_PROTECT &&
+      w.mx * w.span * 64 > 32);
+    expect(leaned.length).toBeGreaterThan(0);
+    for (const w of leaned) expect(w.priority).toBeGreaterThan(focusTile.priority);
+    // ...and every one of them is more urgent than the same tile seen from the same pose at rest.
+    const rest = setup(world(-24, 23));
+    rest.stream.update(camera, 0);
+    const still = (rest.stream as unknown as Internals).macroWants;
+    for (const w of leaned) expect(w.priority).toBeLessThan(still.get(w.key)!.priority);
+    for (const [k, w] of st.macroWants) if (w.mx * w.span * 64 + w.span * 64 <= 32) expect(w.priority).toBe(still.get(k)!.priority); // behind: untouched
+  });
+
+  it('is symmetric at rest, and resets after a pause or a teleport', () => {
+    const s = setup(world(-24, 23));
+    const camera = new Camera();
+    camera.jumpTo([32, 64, 32], 160);
+    camera.yaw = 0;
+    camera.pitch = -1.45;
+    s.stream.update(camera, 0);
+    s.stream.update(camera, 100);
+    expect(s.stream.lookahead).toEqual([0, 0]);
+    const st = s.stream as unknown as Internals;
+    expect(st.wants.get('3:0')!.priority).toBeCloseTo(st.wants.get('-3:0')!.priority, 6);
+    let t = pan(s, camera, 0.8);
+    expect(s.stream.lookahead[0]).toBeGreaterThan(0);
+    s.stream.update(camera, (t += 200)); // resting > 120 ms
+    expect(s.stream.lookahead).toEqual([0, 0]);
+    t = pan(s, camera, 0.8);
+    camera.target[0] += 1000; // teleport (marker jump)
+    s.stream.update(camera, (t += 16));
+    expect(s.stream.lookahead).toEqual([0, 0]);
+  });
+});
+
+// ------------------------------------------------------------------ pool queue integration
+
+describe('WorldStream ↔ pool queue', () => {
+  it('passes priorities and abort signals; a cancelled mesh job still queued frees its slot at once', async () => {
+    const s = setup(world(0, 15));
+    const opts: JobOptions[] = [];
+    const macro = s.pool.macro.bind(s.pool);
+    // Emulates MeshWorkerPool: an abort while the job is still queued rejects it with CancelledError.
+    s.pool.macro = (job: MacroJob, o?: JobOptions) => {
+      opts.push(o ?? {});
+      const p = macro(job);
+      o?.signal?.addEventListener('abort', () => {
+        const i = s.pool.macroJobs.findIndex(j => j.job === job);
+        if (i >= 0) s.pool.macroJobs.splice(i, 1)[0]!.result.reject(new CancelledError());
+      });
+      return p;
+    };
+    const camera = new Camera();
+    camera.jumpTo([512, 64, 512], 860);
+    s.stream.update(camera, 0);
+    for (const k of [...s.client.macros.keys()]) s.client.resolveMacro(k);
+    await flush();
+    expect(opts).toHaveLength(4);
+    expect(opts.every(o => Number.isFinite(o.priority) && o.signal instanceof AbortSignal && !o.signal.aborted)).toBe(true);
+    expect(s.stream.macroInFlight).toBe(4);
+    camera.jumpTo([512, 64, 512], 6000); // the four children are no longer wanted
+    s.stream.update(camera, 200);
+    expect(opts.every(o => o.signal!.aborted)).toBe(true);
+    await flush();
+    expect(s.pool.macroJobs).toHaveLength(0);
+    expect(s.stream.macroInFlight).toBe(1); // only the new 16:0:0 fetch: no orphan lingers
+    expect(s.errors).toEqual([]);
+  });
+});
+
+describe('WorldStream cache eviction on refused bytes', () => {
+  it('forgets cached bytes only when the worker refused the data itself', async () => {
+    const s = setup(world(0, 15));
+    const forgotten: string[] = [];
+    (s.client as unknown as { forget: (d: MacroData) => void }).forget = d => forgotten.push(`${d.span}:${d.mx}:${d.mz}`);
+    const camera = new Camera();
+    camera.jumpTo([512, 64, 512], 860);
+    s.stream.update(camera, 0);
+    for (const k of [...s.client.macros.keys()]) s.client.resolveMacro(k);
+    await flush();
+    const jobs = s.pool.macroJobs.splice(0);
+    expect(jobs).toHaveLength(4);
+    jobs[0]!.result.reject(new MeshJobError('crc32 mismatch', true));
+    jobs[1]!.result.reject(new MeshJobError('unknown palette x', false));
+    jobs[2]!.result.reject(new Error('pool disposed'));
+    jobs[3]!.result.reject(new Error('worker error: boom'));
+    await flush();
+    expect(forgotten).toEqual([`8:${jobs[0]!.job.mx}:${jobs[0]!.job.mz}`]);
+  });
+});
+

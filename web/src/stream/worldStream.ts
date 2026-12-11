@@ -12,15 +12,19 @@
  *
  * Detail layer details:
  *
- * - Plans at most every ~100 ms (immediately after a snapshot change): a bucketed spatial index limits
+ * - Plans at most every ~60 ms (immediately after a snapshot change): a bucketed spatial index limits
  *   the directory lookup to the coordinate range around the focus point.
  * - Near-first, forward-biased priorities; LOD 0..4 picked by eye distance including camera height,
- *   with hysteresis on both the LOD bands and the candidate radius.
- * - At most `maxTasks` (default 6) fetch+mesh tasks. Tasks leaving the candidate set (or whose LOD
- *   changed) are cancelled; a cancelled mesh job keeps its worker slot until it settles, then is dropped.
+ *   with hysteresis on both the LOD bands and the candidate radius. While the focus moves, squares ahead of
+ *   the smoothed motion (velocity lookahead, at most 192 blocks) are leaned forward, never past the squares
+ *   around the focus itself.
+ * - At most `maxTasks` (default 12) fetch+mesh tasks. Tasks leaving the candidate set (or whose LOD
+ *   changed) are cancelled; a mesh job still queued in the pool is dropped at once, a running one keeps its
+ *   worker slot until it settles, then is dropped.
  * - New meshes replace the displayed one atomically (`renderer.put` on the same key). Meshes outside the
  *   view stay resident until a GPU byte budget forces least-recently-used eviction.
- * - At most `uploadsPerFrame` (default 3) meshes are uploaded between two `update` calls (one per frame);
+ * - Uploads between two `update` calls (one per frame) are bounded by a time budget (default 2.5 ms of
+ *   `renderer.put`, at least one mesh, at most 10; an explicit `uploadsPerFrame` is a plain count instead);
  *   a burst of finished worker jobs waits in a small queue instead of stalling a single frame. The queue is
  *   hard-bounded (2 × maxTasks, running tasks reserve their slot): while it is full no new fetch starts, so a paused tab cannot pile meshes up.
  *   A frame replans before uploading: queued meshes the new view no longer wants are dropped, the rest go nearest-first.
@@ -46,15 +50,15 @@
  *   failing jobs) and refetches the frame: its transferred buffer is detached by then.
  */
 import { SHARD_SPAN, shardOf, type ShardView } from '../net/shards';
-import { CancelledError, StaleSnapshotError, type FrameData, type SnapshotChange, type VmapClient } from '../net/vmapClient';
+import { CancelledError, StaleSnapshotError, type FrameData, type MacroData, type SnapshotChange, type VmapClient } from '../net/vmapClient';
 import type { MeshResult } from '../mesh/vertex';
 import type { Camera } from '../render/camera';
 import type { Renderer } from '../render/renderer';
-import type { MeshWorkerPool } from '../worker/pool';
+import { MeshJobError, type MeshWorkerPool } from '../worker/pool';
 
 export const SUPER_CHUNK = 64;
-export const PLAN_INTERVAL_MS = 100;
-export const MAX_TASKS = 6;
+export const PLAN_INTERVAL_MS = 60;
+export const MAX_TASKS = 12;
 /**
  * Upper eye distance (blocks) of LOD 0..3; anything farther is LOD 4. The 480-block opening view sits in
  * LOD 2..4 (light, fills the landscape at once); zooming in to ~100 blocks swaps the area ahead to LOD 1 → 0.
@@ -65,7 +69,23 @@ export const RADIUS_HYSTERESIS = 0.1;
 export const VIEW_DISTANCE = 1024;
 export const MAX_RADIUS = 3072;
 export const GPU_BUDGET_BYTES = 256 * 1024 * 1024;
-export const UPLOADS_PER_FRAME = 3;
+/** Upload time budget per frame (ms spent in `renderer.put`); the first upload of a frame always runs. */
+export const UPLOAD_BUDGET_MS = 2.5;
+/** Upload count ceiling per frame under the time budget. */
+export const MAX_UPLOADS_PER_FRAME = 10;
+/** Velocity lookahead: the lead is the smoothed focus velocity times this horizon… */
+export const LOOKAHEAD_MS = 600;
+/** …capped to this many blocks. */
+export const LOOKAHEAD_MAX = 192;
+/** A focus jump farther than this between two updates is a teleport: the velocity resets. */
+export const LOOKAHEAD_JUMP = 256;
+/** Squares within this horizontal distance of the focus are never leaned past. */
+export const LOOKAHEAD_PROTECT = 96;
+/** Largest priority discount (fraction) for squares straight along the motion at full lead. */
+const LEAD_BIAS = 0.3;
+/** Velocity smoothing time constant, and how long the focus must rest before the lead drops to zero. */
+const VELOCITY_SMOOTH_MS = 120;
+const STILL_MS = 120;
 /** Detail layer bands while macro tiles are available: pure LOD0 (1×1×1) below 420 blocks; macro LOD1 (2×2) takes over seamlessly outside. */
 export const DETAIL_RANGES: readonly number[] = [420];
 /** Detail superchunks at most (100% dedicated to true 1×1×1 LOD0 while macro LOD1 covers the midground). */
@@ -75,7 +95,7 @@ export const MACRO_LOD_RANGES: readonly number[] = [900, 2000, 3800];
 /** Macro candidate radius around the focus at ground level; grows by twice the camera height. */
 export const MACRO_VIEW_DISTANCE = 2400;
 export const MACRO_MAX_RADIUS = 9000;
-export const MAX_MACRO_TASKS = 6;
+export const MAX_MACRO_TASKS = 8;
 export const MACRO_BUDGET_BYTES = 256 * 1024 * 1024;
 
 /** Streaming LOD/budget presets paired with HUD quality chips (极清 / 光影 / 流畅). */
@@ -123,8 +143,15 @@ export interface WorldStreamOptions {
   maxTasks?: number;
   planIntervalMs?: number;
   lodRanges?: readonly number[];
-  /** Mesh uploads between two `update` calls; the rest wait for the next frames. */
+  /**
+   * Fixed mesh upload count between two `update` calls (no time budget); the rest wait for the next frames.
+   * Default: time budgeted (`uploadBudgetMs`, at most `MAX_UPLOADS_PER_FRAME`).
+   */
   uploadsPerFrame?: number;
+  /** Upload time budget per frame in ms (ignored with an explicit `uploadsPerFrame`). */
+  uploadBudgetMs?: number;
+  /** Clock for the upload budget (default `performance.now`). */
+  clock?: () => number;
   /** Detail LOD0 / LOD1 upper eye distances while the macro layer is active. */
   detailRanges?: readonly number[];
   maxDetail?: number;
@@ -247,6 +274,8 @@ interface Task {
   stage: 'fetch' | 'mesh';
   /** Cancelled while its worker job runs: still occupies a slot, result is discarded. */
   orphan: boolean;
+  /** Aborted on cancel: drops the mesh job while it still waits in the pool queue. */
+  abort: AbortController;
 }
 
 /** `snapshot`: FrameData epoch the mesh was built from; older than a partial invalidation = stale. */
@@ -343,10 +372,18 @@ export class WorldStream {
   private readonly maxTasks: number;
   private readonly interval: number;
   private readonly lodRanges: readonly number[];
-  private readonly uploadsPerFrame: number;
+  private readonly uploadCap: number;
+  /** Infinity with an explicit `uploadsPerFrame` (count only). */
+  private readonly uploadBudget: number;
+  private readonly clock: () => number;
   /** Finished meshes waiting for an upload slot, nearest first since the last plan. */
   private readonly finished = new Map<string, Ready<Task>>();
   private uploads = 0;
+  /** Time spent uploading since the last `update`. */
+  private uploadMs = 0;
+  /** Smoothed horizontal focus motion (blocks/ms) and the resulting lookahead offset. */
+  private readonly motion = { x: NaN, z: NaN, t: 0, movedAt: 0, vx: 0, vz: 0 };
+  private lead: [number, number] = [0, 0];
 
   private disposed = false;
   /** Bumped on every full invalidation; tasks from an older generation never upload. */
@@ -415,7 +452,14 @@ export class WorldStream {
     this.maxTasks = options.maxTasks ?? MAX_TASKS;
     this.interval = options.planIntervalMs ?? PLAN_INTERVAL_MS;
     this.lodRanges = options.lodRanges ?? LOD_RANGES;
-    this.uploadsPerFrame = Math.max(1, options.uploadsPerFrame ?? UPLOADS_PER_FRAME);
+    if (options.uploadsPerFrame !== undefined) {
+      this.uploadCap = Math.max(1, options.uploadsPerFrame);
+      this.uploadBudget = Infinity;
+    } else {
+      this.uploadCap = MAX_UPLOADS_PER_FRAME;
+      this.uploadBudget = Math.max(0, options.uploadBudgetMs ?? UPLOAD_BUDGET_MS);
+    }
+    this.clock = options.clock ?? (() => performance.now());
     this.detailRanges = options.detailRanges ?? DETAIL_RANGES;
     this.maxDetail = options.maxDetail ?? MAX_DETAIL;
     this.macroLodRanges = options.macroLodRanges ?? MACRO_LOD_RANGES;
@@ -510,6 +554,93 @@ export class WorldStream {
     return this.bytes + this.macroBytes;
   }
 
+  /** Current velocity lookahead offset `[dx, dz]` in blocks (zero at rest or right after a jump). */
+  get lookahead(): readonly [number, number] {
+    return this.lead;
+  }
+
+  /** Smooths the horizontal focus velocity into a capped lead; teleports, long gaps and rest reset it. */
+  private track(camera: Camera, now: number): void {
+    const f = camera.focus(), m = this.motion;
+    const x = f[0], z = f[2];
+    const dt = now - m.t;
+    if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(m.x) || dt < 0 || dt > 1000) {
+      Object.assign(m, { x, z, t: now, movedAt: now, vx: 0, vz: 0 });
+      this.lead = [0, 0];
+      return;
+    }
+    if (dt === 0) return;
+    const dx = x - m.x, dz = z - m.z, dist = Math.hypot(dx, dz);
+    m.x = x; m.z = z; m.t = now;
+    if (dist > LOOKAHEAD_JUMP) {
+      m.vx = 0; m.vz = 0; m.movedAt = now;
+    } else if (dist < 1e-3) {
+      if (now - m.movedAt >= STILL_MS) { m.vx = 0; m.vz = 0; }
+    } else {
+      m.movedAt = now;
+      const a = 1 - Math.exp(-dt / VELOCITY_SMOOTH_MS);
+      m.vx += (dx / dt - m.vx) * a;
+      m.vz += (dz / dt - m.vz) * a;
+    }
+    let lx = m.vx * LOOKAHEAD_MS, lz = m.vz * LOOKAHEAD_MS;
+    const len = Math.hypot(lx, lz);
+    if (len < 1) lx = lz = 0;
+    else if (len > LOOKAHEAD_MAX) { lx *= LOOKAHEAD_MAX / len; lz *= LOOKAHEAD_MAX / len; }
+    this.lead = [lx, lz];
+  }
+
+  /**
+   * Leans the priorities of squares ahead of the motion forward (discount up to `LEAD_BIAS` × alignment × lead
+   * strength). Squares within `LOOKAHEAD_PROTECT` of `(ox, oz)` keep theirs, and no leaned square drops below the
+   * least urgent of them: the view centre always loads first.
+   */
+  private applyLead<T extends { priority: number }>(items: Iterable<T>, rect: (w: T) => readonly [number, number, number],
+    ox: number, oz: number): void {
+    const [lx, lz] = this.lead;
+    const len = Math.hypot(lx, lz);
+    if (len < 1) return;
+    const strength = LEAD_BIAS * Math.min(1, len / LOOKAHEAD_MAX);
+    const ahead: [T, number][] = [];
+    let floor = -Infinity;
+    for (const w of items) {
+      const [x0, z0, size] = rect(w);
+      if (rectDistance(ox, oz, 0, x0, z0, size) <= LOOKAHEAD_PROTECT) {
+        if (w.priority > floor) floor = w.priority;
+        continue;
+      }
+      const tx = x0 + size / 2 - ox, tz = z0 + size / 2 - oz;
+      const dot = (tx * lx + tz * lz) / (Math.hypot(tx, tz) * len);
+      if (dot > 0) ahead.push([w, w.priority * (1 - strength * dot)]);
+    }
+    const above = floor === -Infinity ? -Infinity : floor + Math.abs(floor) * 1e-9 + 1e-9;
+    for (const [w, p] of ahead) if (w.priority > above) w.priority = Math.max(p, above);
+  }
+
+  /**
+   * A worker refused these very bytes (CRC, Zstd, format; not a cancel, a pool/worker failure or an id the shared
+   * palette does not know yet): never replay a cached bad copy.
+   */
+  private forgetRefused(data: FrameData | MacroData, e: unknown): void {
+    if (!(e instanceof MeshJobError) || !e.dataError || this.paletteMismatch(e)) return;
+    const c = this.client as Partial<Pick<VmapClient, 'forget'>>;
+    if (typeof c.forget === 'function') c.forget.call(this.client, data);
+  }
+
+  /** Room left in this frame's upload budget (the first upload of a frame always fits). */
+  private canUpload(): boolean {
+    return this.uploads < this.uploadCap && (this.uploads === 0 || this.uploadMs < this.uploadBudget);
+  }
+
+  private timedUpload(install: () => void): void {
+    const t0 = this.uploadBudget === Infinity ? 0 : this.clock();
+    this.uploads++;
+    try {
+      install();
+    } finally {
+      if (this.uploadBudget !== Infinity) this.uploadMs += this.clock() - t0;
+    }
+  }
+
   /** Sharded worlds have no VMAP header; plain clients (and test doubles) only expose the header's. */
   private clientDimension(): number {
     return this.client.sharded ? this.client.dimension : this.client.header?.dimension ?? -1;
@@ -533,6 +664,8 @@ export class WorldStream {
       if (this.client.lastError) this.onError(this.client.lastError);
     }
     this.uploads = 0;
+    this.uploadMs = 0;
+    this.track(camera, now);
     // Replan before uploading: a view change drops the queued meshes it no longer wants and reorders the rest.
     if ((this.dirty || now - this.lastPlan >= this.interval) && this.ready()) {
       this.dirty = false;
@@ -685,8 +818,9 @@ export class WorldStream {
     const tag = this.client.sharded ? this.client.paletteEtag : this.snapshot;
     const key = `${this.prefix}palette:${tag}`;
     if (key === this.paletteKey) return;
-    // Workers process messages in order: jobs already posted with the old key finish first.
     this.pool.setPalette(key, pal.blockStates, pal.biomes);
+    // Workers process messages in order (jobs already posted with the old key finish first), and the pool keeps a
+    // dropped palette alive for the jobs it still queues on the main thread.
     if (this.paletteKey) this.pool.dropPalette(this.paletteKey);
     this.paletteKey = key;
   }
@@ -840,6 +974,8 @@ export class WorldStream {
         },
       );
     }
+    // Lookahead only reorders loading: the wanted set (and its sticky cap) never depends on the motion.
+    this.applyLead(wants.values(), w => [w.scX * SUPER_CHUNK, w.scZ * SUPER_CHUNK, SUPER_CHUNK], macro ? dcx : cx, macro ? dcz : cz);
     this.wants = wants;
     for (const task of [...this.tasks.values()]) {
       const w = wants.get(task.coord);
@@ -931,6 +1067,10 @@ export class WorldStream {
         }
       }
     }
+    this.applyLead(wants.values(), w => {
+      const size = w.span * SUPER_CHUNK;
+      return [w.mx * size, w.mz * size, size];
+    }, cx, cz);
     this.macroWants = wants;
     for (const task of [...this.macroTasks.values()]) {
       const w = wants.get(task.key);
@@ -1003,11 +1143,13 @@ export class WorldStream {
 
   private cancelMacro(task: MacroTask): void {
     if (this.macroTasks.get(task.key) === task) this.macroTasks.delete(task.key);
-    if (task.stage === 'fetch') task.abort.abort();
-    else if (!task.orphan) {
+    if (task.stage === 'mesh' && !task.orphan) {
       task.orphan = true;
       this.macroOrphans++;
     }
+    // Stops the fetch, or drops the mesh job while it still waits in the pool queue (its rejection frees the
+    // orphan slot on the next microtask instead of after a whole worker job).
+    task.abort.abort();
   }
 
   private currentMacro(task: MacroTask, snapshot: number | null): boolean {
@@ -1039,8 +1181,9 @@ export class WorldStream {
           mesh = await this.pool.macro({
             paletteKey, lod: task.lod, span: task.span, mx: task.mx, mz: task.mz, payload: data.bytes,
             skyDefault: this.dimension === 1 ? 0 : 15,
-          });
+          }, { priority: this.macroWants.get(task.key)?.priority ?? 0, signal: task.abort.signal });
         } catch (e) {
+          this.forgetRefused(data, e);
           if (retried || !this.paletteMismatch(e) || !this.currentMacro(task, data.snapshot)) throw e;
           // A shard uses ids newer than the installed palette. The payload was transferred (detached):
           // refresh the palette once, then refetch the tile.
@@ -1051,10 +1194,8 @@ export class WorldStream {
         }
         if (!this.currentMacro(task, data.snapshot)) return;
         const ready = { task, mesh, snapshot: data.snapshot };
-        if (this.uploads < this.uploadsPerFrame) {
-          this.uploads++;
-          this.installMacro(ready);
-        } else this.macroFinished.set(task.key, ready);
+        if (this.canUpload()) this.timedUpload(() => this.installMacro(ready));
+        else this.macroFinished.set(task.key, ready);
         return;
       }
     } catch (e) {
@@ -1169,7 +1310,9 @@ export class WorldStream {
     while (this.tasks.size + this.orphans < this.maxTasks && this.finished.size + this.tasks.size < this.maxTasks * 2 && this.head < this.queue.length) {
       const w = this.queue[this.head++]!;
       if (this.wants.get(w.coord) !== w || !this.startable(w)) continue;
-      const task: Task = { coord: w.coord, scX: w.scX, scZ: w.scZ, lod: w.lod, gen: this.gen, stage: 'fetch', orphan: false };
+      const task: Task = {
+        coord: w.coord, scX: w.scX, scZ: w.scZ, lod: w.lod, gen: this.gen, stage: 'fetch', orphan: false, abort: new AbortController(),
+      };
       this.tasks.set(w.coord, task);
       void this.run(task, w.priority);
     }
@@ -1182,6 +1325,7 @@ export class WorldStream {
       task.orphan = true;
       this.orphans++;
     }
+    task.abort.abort(); // a mesh job still queued in the pool never reaches a worker
   }
 
   private current(task: Task, data: FrameData | null): boolean {
@@ -1208,8 +1352,9 @@ export class WorldStream {
           mesh = await this.pool.mesh({
             paletteKey, lod: task.lod, scX: task.scX, scZ: task.scZ, compressed: data.bytes,
             crc32: data.entry.crc32, rawSize: data.entry.uncompressedSize, skyDefault: this.dimension === 1 ? 0 : 15,
-          });
+          }, { priority: this.wants.get(task.coord)?.priority ?? priority, signal: task.abort.signal });
         } catch (e) {
+          this.forgetRefused(data, e);
           if (retried || !this.paletteMismatch(e) || !this.current(task, data)) throw e;
           // A shard uses ids newer than the installed palette. The frame buffer was transferred (detached):
           // refresh the palette once, then refetch the frame.
@@ -1220,10 +1365,8 @@ export class WorldStream {
         }
         if (!this.current(task, data)) return;
         const ready = { task, mesh, snapshot: data.snapshot };
-        if (this.uploads < this.uploadsPerFrame) {
-          this.uploads++;
-          this.install(ready);
-        } else this.finished.set(task.coord, ready);
+        if (this.canUpload()) this.timedUpload(() => this.install(ready));
+        else this.finished.set(task.coord, ready);
         return;
       }
     } catch (e) {
@@ -1257,12 +1400,11 @@ export class WorldStream {
   private drain<T extends { gen: number; lod: number }>(finished: Map<string, Ready<T>>, wants: ReadonlyMap<string, { lod: number }>,
     since: ReadonlyMap<string, number>, install: (r: Ready<T>) => void, fail: (task: T, err: Error) => void): void {
     for (const [key, r] of finished) {
-      if (this.uploads >= this.uploadsPerFrame) break;
+      if (!this.canUpload()) break;
       finished.delete(key);
       if (wants.get(key)?.lod !== r.task.lod || !this.live(r.task.gen, r.snapshot, since.get(key))) continue;
-      this.uploads++;
       try {
-        install(r);
+        this.timedUpload(() => install(r));
       } catch (e) {
         // Same as an immediate upload failure: keep the old mesh, back off, never break the frame loop.
         fail(r.task, toError(e));

@@ -3,7 +3,7 @@ import { emptyMesh, type MeshResult } from '../src/mesh/vertex';
 import { CancelledError, type ClientState, type FrameData, type SnapshotChange, type VmapClient } from '../src/net/vmapClient';
 import { Camera } from '../src/render/camera';
 import type { Renderer } from '../src/render/renderer';
-import { GPU_BUDGET_BYTES, LOD_RANGES, MAX_TASKS, pickLod, superChunkDistance, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
+import { GPU_BUDGET_BYTES, LOD_RANGES, MAX_TASKS, PLAN_INTERVAL_MS, pickLod, superChunkDistance, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
 import type { MeshJob, MeshWorkerPool } from '../src/worker/pool';
 
 function deferred<T>() {
@@ -275,23 +275,24 @@ describe('WorldStream lifecycle', () => {
 });
 
 describe('WorldStream scheduling', () => {
-  it('replans at most every 100 ms and cancels tasks that leave the candidates', () => {
+  it('replans at most every PLAN_INTERVAL_MS and cancels tasks that leave the candidates', () => {
     const { client, stream } = setup(grid(3), {}, true);
     const cam = topCamera(32, 32);
     stream.update(cam, 0);
-    expect(client.requested()).toHaveLength(6);
+    expect(PLAN_INTERVAL_MS).toBe(60);
+    expect(client.requested()).toHaveLength(MAX_TASKS);
     cam.target = [-100_000, 64, 32];
-    stream.update(cam, 50);
+    stream.update(cam, PLAN_INTERVAL_MS / 2);
     expect(client.cancelled).toEqual([]);
-    stream.update(cam, 99);
+    stream.update(cam, PLAN_INTERVAL_MS - 1);
     expect(client.cancelled).toEqual([]);
-    stream.update(cam, 100);
-    expect(client.cancelled).toHaveLength(6);
+    stream.update(cam, PLAN_INTERVAL_MS);
+    expect(client.cancelled).toHaveLength(MAX_TASKS);
     expect(client.requested()).toEqual([]);
     expect(stream.inFlight).toBe(0);
     cam.target = [32, 64, 32];
-    stream.update(cam, 200);
-    expect(client.requested()).toHaveLength(6); // cancelled fetches released their slots
+    stream.update(cam, 2 * PLAN_INTERVAL_MS);
+    expect(client.requested()).toHaveLength(MAX_TASKS); // cancelled fetches released their slots
   });
 
   it('prefers the superchunk ahead of the camera at equal distance', () => {
@@ -561,7 +562,7 @@ describe('WorldStream M3 defaults', () => {
   });
 
   it('uploads at most uploadsPerFrame meshes between frames and queues the rest', async () => {
-    const { client, pool, renderer, stream } = setup(grid(1), { uploadsPerFrame: 2 }, true);
+    const { client, pool, renderer, stream } = setup(grid(1), { uploadsPerFrame: 2, maxTasks: 6 }, true);
     const cam = topCamera(32, 32);
     stream.update(cam, 0);
     const req = client.requested();

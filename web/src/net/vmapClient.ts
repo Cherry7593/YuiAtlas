@@ -12,7 +12,13 @@ import {
   HEADER_SIZE, LOD_LEVELS, MAX_BLOCK, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
   type VmapEntry, type VmapHeader, type VmapPalette,
 } from '../vmap/format';
-import { MACRO_MAX_BYTES } from '../vmap/macro';
+import { MACRO_MAX_BYTES, decodeMacro } from '../vmap/macro';
+import type { TileCache } from './tileCache';
+
+/** Default concurrent frame requests: HTTP/2 multiplexes them over one connection. */
+export const DEFAULT_CONCURRENCY = 16;
+export const DEFAULT_SHARD_CONCURRENCY = 8;
+export const DEFAULT_SHARD_CACHE = 64;
 
 export class StaleSnapshotError extends Error {
   constructor(message = 'VMAP snapshot changed (412)') {
@@ -82,11 +88,14 @@ export interface VmapClientOptions {
   paletteUrl?: string | null;
   /** Dimension id (0 overworld, 1 nether, 2 end) from `/meta`; sharded worlds have no VMAP header to read it from. */
   dimension?: number;
-  /** Concurrent shard coordinate loads (default 4). */
+  /** Concurrent shard coordinate loads (default 8). */
   shardConcurrency?: number;
-  /** Loaded shards kept outside every view, least recently used first out (default 32). */
+  /** Loaded shards kept outside every view, least recently used first out (default 64). */
   shardCache?: number;
+  /** Concurrent frame requests (default 16). */
   concurrency?: number;
+  /** Two-level cache of immutable version-pinned responses (`/macro`, `/frame`, `/coords`, `/palette`); null = none. */
+  tileCache?: TileCache | null;
   retries?: number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -383,15 +392,17 @@ export class VmapClient {
   macroSupported: boolean | null = null;
   // Only a second 412 on a *rebuilt* snapshot with the same ETag disables that packet route.
   private readonly packetRejected: Partial<Record<'macro' | 'frame', { etag: string; snapshot: number }>> = {};
+  private readonly tileCache: TileCache | null;
 
   constructor(readonly url: string, private readonly fetchFn: FetchFn, opts: VmapClientOptions = {}) {
-    this.concurrency = opts.concurrency ?? 6;
+    this.concurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
+    this.tileCache = opts.tileCache ?? null;
     this.retries = opts.retries ?? 3;
     if (!Number.isSafeInteger(this.concurrency) || this.concurrency < 1 || !Number.isSafeInteger(this.retries) || this.retries < 0)
       throw new RangeError('invalid VMAP request limits');
     this.sleep = opts.sleep ?? defaultSleep;
-    this.shardConcurrency = opts.shardConcurrency ?? 4;
-    this.shardCache = opts.shardCache ?? 32;
+    this.shardConcurrency = opts.shardConcurrency ?? DEFAULT_SHARD_CONCURRENCY;
+    this.shardCache = opts.shardCache ?? DEFAULT_SHARD_CACHE;
     if (!Number.isSafeInteger(this.shardConcurrency) || this.shardConcurrency < 1 || !Number.isSafeInteger(this.shardCache) || this.shardCache < 0)
       throw new RangeError('invalid shard limits');
     this.dimensionHint = opts.dimension ?? 0;
@@ -736,12 +747,15 @@ export class VmapClient {
   /** `GET /palette` pinned to `tag`: 8-byte LE `[rawSize, crc32]` header plus one Zstd frame. 412 → StaleSnapshotError. */
   private async fetchPalette(tag: string, signal: AbortSignal): Promise<VmapPalette> {
     this.stats.palette++;
-    const res = await this.getPinned(versioned(this.paletteUrl!, tag), tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette');
+    const url = versioned(this.paletteUrl!, tag);
+    const res = await this.getPinned(url, tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette');
     if (res.status === 412) throw new StaleSnapshotError('palette changed (412)');
     const body = res.bytes;
     if (!body || body.length <= 8) throw new HttpError(res.status, `palette: unusable ${res.status} response`);
     const v = new DataView(body.buffer, body.byteOffset, 8);
-    return decodePalette(unpack(body.subarray(8), v.getUint32(4, true), v.getUint32(0, true)));
+    const palette = decodePalette(unpack(body.subarray(8), v.getUint32(4, true), v.getUint32(0, true)));
+    this.keep(url, tag, body);
+    return palette;
   }
 
   /** Pins a sharded snapshot: manifest + palette. Returns false when the world stopped being sharded meanwhile. */
@@ -968,6 +982,7 @@ export class VmapClient {
         if (res.status === 412 || res.status === 404) throw new StaleSnapshotError();
         const coords = res.bytes && decodeCoords(res.bytes, s.count);
         if (!coords || !inShard(coords, s.x, s.z)) throw new HttpError(res.status, `invalid coordinate list for shard ${s.key}`);
+        this.keep(url, etag, res.bytes!);
         // New content may use palette ids that are still loading: the palette change is announced first.
         while (this.paletteLoad) await abortable(this.paletteLoad.promise.catch(() => {}), signal);
         checked(signal);
@@ -1025,7 +1040,12 @@ export class VmapClient {
           ? await this.routeBytes('coords', etag, 8 + 8 * count, ws) : null;
         checked(ws);
         const list = bytes && decodeCoords(bytes, count);
-        if (bytes && !list) this.disabled.add('coords');
+        // Only a list that decodes is cached; a refused one (possibly a bad cached copy) is forgotten.
+        if (list) this.keep(versioned(this.coordsUrl!, etag), etag, bytes);
+        else if (bytes) {
+          this.forgetCoords(etag);
+          this.disabled.add('coords');
+        }
         const directory = list ? null : await this.fetchDirectory(etag, length, header, ws);
         return { directory, coords: list ?? lod0Coords(directory!) };
       };
@@ -1065,6 +1085,7 @@ export class VmapClient {
       const dir = await this.fetchDirectory(etag, this.length, this.header!, signal);
       checked(signal);
       if (!sameCoords(dir, this.coords)) {
+        this.forgetCoords(etag);
         this.disabled.add('coords');
         throw new StaleSnapshotError('directory disagrees with /coords');
       }
@@ -1100,15 +1121,22 @@ export class VmapClient {
   private async routeBytes(route: 'coords' | 'index', etag: string, size: number, signal: AbortSignal): Promise<Uint8Array | null> {
     const url = route === 'coords' ? this.coordsUrl : this.indexUrl;
     if (!url || this.disabled.has(route) || this.rejected[route] === etag) return null;
+    const target = versioned(url, etag);
+    if (route === 'coords' && this.tileCache) {
+      const hit = await this.tileCache.get(target, etag);
+      checked(signal);
+      if (hit && hit.byteLength === size) return new Uint8Array(hit);
+    }
     this.stats[route]++;
     let r: Response | undefined;
     try {
-      r = await this.pinnedFetch(versioned(url, etag), etag, signal);
+      r = await this.pinnedFetch(target, etag, signal);
       checked(signal);
       if (r.status === 412) {
         this.rejected[route] = etag;
         throw new StaleSnapshotError();
       }
+      // The caller caches /coords once it decodes (`keep`).
       if (r.status === 200 && r.headers.get('ETag') === etag) return await exactBody(r, size, signal);
       if (r.status !== 429 && r.status < 500) this.disabled.add(route);
     } catch (e) {
@@ -1208,7 +1236,42 @@ export class VmapClient {
     const etag = this.etag, snapshot = this.snapshot;
     const url = versioned(this.macroUrl, etag, `lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`);
     const body = await this.packet('macro', url, etag, snapshot, signal ?? new AbortController().signal);
-    return body ? { lod, span, mx, mz, bytes: body.buffer, etag, snapshot } : null;
+    if (!body) return null;
+    this.keepMacro(url, etag, body, lod, span, mx, mz);
+    return { lod, span, mx, mz, bytes: body.buffer, etag, snapshot };
+  }
+
+  private forgetCoords(etag: string): void {
+    if (this.coordsUrl) this.tileCache?.delete(versioned(this.coordsUrl, etag), etag);
+  }
+
+  /** Admits a verified pinned body into the tile cache (copied: the caller may transfer it; already cached = no-op). */
+  private keep(url: string, etag: string, bytes: Uint8Array): void {
+    this.tileCache?.put(url, etag, { status: 200, tag: etag, bytes });
+  }
+
+  /** Macro packets are only cached once their framing checks out (no truncated packet is ever persisted). */
+  private keepMacro(url: string, etag: string, body: Uint8Array, lod: number, span: number, mx: number, mz: number): void {
+    if (!this.tileCache) return;
+    try {
+      decodeMacro(body, { lod, span, mx, mz });
+    } catch {
+      return; // the worker reports the error; nothing is cached
+    }
+    this.keep(url, etag, body);
+  }
+
+  /**
+   * Drops the cached bytes of a frame or macro tile a worker refused (corrupt in transit, CRC mismatch): the next
+   * request fetches it from the network again instead of replaying the bad copy.
+   */
+  forget(data: FrameData | MacroData): void {
+    if (!this.tileCache) return;
+    if ('entry' in data) {
+      if (this.frameUrl) this.tileCache.delete(versioned(this.frameUrl, data.etag, `lod=${data.entry.lod}&x=${data.entry.scX}&z=${data.entry.scZ}`), data.etag);
+    } else if (this.macroUrl) {
+      this.tileCache.delete(versioned(this.macroUrl, data.etag, `lod=${data.lod}&mx=${data.mx}&mz=${data.mz}&span=${data.span}`), data.etag);
+    }
   }
 
   /**
@@ -1237,6 +1300,7 @@ export class VmapClient {
     }
     if (!res.bytes) throw new HttpError(res.status, `macro: unexpected ${res.status} on a sharded world`);
     this.macroSupported = true;
+    this.keepMacro(url, etag, res.bytes, lod, span, mx, mz);
     return { lod, span, mx, mz, bytes: res.bytes.buffer, etag, snapshot };
   }
 
@@ -1247,6 +1311,16 @@ export class VmapClient {
    */
   private async getPinned(url: string, etag: string, max: number, signal: AbortSignal, current: () => boolean, label: string,
     onAttempt?: () => void): Promise<{ status: number; tag: string | null; bytes: Uint8Array<ArrayBuffer> | null }> {
+    const cache = this.tileCache;
+    if (cache) {
+      // Immutable for this ETag: an L1/L2 hit skips the network (the returned buffer is a private copy).
+      const hit = await cache.get(url, etag);
+      checked(signal);
+      if (hit && hit.byteLength <= max) {
+        if (!current()) throw new StaleSnapshotError();
+        return { status: 200, tag: etag, bytes: new Uint8Array(hit) };
+      }
+    }
     for (let attempt = 0; ; attempt++) {
       checked(signal);
       onAttempt?.();
@@ -1270,6 +1344,7 @@ export class VmapClient {
           ? await exactBody(r, Number(cl), signal) : await boundedBody(r, max, signal);
         checked(signal);
         if (!current()) throw new StaleSnapshotError();
+        // Callers admit the body into the tile cache only after validating it (`keep`).
         return { status: 200, tag, bytes };
       } catch (e) {
         checked(signal);
@@ -1306,7 +1381,9 @@ export class VmapClient {
     const url = versioned(this.frameUrl!, etag, `lod=${q.lod}&x=${q.scX}&z=${q.scZ}`);
     const body = await this.packet('frame', url, etag, snapshot, signal);
     if (!body) return body;
-    return this.frameData(q, body, etag, snapshot);
+    const data = this.frameData(q, body, etag, snapshot);
+    this.keep(url, etag, body);
+    return data;
   }
 
   /** Sharded frame pinned to the shard ETag. 412/404 → StaleSnapshotError (the caller refreshes the manifest). */
@@ -1317,7 +1394,9 @@ export class VmapClient {
     if (res.status === 412 || res.status === 404) throw new StaleSnapshotError(`shard ${s.key} changed (${res.status})`);
     if (!res.bytes) throw new HttpError(res.status, `frame: unexpected ${res.status} on a sharded world`);
     this.frameSupported = true;
-    return this.frameData(q, res.bytes, etag, snapshot);
+    const data = this.frameData(q, res.bytes, etag, snapshot);
+    this.keep(url, etag, res.bytes);
+    return data;
   }
 
   private frameData(q: QueuedRequest, body: Uint8Array<ArrayBuffer>, etag: string, snapshot: number): FrameData {

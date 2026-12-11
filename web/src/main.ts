@@ -2,6 +2,7 @@ import { Api, HttpError, type ShardMeta, type WorldMeta } from './net/api';
 import { mergeUpdate, planUpdate, type PendingUpdate } from './net/pendingUpdate';
 import { LiveSocket } from './net/liveSocket';
 import { CancelledError, VmapClient } from './net/vmapClient';
+import { TileCache } from './net/tileCache';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer } from './render/renderer';
 import { STREAM_QUALITY_PRESETS, WorldStream } from './stream/worldStream';
@@ -34,6 +35,8 @@ async function start() {
   const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
   const renderer = createRenderer(canvas);
   const pool = new MeshWorkerPool(() => new Worker(new URL('./worker/meshWorker.ts', import.meta.url), { type: 'module' }));
+  // Shared by every world/dimension client: keys carry the world URL and the pinned ETag.
+  const tileCache = new TileCache();
   const camera = new Camera();
   const link = parseDeepLink(location.search, location.hash);
   let world: WorldMeta | undefined;
@@ -176,7 +179,7 @@ async function start() {
     // Open high above the spawn (a dozen macro tiles fill the view at once); deep links open closer.
     const linkedY = link.y !== null ? Math.max(-128, Math.min(link.y, 700)) : y;
     camera.jumpTo(useLink ? [link.x ?? x, linkedY, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
-    const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn, { dimension: DIMENSION_ID[world.dimension] ?? 0 });
+    const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn, { dimension: DIMENSION_ID[world.dimension] ?? 0, tileCache });
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');

@@ -1106,7 +1106,7 @@ class AtlasHttpServer(
         const val CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
         const val CACHE_VMAP = "no-cache, no-transform"
         /** URL 已用 `v=<快照 ETag>` 钉死版本的快照派生响应 */
-        const val CACHE_SNAPSHOT = "public, max-age=3600, immutable, no-transform"
+        const val CACHE_SNAPSHOT = "public, max-age=604800, immutable, no-transform"
 
         /** 图集序号：规范十进制（无前导零），至多 4 位 */
         val ATLAS_NAME = Regex("(0|[1-9][0-9]{0,3})\\.png")

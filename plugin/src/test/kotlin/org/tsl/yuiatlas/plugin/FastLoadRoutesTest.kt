@@ -194,7 +194,7 @@ class FastLoadRoutesTest {
         val p = serve(Api(store))
         val etag = frame(p, 0, 0, 0).header("etag")
         val v = java.net.URLEncoder.encode(etag.removeSurrounding("\""), UTF_8)
-        val immutable = "public, max-age=3600, immutable, no-transform"
+        val immutable = "public, max-age=604800, immutable, no-transform"
         val pinned = mapOf("If-Match" to etag)
         fun get(path: String, headers: Map<String, String> = pinned) = p.exchange("GET", path, headers)
 
