@@ -47,21 +47,15 @@ jobs:
       - run: ./gradlew test :plugin:shadowJar
 
   rust:
-    name: Rust companion (when present)
+    name: Rust (clippy & test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check if Rust crate exists
-        id: check
-        run: |
-          if [ -f addons/rust/Cargo.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.check.outputs.exists == 'true'
-      - name: Test Rust crate
-        if: steps.check.outputs.exists == 'true'
+        with:
+          components: clippy
+      - name: Test & lint Rust scanner
         working-directory: addons/rust
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings

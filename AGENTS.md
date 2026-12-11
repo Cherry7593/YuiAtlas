@@ -1,16 +1,22 @@
-# YuiAtlas 开发规范
+# YuiAtlas Engineering Guidelines
 
-本仓库继承上级总规范 [`../AGENTS.md`](../AGENTS.md)，对外以 **MIT** 协议开源，署名 **Chryui**（`193886991+Cherry7593@users.noreply.github.com`）。
+Open-source under the **MIT License** (Chryui).
 
-## 架构定位
-- **单 Jar 主插件（A）**：`core/`（纯 JVM，零 Bukkit/Paper 依赖）+ `plugin/`（Paper/Folia 26.2+ 单 Jar，内嵌 `core` 与静态前端资源）+ `web/`（零重框架 WebGPU/WebGL2 + Worker 池渲染器）。
-- **可选 Rust 附属加速包（B）**：未来位于 `addons/rust/`，与 `core/` 严格共享 `docs/vmap-spec-v1.md` 开放二进制容器规范。
+## Architecture
+- `core/` — Pure JVM library with **zero Bukkit/Paper/NMS dependencies** (enforced by `CorePurityGuardTest`). Owns Anvil `.mca` reading, surface & LOD0–4 extraction, sharded `.vmap` v1 storage, and vanilla resource baking.
+- `plugin/` — Single-Jar **Paper / Folia 26.2+** plugin (`folia-supported: true`). Embeds `:core`, the built `web/` bundle (generated into `plugin/src/main/resources/web/` at build time, never committed), HTTP/WebSocket server, marker store, and `YuiAtlasApi`.
+- `web/` — Zero-framework TypeScript + WebGL2 streaming renderer with a multi-Worker mesh pool and dual-layer LOD0–4 streaming.
+- `addons/rust/` — Optional standalone Rust offline scanner (`yuiatlas-scan`) implementing byte-for-byte parity with `:core` against `docs/vmap-spec-v1.md`.
 
-## 关键红线
-1. **模块纯度**：`:core` 严禁引入任何 `org.bukkit.*`、`io.papermc.*` 或 Paper/NMS 依赖，保证算法可独立测试且规范与未来 Rust 附属 100% 字节级对齐。
-2. **Folia 线程安全零基线**：`:plugin` 必须保持 `folia-supported: true`，严禁调用 `.getScheduler()`，所有 IO 与压缩提取在后台线程池执行。
-3. **MC 26.x / 1.21+ 存档兼容**：Anvil `block_states.palette` 必须同时兼容旧版 `{ Name, Properties }` 与新版异构小写 `{ id, properties }` / `{ "": "minecraft:..." }` / 纯字符串默认简写；`packed_ice` 与 `blue_ice` 为完全不透明实心块，`bubble_column` 当空气处理。
-4. **本地验证**：
+## Invariants
+1. **Core purity**: `:core` must never depend on `org.bukkit.*` or `io.papermc.*`.
+2. **Folia safety**: `:plugin` must never call `Bukkit.getScheduler()`; all file I/O, compression, and HTTP/WebSocket handling stay off region threads.
+3. **MC 26.x / 1.21+ compatibility**: Anvil `block_states.palette` handles both legacy `{ Name, Properties }` and heterogeneous `{ id, properties }` / shorthand entries; `packed_ice` & `blue_ice` are opaque full cubes, `bubble_column` is air.
+4. **Kotlin ↔ Rust parity**: Any change to extraction or `.vmap` encoding must keep `addons/rust/tests/interop/run_interop.sh --strict-delete --isolate-build` passing.
+
+## Verification
 ```bash
-./gradlew test build
+npm --prefix web run typecheck && npm --prefix web test
+./gradlew test :plugin:shadowJar
+(cd addons/rust && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings)
 ```
