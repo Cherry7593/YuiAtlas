@@ -35,9 +35,11 @@ const HAS_WATER: u8 = 16;
 const DARK_UNDERGROUND_MARGIN: i32 = 2;
 const NONE: i32 = i32::MIN;
 const NO_FLOOR: i32 = i32::MIN / 4;
-const SOLID_GROUND_THICKNESS: i32 = 16;
+const SOLID_GROUND_THICKNESS: i32 = 4;
+const SUB_SEA_GROUND_THICKNESS: i32 = 3;
 const OPEN_SKY_GAP: i32 = 32;
 const SEA_LEVEL: i32 = 62;
+const SUB_SEA_LIT_FLOOR: i32 = SEA_LEVEL - 16;
 const NIBBLE_BYTES: usize = 2048;
 const BLOCKS: usize = 4096;
 const BIOMES: usize = 64;
@@ -473,8 +475,10 @@ impl<'a> Job<'a> {
                 self.min_floor[c] = mf;
                 self.threshold[c] = if mf <= NO_FLOOR {
                     NO_FLOOR
-                } else {
+                } else if mf >= SUB_SEA_LIT_FLOOR {
                     mf - self.config.depth_below_surface
+                } else {
+                    mf - DARK_UNDERGROUND_MARGIN
                 };
             }
         }
@@ -531,7 +535,12 @@ impl<'a> Job<'a> {
             if y < v.min_y {
                 return seg_top;
             }
-            if run < SOLID_GROUND_THICKNESS {
+            let min_run = if y < SEA_LEVEL {
+                SUB_SEA_GROUND_THICKNESS
+            } else {
+                SOLID_GROUND_THICKNESS
+            };
+            if run < min_run {
                 continue;
             }
 
@@ -555,7 +564,7 @@ impl<'a> Job<'a> {
                     break;
                 }
                 gap += 1;
-                if f & WATER != 0 {
+                if f & WATER != 0 && y <= SEA_LEVEL {
                     has_water = true;
                 }
                 if !has_sky && sky(y) {

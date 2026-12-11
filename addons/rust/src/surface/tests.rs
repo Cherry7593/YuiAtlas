@@ -690,15 +690,73 @@ fn deep_caves_are_dropped_by_default_and_kept_on_request() {
         )
         .len()
     );
-    // Preserve thin overhangs: this 13-block roof does not anchor the opaque floor.
+    // Shallow caves under a 13-block rock roof are also culled.
     assert_eq!(
-        4096 + 6 * 121,
+        4096,
         blocks(
             (0, 0),
             &extract((0, 0), DIM_OVERWORLD, &cavity_world(40..=50))
         )
         .len()
     );
+    // Thin roofs (2 blocks below sea level) still count as overhangs and keep their underside/floor.
+    assert_eq!(
+        4096 + 6 * 121,
+        blocks(
+            (0, 0),
+            &extract((0, 0), DIM_OVERWORLD, &cavity_world(51..=61))
+        )
+        .len()
+    );
+}
+
+#[test]
+fn seabed_crust_mountain_spring_and_deep_seabed_lit_chamber_stay_culled() {
+    let zero_sky = vec![0u8; NIBBLE_BYTES];
+    let lit_blk = vec![0x99u8; NIBBLE_BYTES];
+    // 1) Deep ocean seabed crust (3 blocks at y=28..30) over a lit underground chamber at y=10..20.
+    let mut ocean = flat(
+        |x, y, z| match y {
+            ..=9 => STONE,
+            10..=20 if (10..=20).contains(&x) && (10..=20).contains(&z) => AIR_S,
+            10..=30 => STONE,
+            31..=62 => WATER_S,
+            _ => AIR_S,
+        },
+        0..=4,
+    );
+    for c in ocean.values_mut() {
+        for (&sy, sec) in c.iter_mut() {
+            sec.sky = Some(zero_sky.clone());
+            if sy <= 1 {
+                sec.block = Some(lit_blk.clone());
+            }
+        }
+    }
+    let ob = blocks((0, 0), &extract((0, 0), DIM_OVERWORLD, &ocean));
+    assert!(
+        ob.iter().all(|v| v.y >= 30),
+        "3-block seabed anchors the floor and blocks lit chamber rescue under deep ocean"
+    );
+
+    // 2) Mountain (y<=140) with a sealed dark cave at y=90..100 containing a water spring at y=95.
+    let mut mtn = flat(
+        |x, y, z| match y {
+            ..=89 => STONE,
+            95 if (12..=18).contains(&x) && (12..=18).contains(&z) => WATER_S,
+            90..=100 if (10..=20).contains(&x) && (10..=20).contains(&z) => AIR_S,
+            90..=140 => STONE,
+            _ => AIR_S,
+        },
+        0..=9,
+    );
+    for c in mtn.values_mut() {
+        for sec in c.values_mut() {
+            sec.sky = Some(zero_sky.clone());
+        }
+    }
+    let mb = blocks((0, 0), &extract((0, 0), DIM_OVERWORLD, &mtn));
+    assert_eq!(4096, mb.len(), "underground water spring above sea level must not expose mountain cave");
 }
 
 #[test]

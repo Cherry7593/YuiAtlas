@@ -72,7 +72,11 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 var mf = floor[c]
                 for (n in intArrayOf(c - 1, c + 1, c - G, c + G)) if (!missing[n]) mf = minOf(mf, floor[n])
                 minFloor[c] = mf
-                threshold[c] = if (mf <= NO_FLOOR) NO_FLOOR else mf - config.depthBelowSurface
+                threshold[c] = when {
+                    mf <= NO_FLOOR -> NO_FLOOR
+                    mf >= SUB_SEA_LIT_FLOOR -> mf - config.depthBelowSurface
+                    else -> mf - DARK_UNDERGROUND_MARGIN
+                }
             }
         }
 
@@ -124,7 +128,8 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                     y--
                 }
                 if (y < v.minY) return segTop
-                if (run < SOLID_GROUND_THICKNESS) continue
+                val minRun = if (y < SEA_LEVEL) SUB_SEA_GROUND_THICKNESS else SOLID_GROUND_THICKNESS
+                if (run < minRun) continue
 
                 val gapTop = y
                 var gap = 0
@@ -144,7 +149,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                     val f = v.flags(lx, y, lz)
                     if (f and OPAQUE != 0) break
                     gap++
-                    if (f and WATER != 0) hasWater = true
+                    if (f and WATER != 0 && y <= SEA_LEVEL) hasWater = true
                     if (!hasSky && (v.recordedSkyLight(lx, y, lz) ?: 0) > 0) hasSky = true
                     y--
                 }
@@ -384,11 +389,15 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private const val DARK_UNDERGROUND_MARGIN = 2
         private const val NONE = Int.MIN_VALUE
         private const val NO_FLOOR = Int.MIN_VALUE / 4
-        /** Minimum consecutive opaque blocks required to anchor the Overworld cave-culling floor. */
-        private const val SOLID_GROUND_THICKNESS = 16
+        /** Minimum consecutive opaque blocks required to anchor the Overworld cave-culling floor above sea level. */
+        private const val SOLID_GROUND_THICKNESS = 4
+        /** Minimum consecutive opaque blocks required to anchor a seabed / underground crust below sea level. */
+        private const val SUB_SEA_GROUND_THICKNESS = 3
         /** Above-sea-level air gap that identifies a thick floating build rather than a closed mountain cave. */
         private const val OPEN_SKY_GAP = 32
         /** Vanilla Overworld sea level: closed deep caverns below this stay culled regardless of height. */
         private const val SEA_LEVEL = 62
+        /** Minimum floor Y for block-light rescue; cavities buried under deep ocean trenches stay culled. */
+        private const val SUB_SEA_LIT_FLOOR = SEA_LEVEL - 16
     }
 }

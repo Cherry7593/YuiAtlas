@@ -382,10 +382,39 @@ class SurfaceExtractorTest {
         val deep = cavityWorld(20..30)
         assertEquals(4096, blocks(SurfaceExtractor().extract(0, 0, deep)).size)
         assertEquals(4096 + 6 * 121, blocks(SurfaceExtractor(ExtractConfig(includeDeepCaves = true)).extract(0, 0, deep)).size)
-        // Even within the depth window, a dark cavity under a solid terrain anchor is discarded.
+        // Even within the depth window, dark cavities under a natural rock roof (4+ blocks) are discarded.
         assertEquals(4096, blocks(SurfaceExtractor().extract(0, 0, cavityWorld(36..46))).size)
-        // A thinner-than-16 roof is still an overhang: its unlit underside and floor survive.
-        assertEquals(4096 + 6 * 121, blocks(SurfaceExtractor().extract(0, 0, cavityWorld(40..50))).size)
+        assertEquals(4096, blocks(SurfaceExtractor().extract(0, 0, cavityWorld(40..50))).size)
+        // Thin roofs (2 blocks below sea level) still act as overhangs: underside and floor survive.
+        assertEquals(4096 + 6 * 121, blocks(SurfaceExtractor().extract(0, 0, cavityWorld(51..61))).size)
+    }
+
+    @Test
+    fun `seabed crust mountain spring and deep seabed lit chamber stay culled`() {
+        val zeroSky = NibbleArray.constant(0)
+        val litBlk = NibbleArray.constant(9)
+        val ocean = world(ringRange(0), ringRange(0), 0..4, skyLight = zeroSky, blockLight = litBlk) { x, y, z ->
+            when {
+                y <= 9 -> stone
+                y in 10..20 && x in 10..20 && z in 10..20 -> air
+                y <= 30 -> stone
+                y <= 62 -> water
+                else -> air
+            }
+        }
+        val ob = blocks(SurfaceExtractor().extract(0, 0, ocean))
+        assertTrue(ob.all { it.y >= 30 }, "3-block seabed anchors floor and skips block-light rescue under deep ocean")
+
+        val mtn = world(ringRange(0), ringRange(0), 0..9, skyLight = zeroSky) { x, y, z ->
+            when {
+                y <= 89 -> stone
+                y == 95 && x in 12..18 && z in 12..18 -> water
+                y in 90..100 && x in 10..20 && z in 10..20 -> air
+                y <= 140 -> stone
+                else -> air
+            }
+        }
+        assertEquals(4096, blocks(SurfaceExtractor().extract(0, 0, mtn)).size, "mountain spring above sea level must not expose cave")
     }
 
     @Test
