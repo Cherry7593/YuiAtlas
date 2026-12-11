@@ -13,7 +13,9 @@ target/release/yuiatlas-scan verify --dir /data/maps/overworld --json
 
 - `--world-dir` 可指向 `.mca` 目录、维度目录或世界根。支持 `region`、`DIM-1/region`、`DIM1/region` 及 `dimensions/minecraft/{overworld,the_nether,the_end}/region`。自定义布局请直接传 `.mca` 目录。
 - `--min-region=-1,0 --max-region=1,2` 限制的是 **Anvil 区域坐标**，两端均包含。即使有范围限制，也从范围外读取一圈邻接区块；缺失或未生成的邻块按空气处理。
-- 每次只重写一个 `8×8` 区域的分片。默认使用可用 CPU，最多 32 个；条带随线程数和已解码区块大小伸缩，最多覆盖 32 个超区块及邻接环。LOD0–4 的 Zstd 压缩和 CRC 在工作线程并行完成，写盘顺序固定。以 300 MiB 为工作集目标，大帧会降低同时压缩的数量；这不是对任意输入的 RSS 硬限制。`--threads 1` 把每批缩为一个超区块。目录和修改时间索引随文件数增长。
+- `--threads` 默认取可用 CPU 数，最多 32；显式指定支持 `1..=256`。`--mem-budget-mb` 的单位是 MiB，默认 `300`，接受 `128..=65536`。例如大机器可从 `--threads 48 --mem-budget-mb 4096 --zstd-level 19` 开始，在离线快照上测实际吞吐和峰值内存。
+- 每次只发布一个 `8×8` Region 分片。预算 300 MiB 时保留 112 MiB 的区块缓存目标和 96 MiB 的任务预算，按单 Region 扫描；预算 4096 MiB 时两者约为 1529 MiB 和 1614 MiB。预算至少 600 MiB 且线程数大于 8 时，同一分片内的多个 Region 共用读取、提取和压缩批次。相邻超区块的重叠区块只解码一次（同一窗口内）；全局调色板编号和帧写入顺序不随并发度改变。
+- 预算是**工作集目标，不是 RSS 硬上限**：窗口按观测到的区块大小调整，提取和压缩按任务估重分批；单个超大任务仍须执行。还需给解码缓冲区、线程、分配器和随存档增长的索引/调色板留余量。
 - `--incremental` 按 `.mca` 和外部 `.mcc` 的大小、修改时间及邻区依赖跳过未变化区域。范围内已消失的区域会移除旧帧，调色板 ID 不回收。升级提取规则、调整压缩等级，或改内容时保留了时间和大小，都需去掉 `--incremental` 强制重扫。
 - 先原子发布全局调色板，再发布分片，最后更新 `scan.<sx>.<sz>.json`。崩溃后用同一输入路径和 `--incremental` 续跑：清单与文件头不匹配就重读分片目录。清单和锁文件不是 VMAP 格式的一部分，不必分发给读者。损坏区块会报错，**不会用空气覆盖旧分片**；修好输入后续跑，已成功提交的分片不用重扫。
 - `--json` 在标准输出写一行摘要；错误退出码非零。`scan` 的 `superchunks_written` / `shards_written` 只统计本次发布，`verify` 的 `superchunks` / `shards` 是整个目录的总数。
@@ -29,3 +31,23 @@ tests/interop/run_interop.sh --strict-delete --isolate-build   # 另需仓库的
 `tests/fixtures/gen_world.py` 生成含负坐标、跨区和跨分片边界、不同 Anvil 压缩格式的合成存档。互操作脚本在临时目录扫描并通过 Gradle 运行 Kotlin `RegionReader` / `SurfaceExtractor` 作为独立参照，再用 `ShardedVmapStore` 和每个分片的 `VmapReader` 实读 Rust 输出。比对 LOD0 的位置、状态、光照、64 项群系和四级高度网格，检查埋藏状态与调色板前缀，并逐帧对照 Kotlin 重编码后的**未压缩字节**。压缩级别、合法的调色板扩展历史、发布时间不要求整文件哈希相同。
 
 验收还覆盖未更改时零重写、邻区修改和删除、坏输入不破坏旧数据、强制终止后恢复、损坏帧拒绝。成功时临时目录自动清理，失败时保留诊断报告。以上是合成存档正确性验收，不是多 TB 实盘吞吐基准。
+
+### 单分片多 Region 吞吐对照（macOS / Linux）
+
+```sh
+# 在 addons/rust/ 下；若已保留改动前的 release 二进制，可一起测原版：
+# export YUIATLAS_BENCH_BASELINE_BIN="$PWD/target/scanner-before"
+cargo test --release --locked --test cli_scan bench_cross_region_pipeline -- --ignored --nocapture
+```
+
+夹具在同一分片放 24 个 Region、96 个含随机方块与光照的超区块，固定 16 线程、Zstd-19。每种设置交错跑三次到空输出目录；计时不含夹具生成或 `verify`，包含进程启动和原子发布。`wall` 是用时，`peak` 是扫描进程峰值 RSS，`avg_cores` 是进程 CPU 时间除以用时。首轮同时比较各档输出（包括可选原版）：调色板、归一化时间戳后的整文件、各帧压缩大小与解压内容。报告用三轮用时中位数和最大 RSS；不要把短合成负载的加速比直接外推到生产存档。
+
+本次 Apple M5 Pro（18 核）对照，原版二进制来自 `6e0ab53`：
+
+| 16 线程 / Zstd-19 | 三轮耗时中位数 | 三轮最大 RSS | 平均占用核数的中位数 |
+|---|---:|---:|---:|
+| 原版（固定预算） | 3.466 s | 38.5 MiB | 1.17 |
+| 新版 300 MiB | 1.218 s | 65.0 MiB | 3.57 |
+| 新版 2048 MiB | 0.630 s | 245.0 MiB | 9.43 |
+
+同一夹具下，2048 MiB 相对原版快 **5.50×**，相对新版默认预算快 **1.93×**。未在 128 核生产机或 2 TB 存档上验证。

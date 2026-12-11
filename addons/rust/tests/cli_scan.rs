@@ -2,7 +2,7 @@
 //! (`tests/fixtures/gen_world.py`, python3 standard library only).
 //!
 //! Byte-exact / field-exact comparison with the Kotlin implementation lives in `tests/interop/run_interop.sh`.
-//! These tests only use exit status, stderr, file names and the two counters, never other JSON fields.
+//! Output checks cover the CLI summary, global palette, directory and frame bytes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -160,9 +160,7 @@ fn full_scan_shards_negative_regions_and_verifies() {
     ok(&cli.verify(&out), "verify");
 }
 
-/// Shard bytes with the per-run parts masked: entry timestamps and the CRCs covering them
-/// (directory CRC and slot CRC of both header slots).
-fn without_timestamps(bytes: &[u8]) -> Vec<u8> {
+fn directory(bytes: &[u8]) -> (usize, usize) {
     let slot = (0..2)
         .filter(|s| &bytes[s * 64..s * 64 + 4] == b"VMAP")
         .max_by_key(|s| u64::from_le_bytes(bytes[s * 64 + 48..s * 64 + 56].try_into().unwrap()))
@@ -172,7 +170,12 @@ fn without_timestamps(bytes: &[u8]) -> Vec<u8> {
         v[..n].copy_from_slice(&bytes[slot * 64 + o..slot * 64 + o + n]);
         u64::from_le_bytes(v) as usize
     };
-    let (index, count) = (field(24, 8), field(32, 4));
+    (field(24, 8), field(32, 4))
+}
+
+/// Ignore only publication timestamps and the CRCs that cover them.
+fn without_timestamps(bytes: &[u8]) -> Vec<u8> {
+    let (index, count) = directory(bytes);
     let mut b = bytes.to_vec();
     for s in 0..2 {
         b[s * 64 + 44..s * 64 + 48].fill(0);
@@ -184,46 +187,79 @@ fn without_timestamps(bytes: &[u8]) -> Vec<u8> {
     b
 }
 
+fn store(out: &Path) -> BTreeMap<String, Vec<u8>> {
+    files(out)
+        .into_iter()
+        .filter_map(|(n, b)| {
+            if n.ends_with(".vmap") {
+                Some((n, without_timestamps(&b)))
+            } else {
+                (n == "palette.vpal").then_some((n, b))
+            }
+        })
+        .collect()
+}
+
+// Compare active frames independently of file offsets / publication generations on resume.
+fn assert_frames_eq(a: &[u8], b: &[u8]) {
+    fn frames(bytes: &[u8]) -> impl Iterator<Item = (&[u8], usize, Vec<u8>)> {
+        let (index, count) = directory(bytes);
+        bytes[index..index + count * 40].chunks_exact(40).map(|e| {
+            let start = u64::from_le_bytes(e[12..20].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(e[20..24].try_into().unwrap()) as usize;
+            let raw_len = u32::from_le_bytes(e[24..28].try_into().unwrap()) as usize;
+            let raw = zstd::bulk::decompress(&bytes[start..start + len], raw_len).unwrap();
+            assert_eq!(raw.len(), raw_len);
+            (&e[..9], len, raw)
+        })
+    }
+    assert!(
+        frames(a).eq(frames(b)),
+        "active keys, compressed sizes or raw bytes differ"
+    );
+}
+
+fn assert_store_eq(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>) {
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    for (name, bytes) in a {
+        if name.ends_with(".vmap") {
+            assert_frames_eq(bytes, &b[name]);
+        }
+        assert!(b[name] == *bytes, "{name} differs");
+    }
+}
+
 #[test]
-fn output_does_not_depend_on_thread_count() {
-    // 1: one superchunk per strip; 3: partial-row strips; 16: multi-row strips.
+fn output_does_not_depend_on_threads_or_budget() {
     let (cli, tmp) = setup();
     let world = tmp.path().join("world");
-    generate(&world, "v1");
-    let runs: Vec<BTreeMap<String, Vec<u8>>> = ["1", "3", "16"]
-        .into_iter()
-        .map(|t| {
-            let out = tmp.path().join(format!("out-{t}"));
-            let o = cli
-                .scan_cmd(&world, &out, false)
-                .args(["--threads", t, "--zstd-level", "19"])
-                .output()
-                .unwrap();
-            ok(&o, &format!("scan --threads {t}"));
-            ok(&cli.verify(&out), &format!("verify --threads {t}"));
-            files(&out)
-                .into_iter()
-                .filter_map(|(n, b)| {
-                    if n.ends_with(".vmap") {
-                        Some((n, without_timestamps(&b)))
-                    } else {
-                        (n == "palette.vpal").then_some((n, b))
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    assert!(runs[0].len() > 1, "no shards written");
-    for (i, run) in runs.iter().enumerate().skip(1) {
-        assert_eq!(
-            run.keys().collect::<Vec<_>>(),
-            runs[0].keys().collect::<Vec<_>>()
-        );
-        for (name, bytes) in run {
-            assert!(
-                runs[0][name] == *bytes,
-                "{name} differs between --threads 1 and run {i}"
-            );
+    generate(&world, "v1"); // Negative coordinates, halo and shard boundaries.
+    multi_regions(&world, 6, 1); // Distinct new IDs in successive regions of one shard.
+    let mut reference = None;
+    for (threads, mb) in [("1", "300"), ("4", "300"), ("16", "2048")] {
+        let out = tmp.path().join(threads);
+        let o = cli
+            .scan_cmd(&world, &out, false)
+            .args([
+                "--threads",
+                threads,
+                "--mem-budget-mb",
+                mb,
+                "--zstd-level",
+                "19",
+            ])
+            .output()
+            .unwrap();
+        ok(&o, "scan");
+        // Verify decompresses and validates every active frame; comparing the entire normalized
+        // image also checks directory sizes, compressed bytes, order and both palette tables.
+        ok(&cli.verify(&out), "verify");
+        let image = store(&out);
+        assert!(image.contains_key("palette.vpal") && image.len() > 1);
+        if let Some(first) = &reference {
+            assert_store_eq(first, &image);
+        } else {
+            reference = Some(image);
         }
     }
 }
@@ -289,19 +325,33 @@ fn corrupt_chunk_never_damages_previous_render() {
     generate(&world, "v1");
     ok(&cli.scan(&world, &out, false), "scan");
     let before = files(&out);
-    generate(&world, "v4"); // one unreadable chunk in r.8.0
-    let o = cli.scan(&world, &out, true);
-    let code = o.status.code().expect("scanner killed by a signal");
-    assert!(
-        (0..100).contains(&code),
-        "scanner crashed (exit {code}): {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
+    generate(&world, "v2"); // An earlier region in the same shard has valid changes.
+    generate(&world, "v4"); // r.7.0 must read the damaged halo in r.8.0.
+    let o = cli
+        .scan_cmd(&world, &out, true)
+        .args([
+            "--min-region",
+            "0,0",
+            "--max-region",
+            "8,0",
+            "--threads",
+            "16",
+            "--mem-budget-mb",
+            "2048",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
     ok(&cli.verify(&out), "store must stay valid");
     let after = files(&out);
-    // shards that contain no superchunk near the damaged r.8.0 must be byte-identical
-    // (s.0.0 / s.1.0 hold r.7.0 / r.8.0 superchunks and may legitimately be republished)
-    for name in ["s.-2.0.vmap", "s.-1.-1.vmap", "s.-1.0.vmap", "s.0.-1.vmap"] {
+    // Neither the partially processed shard nor its checkpoint may be published.
+    for name in [
+        "s.0.0.vmap",
+        "scan.0.0.json",
+        "s.1.0.vmap",
+        "scan.1.0.json",
+        "palette.vpal",
+    ] {
         assert_eq!(
             before.get(name),
             after.get(name),
@@ -458,12 +508,14 @@ fn killed_incremental_scan_leaves_a_valid_store_and_resumes() {
     generate(&world, "bulk1");
     ok(&cli.scan(&world, &out, false), "baseline");
     generate(&world, "bulk2"); // touches every region
+    multi_regions(&world, 4, 1); // New live regions share a shard with a replacement.
     let mut interrupted = 0;
     for (i, delay_ms) in [0u64, 40, 250].into_iter().enumerate() {
         let o = tmp.path().join(format!("k{i}"));
         copy_dir(&out, &o);
         let mut child = cli
             .scan_cmd(&world, &o, true)
+            .args(["--threads", "16", "--mem-budget-mb", "2048"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -487,10 +539,155 @@ fn killed_incremental_scan_leaves_a_valid_store_and_resumes() {
         let clean = tmp.path().join(format!("c{i}"));
         copy_dir(&out, &clean);
         ok(&cli.scan(&world, &clean, true), "clean incremental");
-        assert_eq!(shard_names(&o), shard_names(&clean));
+        let shards = shard_names(&clean);
+        assert_eq!(shard_names(&o), shards);
+        for s in shards {
+            assert_frames_eq(
+                &fs::read(o.join(&s)).unwrap(),
+                &fs::read(clean.join(s)).unwrap(),
+            );
+        }
+        assert_eq!(
+            fs::read(o.join("palette.vpal")).unwrap(),
+            fs::read(clean.join("palette.vpal")).unwrap()
+        );
     }
     assert!(
         interrupted >= 1,
         "no run was actually interrupted (vacuous test)"
     );
+}
+
+/// Extra distinct states/biomes per region; scattered rows with deterministic, noisy terrain.
+/// The larger benchmark uses the same fixture with more populated slots per tile.
+fn multi_regions(world: &Path, count: usize, slots: usize) {
+    let script = r#"
+from pathlib import Path
+import sys, random
+sys.path.insert(0, sys.argv[1])
+import gen_world as g
+for k in range(int(sys.argv[3])):
+    rx, rz = k % 8, k // 8 + 1
+    chunks = []
+    for i in range(4):
+        for j in range(int(sys.argv[4])):
+            x = rx*32 + ((k + i*3) % 8)*4 + j%4
+            z = rz*32 + ((k + i*5) % 8)*4 + j//4
+            c = g.Chunk(x,z,min_sy=0,max_sy=2)
+            rng = random.Random(x*1000+z)
+            rock = f'test:rock_{k}_{i}'
+            for sec in c.sections.values():
+                sec.cells = [g.AIR if rng.randrange(3)==0 else rock for _ in range(4096)]
+                sec.block = rng.getrandbits(2048*8).to_bytes(2048,'little')
+            c.biome_all(f'test:biome_{k}')
+            chunks.append(c)
+    g.write_region(Path(sys.argv[2])/'region',rx,rz,chunks)
+"#;
+    assert!(
+        Command::new(python())
+            .args(["-B", "-c", script])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+            .arg(world)
+            .arg(count.to_string())
+            .arg(slots.to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn memory_budget_cli_bounds() {
+    let (cli, tmp) = setup();
+    let world = tmp.path().join("world");
+    fs::create_dir_all(world.join("region")).unwrap();
+    for mb in ["128", "65536", "127", "65537", "nope"] {
+        let out = tmp.path().join(mb);
+        let o = cli
+            .scan_cmd(&world, &out, false)
+            .args(["--mem-budget-mb", mb, "--threads", "128"])
+            .output()
+            .unwrap();
+        if matches!(mb, "128" | "65536") {
+            ok(&o, "valid budget");
+        } else {
+            assert!(!o.status.success() && !out.exists());
+            assert!(String::from_utf8_lossy(&o.stderr).contains("--mem-budget-mb"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "release benchmark: 24 regions, Zstd-19, wall time / peak RSS"]
+fn bench_cross_region_pipeline() {
+    // wait4 measures just the scanner child. macOS reports bytes; Linux reports KiB.
+    let measure = r#"
+import sys, subprocess, os, time, json
+start = time.monotonic()
+p = subprocess.Popen(sys.argv[1:])
+_, status, ru = os.wait4(p.pid,0)
+p.returncode = os.waitstatus_to_exitcode(status)
+if p.returncode: sys.exit(p.returncode)
+print(json.dumps([time.monotonic()-start, ru.ru_maxrss/(1048576 if sys.platform=='darwin' else 1024),ru.ru_utime+ru.ru_stime]))
+"#;
+    let (cli, tmp) = setup();
+    let world = tmp.path().join("world");
+    multi_regions(&world, 24, 16);
+    let mut variants = vec![
+        (BIN.to_string(), Some("300")),
+        (BIN.to_string(), Some("2048")),
+    ];
+    if let Ok(old) = std::env::var("YUIATLAS_BENCH_BASELINE_BIN") {
+        variants.push((old, None));
+    }
+    let mut reference = None;
+    for rep in 0..3 {
+        for (bin, mb) in &variants {
+            let out = tmp.path().join(format!("out-{rep}-{mb:?}"));
+            let mut cmd = Command::new(python());
+            cmd.args([
+                "-c",
+                measure,
+                bin,
+                "scan",
+                "--json",
+                "--threads",
+                "16",
+                "--zstd-level",
+                "19",
+                "--dimension",
+                "overworld",
+                "--world-dir",
+            ])
+            .arg(&world)
+            .arg("--out-dir")
+            .arg(&out);
+            if let Some(mb) = mb {
+                cmd.args(["--mem-budget-mb", mb]);
+            }
+            let o = cmd.output().unwrap();
+            ok(&o, "benchmark");
+            let output = String::from_utf8(o.stdout).unwrap();
+            let (summary, metrics) = output.trim().split_once('\n').unwrap();
+            let summary: serde_json::Value = serde_json::from_str(summary).unwrap();
+            assert_eq!(summary["superchunks_written"], 96);
+            let [wall, rss, cpu]: [f64; 3] = serde_json::from_str(metrics).unwrap();
+            println!(
+                "run={} budget={} wall={wall:.3}s peak={rss:.1}MiB avg_cores={:.2}",
+                rep + 1,
+                mb.unwrap_or("original"),
+                cpu / wall
+            );
+            if rep == 0 {
+                ok(&cli.verify(&out), "benchmark verify");
+                let image = store(&out);
+                if let Some(r) = &reference {
+                    assert_store_eq(r, &image);
+                } else {
+                    reference = Some(image);
+                }
+            }
+        }
+    }
 }
