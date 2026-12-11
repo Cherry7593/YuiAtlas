@@ -6,7 +6,7 @@ import java.nio.ByteOrder
 import java.util.zip.CRC32
 
 /**
- * `GET /api/v1/worlds/{world}/macro` 的纯逻辑：参数校验、按快照缓存的 LOD2..4 目录索引、`YMCR` v1 帧头编码。
+ * `GET /api/v1/worlds/{world}/macro` 的纯逻辑：参数校验、按快照缓存的 LOD1..4 目录索引、`YMCR` v1 帧头编码。
  *
  * YMCR v1（全小端）：18 字节头 `"YMCR" u8 version=1, u8 lod, u8 span, u8 0, i32 mx, i32 mz, u16 count`，
  * 随后 count 条 `u8 localScX, u8 localScZ, u32 compressedSize, u32 uncompressedSize, u32 crc32, bytes[compressedSize]`。
@@ -25,7 +25,7 @@ internal object MacroTiles {
     /** 与 VMAP v1 单帧上限一致 */
     private const val MAX_FRAME = 64 * 1024 * 1024
     private const val VMAP_HEADER = 128L
-    val LODS = setOf(2, 3, 4)
+    val LODS = setOf(1, 2, 3, 4)
     val SPANS = setOf(8, 16)
     /** 单帧响应头：`u32 uncompressedSize, u32 crc32`（小端） */
     const val FRAME_HEADER_SIZE = 8

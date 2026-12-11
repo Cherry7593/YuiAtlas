@@ -7,8 +7,8 @@ import { atmosphere, SHADOW_SIZE, shadowMatrix } from './webgl2/lighting';
 import { allocateMaterials, decodeMaterials } from './webgl2/materials';
 import { MAIN_FS, MAIN_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
 
-/** 'fancy' = 光影 (shadows, DPR ≤ 1.5); 'fast' = 流畅 (no shadows, DPR 1). */
-export type Quality = 'fancy' | 'fast';
+/** 'ultra' = 极清 (shadows, DPR ≤ 2, wider LOD0/LOD1); 'fancy' = 光影 (shadows, DPR ≤ 1.5); 'fast' = 流畅 (no shadows, DPR 1). */
+export type Quality = 'ultra' | 'fancy' | 'fast';
 export interface RenderSettings { time: number; dimension: string; shadows: boolean; raining: boolean; quality?: Quality }
 export interface RenderStats {
   /** drawElements / drawArrays issued by the last frame (all passes). */
@@ -173,8 +173,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL): Renderer {
       cssW = canvas.clientWidth; cssH = canvas.clientHeight;
       if (!cssW || !cssH) { eye = null; return; }
       const fast = settings.quality === 'fast';
-      // 4K Retina at DPR 2 is 4× the fill rate of DPR 1 for little visible gain on a map.
-      const dpr = Math.min(fast ? 1 : 1.5, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1);
+      const maxDpr = settings.quality === 'ultra' ? 2 : fast ? 1 : 1.5;
+      const dpr = Math.min(maxDpr, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1);
       const w = Math.max(1, Math.round(cssW * dpr)), h = Math.max(1, Math.round(cssH * dpr));
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;

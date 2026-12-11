@@ -66,17 +66,45 @@ export const VIEW_DISTANCE = 1024;
 export const MAX_RADIUS = 3072;
 export const GPU_BUDGET_BYTES = 256 * 1024 * 1024;
 export const UPLOADS_PER_FRAME = 3;
-/** Detail layer bands while macro tiles are available: LOD0 below 420, LOD1 below 640 blocks (keeping the 860-block overview macro-only), else macro only. */
-export const DETAIL_RANGES: readonly number[] = [420, 640];
-/** Detail superchunks at most (wide LOD0 + LOD1 midground ring so distant hills stay crisp). */
+/** Detail layer bands while macro tiles are available: pure LOD0 (1×1×1) below 420 blocks; macro LOD1 (2×2) takes over seamlessly outside. */
+export const DETAIL_RANGES: readonly number[] = [420];
+/** Detail superchunks at most (100% dedicated to true 1×1×1 LOD0 while macro LOD1 covers the midground). */
 export const MAX_DETAIL = 96;
-/** Macro bands (eye distance to the tile): LOD2 below 1800 blocks, LOD3 below 3600, LOD4 (span 16) beyond. */
-export const MACRO_LOD_RANGES: readonly number[] = [1800, 3600];
+/** Macro bands (eye distance to the tile): LOD1 (2×2) below 900, LOD2 (4×4) below 2000, LOD3 (8×8) below 3800, LOD4 (span 16) beyond. */
+export const MACRO_LOD_RANGES: readonly number[] = [900, 2000, 3800];
 /** Macro candidate radius around the focus at ground level; grows by twice the camera height. */
 export const MACRO_VIEW_DISTANCE = 2400;
 export const MACRO_MAX_RADIUS = 9000;
 export const MAX_MACRO_TASKS = 6;
-export const MACRO_BUDGET_BYTES = 192 * 1024 * 1024;
+export const MACRO_BUDGET_BYTES = 256 * 1024 * 1024;
+
+/** Streaming LOD/budget presets paired with HUD quality chips (极清 / 光影 / 流畅). */
+export const STREAM_QUALITY_PRESETS = {
+  ultra: {
+    detailRanges: [520] as readonly number[],
+    maxDetail: 160,
+    budgetBytes: 384 * 1024 * 1024,
+    macroLodRanges: [1300, 2600, 4400] as readonly number[],
+    macroViewDistance: 3200,
+    macroBudgetBytes: 320 * 1024 * 1024,
+  },
+  fancy: {
+    detailRanges: DETAIL_RANGES,
+    maxDetail: MAX_DETAIL,
+    budgetBytes: GPU_BUDGET_BYTES,
+    macroLodRanges: MACRO_LOD_RANGES,
+    macroViewDistance: MACRO_VIEW_DISTANCE,
+    macroBudgetBytes: MACRO_BUDGET_BYTES,
+  },
+  fast: {
+    detailRanges: [260] as readonly number[],
+    maxDetail: 48,
+    budgetBytes: 160 * 1024 * 1024,
+    macroLodRanges: [550, 1400, 2800] as readonly number[],
+    macroViewDistance: 1800,
+    macroBudgetBytes: 144 * 1024 * 1024,
+  },
+} as const;
 const MACRO_TILE = 8 * 64;
 const MACRO_GROUP = 16 * 64;
 /** Priority discount (fraction of distance) for superchunks straight ahead of the camera. */
@@ -311,7 +339,7 @@ export class WorldStream {
   private readonly unsubscribe: () => void;
   private readonly viewDistance: number;
   private readonly maxRadius: number;
-  private readonly budget: number;
+  private budget: number;
   private readonly maxTasks: number;
   private readonly interval: number;
   private readonly lodRanges: readonly number[];
@@ -347,13 +375,13 @@ export class WorldStream {
   private dirty = true;
   private now = 0;
 
-  private readonly detailRanges: readonly number[];
-  private readonly maxDetail: number;
-  private readonly macroLodRanges: readonly number[];
-  private readonly macroViewDistance: number;
+  private detailRanges: readonly number[];
+  private maxDetail: number;
+  private macroLodRanges: readonly number[];
+  private macroViewDistance: number;
   private readonly macroMaxRadius: number;
   private readonly maxMacroTasks: number;
-  private readonly macroBudget: number;
+  private macroBudget: number;
   /** Set once `/macro` turned out unavailable: the detail layer alone streams every LOD from then on. */
   private macroOff = false;
   private macroIndex: MacroIndex | null = null;
@@ -403,6 +431,19 @@ export class WorldStream {
       this.base = client.snapshot;
       this.adopt(client.snapshot);
     }
+  }
+
+  /** Updates live LOD ranges and memory budgets (e.g. quality switch) and triggers an immediate replan. */
+  setOptions(options: Partial<WorldStreamOptions>): void {
+    if (options.budgetBytes !== undefined) this.budget = options.budgetBytes;
+    if (options.detailRanges !== undefined) this.detailRanges = options.detailRanges;
+    if (options.maxDetail !== undefined) this.maxDetail = options.maxDetail;
+    if (options.macroLodRanges !== undefined) this.macroLodRanges = options.macroLodRanges;
+    if (options.macroViewDistance !== undefined) this.macroViewDistance = options.macroViewDistance;
+    if (options.macroBudgetBytes !== undefined) this.macroBudget = options.macroBudgetBytes;
+    this.dirty = true;
+    this.evict();
+    this.evictMacro();
   }
 
   /** Resident superchunk meshes (visible or cached). */
@@ -853,7 +894,9 @@ export class WorldStream {
     const outer = radius * (1 + RADIUS_HYSTERESIS);
     const prev = this.macroWants;
     const wants = new Map<string, MacroWant>();
-    const [lod2, lod3] = [this.macroLodRanges[0]!, this.macroLodRanges[1]!];
+    const [lod1, lod2, lod3] = this.macroLodRanges.length >= 3
+      ? [this.macroLodRanges[0]!, this.macroLodRanges[1]!, this.macroLodRanges[2]!]
+      : [-1, this.macroLodRanges[0]!, this.macroLodRanges[1]!];
     // Intersect with the directory first: a far-away focus (e.g. a marker at 1e300) must not spin forever.
     const mb = idx.bounds;
     const a0 = Math.max(mb.a0, Math.floor((cx - outer) / MACRO_GROUP)), a1 = Math.min(mb.a1, Math.floor((cx + outer) / MACRO_GROUP));
@@ -881,7 +924,10 @@ export class WorldStream {
         for (const t of kids) {
           const d8 = rectDistance(eye[0]!, eye[2]!, height, t.mx * MACRO_TILE, t.mz * MACRO_TILE, MACRO_TILE);
           const cur = prev.get(t.key)?.lod ?? this.macroResidents.get(t.key)?.lod;
-          want(t.key, group, 8, t.mx, t.mz, 2 + pickLod(d8, cur === undefined ? undefined : cur - 2, [lod2]), d8);
+          const lod = lod1 >= 0
+            ? 1 + pickLod(d8, cur === undefined ? undefined : cur - 1, [lod1, lod2])
+            : 2 + pickLod(d8, cur === undefined ? undefined : cur - 2, [lod2]);
+          want(t.key, group, 8, t.mx, t.mz, lod, d8);
         }
       }
     }

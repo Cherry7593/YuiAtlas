@@ -11,7 +11,7 @@ export const MACRO_HEADER_SIZE = 18;
 export const MACRO_RECORD_HEADER_SIZE = 14;
 /** Response cap enforced by the server (header included). */
 export const MACRO_MAX_BYTES = 16 * 1024 * 1024;
-export const MACRO_LODS: readonly number[] = [2, 3, 4];
+export const MACRO_LODS: readonly number[] = [1, 2, 3, 4];
 export const MACRO_SPANS: readonly number[] = [8, 16];
 
 export interface MacroRecord {
@@ -48,7 +48,7 @@ export function decodeMacro(bytes: Uint8Array, expect?: MacroExpect): MacroPacke
   if (r.u8() !== MACRO_VERSION) throw new VmapError('unsupported macro version');
   const lod = r.u8();
   const span = r.u8();
-  if (!MACRO_LODS.includes(lod)) throw new VmapError('macro lod must be 2..4');
+  if (!MACRO_LODS.includes(lod)) throw new VmapError('macro lod must be 1..4');
   if (!MACRO_SPANS.includes(span)) throw new VmapError('macro span must be 8 or 16');
   if (r.u8() !== 0) throw new VmapError('macro reserved must be 0');
   const mx = r.i32();

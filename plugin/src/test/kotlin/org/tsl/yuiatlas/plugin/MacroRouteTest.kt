@@ -175,7 +175,7 @@ class MacroRouteTest {
     @Test fun `illegal parameters are 400 and an unknown world is 404`() {
         val p = serve(filledStore(4))
         val bad = listOf(
-            "lod=1&mx=0&mz=0&span=8", "lod=5&mx=0&mz=0&span=8", "lod=0&mx=0&mz=0&span=8", "lod=2&mx=0&mz=0&span=4",
+            "lod=5&mx=0&mz=0&span=8", "lod=0&mx=0&mz=0&span=8", "lod=2&mx=0&mz=0&span=4",
             "lod=2&mx=0&mz=0&span=32", "lod=2&mx=a&mz=0&span=8", "lod=2&mx=0&span=8", "lod=2&mx=0&mz=0",
             "mx=0&mz=0&span=8", "lod=2&mx=2147483648&mz=0&span=8", "lod=2&mx=0&mz=-2147483649&span=8",
             "lod=2&mx=1.5&mz=0&span=8", "lod=2&mx=+1&mz=0&span=8", "lod=2&mx=01&mz=0&span=8", "",
@@ -185,6 +185,7 @@ class MacroRouteTest {
             assertEquals(400, r.statusCode(), q)
             assertEquals("""{"status":400,"error":"Bad Request"}""", r.text())
         }
+        assertEquals(200, p.exchange("GET", "/api/v1/worlds/world/macro?lod=1&mx=0&mz=0&span=8").statusCode())
         assertEquals(200, p.exchange("GET", "/api/v1/worlds/world/macro?lod=2&mx=-2147483648&mz=2147483647&span=16").statusCode())
         assertEquals(404, p.exchange("GET", "/api/v1/worlds/nowhere/macro?lod=2&mx=0&mz=0&span=8").statusCode())
     }

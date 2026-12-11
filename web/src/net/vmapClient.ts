@@ -1201,7 +1201,7 @@ export class VmapClient {
   async fetchMacro(lod: number, mx: number, mz: number, span: number, signal?: AbortSignal): Promise<MacroData | null> {
     if (this.disposed) throw new CancelledError();
     if (!this.macroUrl || this.macroSupported === false) return null;
-    if (![2, 3, 4].includes(lod) || ![8, 16].includes(span) || !Number.isSafeInteger(mx) || !Number.isSafeInteger(mz) ||
+    if (![1, 2, 3, 4].includes(lod) || ![8, 16].includes(span) || !Number.isSafeInteger(mx) || !Number.isSafeInteger(mz) ||
         mx < -(2 ** 31) || mx >= 2 ** 31 || mz < -(2 ** 31) || mz >= 2 ** 31) throw new RangeError('invalid macro tile');
     if (this.state !== 'ready' || !this.etag) throw new StaleSnapshotError('snapshot not ready');
     if (this.table) return this.fetchShardMacro(this.table, lod, mx, mz, span, signal ?? new AbortController().signal);

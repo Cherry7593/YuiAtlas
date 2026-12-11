@@ -6,7 +6,7 @@ import {
 } from '../src/net/vmapClient';
 import { Camera, START_DISTANCE } from '../src/render/camera';
 import type { Renderer } from '../src/render/renderer';
-import { DETAIL_RANGES, MAX_DETAIL, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
+import { DETAIL_RANGES, MAX_DETAIL, STREAM_QUALITY_PRESETS, WorldStream, type WorldStreamOptions } from '../src/stream/worldStream';
 import type { MacroJob, MeshJob, MeshWorkerPool } from '../src/worker/pool';
 import { snapshot } from './vmapFixture';
 
@@ -61,7 +61,9 @@ describe('VmapClient.fetchMacro', () => {
     expect(data).toMatchObject({ lod: 3, span: 8, mx: -2, mz: 5, etag: f.etag, snapshot: client.snapshot });
     expect([...new Uint8Array(data!.bytes)]).toEqual([1, 2, 3, 4]);
     expect(client.macroSupported).toBe(true);
-    await expect(client.fetchMacro(1, 0, 0, 8)).rejects.toThrow(RangeError);
+    const lod1 = await client.fetchMacro(1, 0, 0, 8);
+    expect(lod1).toMatchObject({ lod: 1, span: 8, mx: 0, mz: 0 });
+    await expect(client.fetchMacro(0, 0, 0, 8)).rejects.toThrow(RangeError);
     await expect(client.fetchMacro(2, 0, 0, 4)).rejects.toThrow(RangeError);
   });
 
@@ -604,5 +606,19 @@ describe('dual-layer WorldStream', () => {
     expect(tower!.lod).toBe(0);
     // Flat neighbour 3 superchunks away at Y=64 stays on macro (eye is 686 blocks above it).
     expect(detailMeshes.some(m => m.scX === 3 && m.scZ === 0)).toBe(false);
+  });
+
+  it('serves near macro tiles at LOD1 (2×2) and expands the ring live via setOptions(ultra)', async () => {
+    const s = setup(world(-24, 23));
+    const camera = new Camera();
+    camera.jumpTo([0, 64, 0], 860);
+    let t = await settle(s, camera, 0);
+    // Center tiles within 900 blocks load at macro LOD1 (2×2) even in the opening overview.
+    expect(s.client.macroLog.some(k => k.startsWith('8:0:0@1'))).toBe(true);
+    // Switching to ultra expands the LOD1 macro ring from 900 to 1300 blocks without reloading.
+    s.client.macroLog.length = 0;
+    s.stream.setOptions(STREAM_QUALITY_PRESETS.ultra);
+    await settle(s, camera, t + 1);
+    expect(s.client.macroLog.some(k => k.endsWith('@1'))).toBe(true);
   });
 });

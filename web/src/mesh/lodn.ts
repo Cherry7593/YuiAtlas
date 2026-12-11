@@ -361,7 +361,7 @@ function meshCells(
         const rgb = useTex ? style.sideTint : style.sideRgb;
         const affine = useTex ? style.sideAffine : -1;
         const flags = (useTex ? FLAG_TILE : 0) | baseFlags;
-        rect(dir, plane, s0, s0 + step, lo, hi, layer, rgb, affine, flags, wallSky, blk, style.emission * 17, interior && !isSkirt && lod <= 2 ? sideAo : undefined);
+        rect(dir, plane, s0, s0 + step, lo, hi, layer, rgb, affine, flags, wallSky, blk, style.emission * 17, interior && !isSkirt && lod <= 3 ? sideAo : undefined);
       };
       let cur = a;
       let done = false;
@@ -377,7 +377,7 @@ function meshCells(
     }
   };
   const computeTopAo = (gx: number, gz: number, top: number): readonly number[] | undefined => {
-    if (lod > 2) return undefined;
+    if (lod > 3) return undefined;
     const higher = (x: number, z: number): number => {
       if (x < 0 || x >= w || z < 0 || z >= w) return 0;
       const j = z * w + x;

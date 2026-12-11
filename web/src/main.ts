@@ -4,7 +4,7 @@ import { LiveSocket } from './net/liveSocket';
 import { CancelledError, VmapClient } from './net/vmapClient';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer } from './render/renderer';
-import { WorldStream } from './stream/worldStream';
+import { STREAM_QUALITY_PRESETS, WorldStream } from './stream/worldStream';
 import { MeshWorkerPool } from './worker/pool';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
 import { Hud } from './ui/hud';
@@ -56,6 +56,7 @@ async function start() {
     world: id => select(id, false),
     spawn: () => { if (world) camera.flyTo(world.spawn, 140); },
     copy: () => copyLink(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
+    quality: q => stream?.setOptions(STREAM_QUALITY_PRESETS[q]),
   });
   let pendingUpdate: PendingUpdate | null = null;
   let firstView = true;
@@ -179,7 +180,7 @@ async function start() {
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
-    });
+    }, STREAM_QUALITY_PRESETS[hud.quality]);
     current.onChange(change => {
       message = ''; notices();
       // Changes caused by our own update (palette/coords) must not push the next cooldown back.

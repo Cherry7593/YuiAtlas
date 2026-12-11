@@ -6,7 +6,7 @@ import type { Vec3 } from '../render/math';
 import { MapInput } from './input';
 import { Places } from './places';
 
-interface Callbacks { world(id: string): void; spawn(): void; copy(): Promise<void> }
+interface Callbacks { world(id: string): void; spawn(): void; copy(): Promise<void>; quality?(q: Quality): void }
 
 const STATUS: Record<LiveStatus, string> = { connecting: '连接中…', open: '实时已连接', closed: '连接已断开，正在重连' };
 const PANEL_LABEL = { open: '隐藏面板', closed: '展开面板' } as const;
@@ -33,8 +33,11 @@ function hintDismissed(): boolean {
 function rememberHint(): void {
   try { localStorage.setItem(HINT_KEY, '1'); } catch { /* private mode: dismiss for this visit only */ }
 }
+function parseQuality(v: string | null | undefined): Quality {
+  return v === 'ultra' || v === 'fast' ? v : 'fancy';
+}
 function savedQuality(): Quality {
-  try { return localStorage.getItem(QUALITY_KEY) === 'fast' ? 'fast' : 'fancy'; } catch { return 'fancy'; }
+  try { return parseQuality(localStorage.getItem(QUALITY_KEY)); } catch { return 'fancy'; }
 }
 
 export class Hud {
@@ -96,7 +99,7 @@ export class Hud {
     const shadows = byId<HTMLInputElement>('shadows');
     shadows.onchange = () => { this.shadows = shadows.checked; };
     this.shadows = shadows.checked;
-    this.initQuality();
+    this.initQuality(callbacks.quality);
 
     const hint = byId('hint');
     if (hintDismissed()) hint.hidden = true;
@@ -146,14 +149,17 @@ export class Hud {
     set(null);
   }
 
-  private initQuality(): void {
+  private initQuality(onChange?: (q: Quality) => void): void {
     const chips = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-quality]'));
     const set = (q: Quality, save: boolean) => {
       this.quality = q;
       for (const c of chips) c.setAttribute('aria-pressed', String(c.dataset.quality === q));
-      if (save) try { localStorage.setItem(QUALITY_KEY, q); } catch { /* private mode: this visit only */ }
+      if (save) {
+        try { localStorage.setItem(QUALITY_KEY, q); } catch { /* private mode: this visit only */ }
+        onChange?.(q);
+      }
     };
-    for (const c of chips) c.onclick = () => set(c.dataset.quality === 'fast' ? 'fast' : 'fancy', true);
+    for (const c of chips) c.onclick = () => set(parseQuality(c.dataset.quality), true);
     set(savedQuality(), false);
   }
 

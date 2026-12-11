@@ -107,7 +107,8 @@ describe('YMCR v1 decoder', () => {
   it.each([
     ['bad magic', packet(2, 8, 0, 0, [], { magic: 0x50414d56 }), /magic/],
     ['bad version', packet(2, 8, 0, 0, [], { version: 2 }), /version/],
-    ['bad lod', packet(1, 8, 0, 0, []), /lod/],
+    ['bad lod', packet(0, 8, 0, 0, []), /lod/],
+    ['bad lod high', packet(5, 8, 0, 0, []), /lod/],
     ['bad span', packet(2, 4, 0, 0, []), /span/],
     ['reserved byte', packet(2, 8, 0, 0, [], { reserved: 1 }), /reserved/],
     ['count over span²', packet(2, 8, 0, 0, [], { count: 65 }), /count/],

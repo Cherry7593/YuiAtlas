@@ -133,7 +133,7 @@ export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | 
     for (const p of pages) {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
       if (anisotropic) gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisotropic.TEXTURE_MAX_ANISOTROPY_EXT,
-        Math.min(4, gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+        Math.min(8, gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
       gl.texStorage3D(gl.TEXTURE_2D_ARRAY, p.levels, gl.RGBA8, p.width, p.height, p.layers.length);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);

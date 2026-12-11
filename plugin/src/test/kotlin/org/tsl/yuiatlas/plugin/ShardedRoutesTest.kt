@@ -337,9 +337,10 @@ class ShardedRoutesTest {
         for (q in listOf("x=0&z=0", "x=0&z=0&lod=5", "x=0&lod=0", "x=01&z=0&lod=0", "x=a&z=0&lod=0")) {
             assertEquals(400, get(p, "${Routes.BASE}/frame?$q").statusCode(), "frame $q")
         }
-        for (q in listOf("mx=0&mz=0&lod=2&span=12", "mx=0&mz=0&lod=1&span=8", "mx=0&lod=2&span=8", "mx=0&mz=01&lod=2&span=16")) {
+        for (q in listOf("mx=0&mz=0&lod=2&span=12", "mx=0&mz=0&lod=0&span=8", "mx=0&lod=2&span=8", "mx=0&mz=01&lod=2&span=16")) {
             assertEquals(400, get(p, "${Routes.BASE}/macro?$q").statusCode(), "macro $q")
         }
+        assertEquals(200, get(p, "${Routes.BASE}/macro?mx=0&mz=0&lod=1&span=8").statusCode())
         assertEquals(404, get(p, "/api/v1/worlds/nowhere/coords?sx=0&sz=0").statusCode())
     }
 
