@@ -218,12 +218,14 @@ function applyUnderlay(
 /** Packed vertex y covers `[yBase - 2048, yBase + 2048)` blocks (`Y_BIAS` in vertex.ts). */
 const VERTEX_Y_HALF = 2048;
 
-/** `yBaseFor`, re-centred when its 256-aligned origin would clip a tall (deck + ground) span that still fits. */
-function lodYBase(lo: number, hi: number): number {
-  const base = yBaseFor(lo, hi);
-  if (lo - base >= -VERTEX_Y_HALF && hi - base < VERTEX_Y_HALF) return base;
-  // Spans wider than the vertex range keep the tops exact and clip the deepest skirts.
-  return hi - lo < 2 * VERTEX_Y_HALF - 8 ? Math.round((lo + hi) / 2) : Math.ceil(hi) - VERTEX_Y_HALF + 8;
+/**
+ * `yBaseFor` over `[lo - skirt, hi]`; when its 256-aligned origin would clip, the real surfaces `[lo, hi]` are kept
+ * exact first (origin as low as the top allows) and only the fixed-depth skirts below may be clipped.
+ */
+function lodYBase(lo: number, hi: number, skirt: number): number {
+  const base = yBaseFor(lo - skirt, hi);
+  if (lo - skirt - base >= -VERTEX_Y_HALF && hi - base < VERTEX_Y_HALF) return base;
+  return Math.ceil(hi) - (VERTEX_Y_HALF - 1);
 }
 
 /**
@@ -267,7 +269,7 @@ function meshCells(
     }
   }
   const skirt = step * 2 + 6;
-  writer.yBase = lodYBase(hLo - skirt, hHi);
+  writer.yBase = lodYBase(hLo, hHi, skirt);
   let minY = Infinity;
   let maxY = -Infinity;
   const inv = 1 / scale, p = [0, 0, 0];

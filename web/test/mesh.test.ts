@@ -402,16 +402,16 @@ describe('LOD1–4 floating underlay', () => {
     expect(atDir(quads, Dir.DOWN)).toEqual([]);
   });
 
-  it('keeps both a very high deck and its ground exact in 16-bit vertex heights', () => {
+  it.each([4119, 4195])('keeps both a very high deck (y=%i) and its ground exact in 16-bit vertex heights', (deckTop) => {
     const { pal, res } = resources();
-    const g = grid(4, [{ x: 0, z: 0, state: STONE, y: 4119 }, { x: 1, z: 0, state: STONE, y: 100 }]);
-    g.underlay = [{ cell: 0, deckBottom: 4110, groundY: 100, groundState: STONE, groundBiome: 0, groundLight: 0xf0 }];
+    const g = grid(4, [{ x: 0, z: 0, state: STONE, y: deckTop }, { x: 1, z: 0, state: STONE, y: 100 }]);
+    g.underlay = [{ cell: 0, deckBottom: deckTop - 9, groundY: 100, groundState: STONE, groundBiome: 0, groundLight: 0xf0 }];
     const m = meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 });
     const view = new DataView(m.solid.vertices);
     const ys = Array.from({ length: m.solid.quads * 4 }, (_, v) => decodeVertex(view, v * VERTEX_BYTES, m.yBase))
       .filter((d) => (d.flags & 7) === Dir.UP).map((d) => d.y);
-    expect(new Set(ys)).toEqual(new Set([4120, 101]));
-    expect(m).toMatchObject({ maxY: 4120 });
+    expect(new Set(ys)).toEqual(new Set([deckTop + 1, 101]));
+    expect(m).toMatchObject({ maxY: deckTop + 1 });
   });
 
   it('prefers real underlay over the legacy bridge heuristic', () => {
