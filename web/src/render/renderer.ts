@@ -135,21 +135,26 @@ function shadowTarget(gl: GL, size: number) {
   const depth = gl.createTexture(), fbo = gl.createFramebuffer();
   const dispose = () => { gl.deleteTexture(depth); gl.deleteFramebuffer(fbo); };
   if (!depth || !fbo) { dispose(); throw new Error('无法创建阴影缓冲'); }
-  gl.bindTexture(gl.TEXTURE_2D, depth);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, size);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
-  gl.drawBuffers([gl.NONE]);
-  gl.readBuffer(gl.NONE);
-  const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.bindTexture(gl.TEXTURE_2D, null);
+  // Whatever fails on the way, nothing half-built stays allocated or bound.
+  let complete = false;
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, depth);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, size);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+    complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  } catch (err) { dispose(); throw err; } finally {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
   if (!complete) { dispose(); throw new Error('阴影缓冲不完整'); }
   return { depth, fbo, size, dispose };
 }
@@ -178,7 +183,10 @@ class ChunkList {
   private filled = 0;
 
   reset(): void { this.n = 0; }
-  push(c: ChunkBuffer): void { this.items[this.n++] = c; }
+  push(c: ChunkBuffer): void {
+    this.items[this.n++] = c;
+    if (this.n > this.filled) this.filled = this.n; // so `seal` / `clear` reach every slot ever written
+  }
   /** Call once the list is complete: forgets the tail left by a longer earlier fill (removed chunks must not linger). */
   seal(): void {
     for (let i = this.n; i < this.filled; i++) this.items[i] = undefined as unknown as ChunkBuffer;
@@ -247,6 +255,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       fades.clear(); prevVisible.clear();
       // The draw lists outlive a frame: they must not keep freed chunks (and their sort data) alive.
       viewed.clear(); macros.clear(); casters.clear(); transparent.clear(); visibleMacros.clear();
+      forgetChanges();
       shadowKey.valid = false;
       dirty = true;
     };
@@ -268,6 +277,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     // Keys that changed visibility this frame: empty (and untouched) on every steady frame.
     const enteredMacro: string[] = [], leftMacro: string[] = [], enteredDetail: string[] = [], leftDetail: string[] = [];
     const stale: string[] = [];
+    const forgetChanges = () => {
+      if (enteredMacro.length) enteredMacro.length = 0;
+      if (leftMacro.length) leftMacro.length = 0;
+      if (enteredDetail.length) enteredDetail.length = 0;
+      if (leftDetail.length) leftDetail.length = 0;
+      if (stale.length) stale.length = 0;
+    };
     const mask = new Uint32Array(MASK);
     const fadeMask = new Uint32Array(MASK * 4);
     let cssW = 0, cssH = 0;
@@ -279,10 +295,11 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     /** Swaps the shadow map for one of `size`² texels; false when the driver cannot provide it. */
     const ensureShadow = (size: number): boolean => {
       if (shadow.size === size) return true;
-      if (size >= shadowRefused) return false;
+      // Only real maps are remembered as refused: a failed shrink to the placeholder must not rule them out.
+      if (size > 1 && size >= shadowRefused) return false;
       gl.activeTexture(gl.TEXTURE0);
       let next: ReturnType<typeof shadowTarget>;
-      try { next = shadowTarget(gl, size); } catch { shadowRefused = size; return false; }
+      try { next = shadowTarget(gl, size); } catch { if (size > 1) shadowRefused = size; return false; }
       shadow.dispose();
       shadow = next;
       shadowKey.valid = false;
@@ -453,6 +470,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
 
       // Update bidirectional crossfade & fog-emerge state for newly entering / leaving chunks.
       visibleMacros.reset();
+      forgetChanges(); // normally empty already; a frame that threw midway must not leave keys behind
       for (const key of visible) {
         const c = chunks.get(key);
         if (!c) continue;
@@ -492,10 +510,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         stale.length = 0;
       }
       // Only non-empty on a frame where visibility changed: no keys stay pinned while the view is still.
-      if (enteredMacro.length) enteredMacro.length = 0;
-      if (leftMacro.length) leftMacro.length = 0;
-      if (enteredDetail.length) enteredDetail.length = 0;
-      if (leftDetail.length) leftDetail.length = 0;
+      forgetChanges();
 
       anchor[0] = snap(focus[0]); anchor[1] = snap(focus[1]); anchor[2] = snap(focus[2]);
       if (shadows) {

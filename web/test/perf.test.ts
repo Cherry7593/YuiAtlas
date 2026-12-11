@@ -150,10 +150,13 @@ describe('shared translucent sort workspace', () => {
     const geo = new Geometry(gl);
     const noise = geo.upload(translucent([water, big], 900, 7), m), single = geo.upload(sheet([water], 50), m), paged = geo.upload(sheet([water, big], 60), m);
     noise.layers[2]!.sort!([0.3, -0.8, 0.5]); // leaves the workspace full of another layer's data
-    single.layers[2]!.sort!([0, -1, 0]);
+    // Almost straight down: a depth spread of ~6e-6 that is below the sort threshold. Bucketing it anyway would
+    // order the quads by x instead of keeping the mesh order.
+    const down: Vec3 = [1e-7, -1, 0];
+    single.layers[2]!.sort!([...down]);
     expect(drawOrder(uploads[uploads.length - 1]!)).toEqual(Array.from({ length: 50 }, (_, i) => i));
     noise.layers[2]!.sort!([-0.6, -0.5, 0.62]);
-    paged.layers[2]!.sort!([0, -1, 0]);
+    paged.layers[2]!.sort!([...down]);
     const order = drawOrder(uploads[uploads.length - 1]!);
     // Page of water first (even quads), then the other page (odd quads), each in mesh order.
     const [first, second] = m.pageOf[water]! < m.pageOf[big]! ? [0, 1] : [1, 0];
@@ -203,6 +206,11 @@ describe('shared translucent sort workspace', () => {
     expect(s.elements).toBe(elements);
     s.release();
     expect(s.bytes).toBe(512 * 4);
+    // A big single-page layer first, then a small multi-page one: the placement array appears at full capacity.
+    s.reserve(1000, false, 0);
+    expect([s.capacity, s.order.length, s.cursor.length]).toEqual([1024, 0, 0]);
+    s.reserve(100, true, 2);
+    expect([s.capacity, s.order.length, s.cursor.length]).toEqual([1024, 1024, 2]);
   });
 });
 
@@ -422,6 +430,34 @@ describe('renderer draw order and per-quality GPU cost', () => {
     r.draw(camera, noon, visible);
     expect(fake.count('texStorage2D')).toBe(0);
     expect(r.stats.shadowPasses).toBe(1);
+  });
+
+  it('keeps real shadow maps usable after a failed shrink to the placeholder', () => {
+    const fake = fakeGl();
+    let lastSize = 0, failPlaceholder = false;
+    const gl = new Proxy(fake.gl, {
+      get(target, prop) {
+        const real = (target as unknown as Record<string | symbol, unknown>)[prop];
+        if (prop === 'texStorage2D') return (...a: number[]) => { lastSize = a[3]!; return (real as (...x: number[]) => void)(...a); };
+        if (prop === 'checkFramebufferStatus') return (...a: number[]) => (failPlaceholder && lastSize === 1 ? 0 : (real as (...x: number[]) => number)(...a));
+        return real;
+      },
+    });
+    const canvas = { clientWidth: 800, clientHeight: 600, width: 0, height: 0 } as unknown as HTMLCanvasElement;
+    const r = initRenderer(canvas, gl);
+    const camera = new Camera();
+    camera.jumpTo([32, 64, 32], 200);
+    r.put('d', chunkMesh(0, 0));
+    const visible = new Set(['d']);
+    r.draw(camera, { ...noon, quality: 'ultra' }, visible);
+    failPlaceholder = true;
+    expect(() => r.draw(camera, { ...noon, quality: 'fast' }, visible)).not.toThrow(); // the 1×1 swap fails here
+    failPlaceholder = false;
+    fake.reset();
+    r.draw(camera, noon, visible);
+    expect(named(fake.calls, 'uniform1f', 'uShadowOn').map(c => c.args[1])).toEqual([1]);
+    expect(fake.calls.filter(c => c.name === 'viewport' && c.args[2] === c.args[3]).map(c => c.args[2])).toEqual([1024]);
+    r.dispose();
   });
 
   it('snaps the light to the texel grid of whichever shadow resolution is active', () => {
