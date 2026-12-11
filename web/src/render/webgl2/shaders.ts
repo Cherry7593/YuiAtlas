@@ -169,14 +169,26 @@ float shadowFactor(vec3 n) {
   if (p.x <= 0.001 || p.x >= 0.999 || p.y <= 0.001 || p.y >= 0.999 || p.z <= 0.0 || p.z >= 1.0) return 1.0;
   float ndl = max(dot(n, uSunDir), 0.0);
   float bias = 0.00006 + 0.00018 * (1.0 - ndl);
+  float z = p.z - bias;
   float s = 0.0;
-  float spread = uShadowTexel * 1.25;
-  for (int y = -1; y <= 1; y++) {
-    for (int x = -1; x <= 1; x++) {
-      s += texture(uShadow, vec3(p.xy + vec2(float(x), float(y)) * spread, p.z - bias));
+  if (uShadowOn > 1.5) {
+    // Ultra: full 3x3 hardware PCF (9 taps).
+    float spread = uShadowTexel * 1.25;
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        s += texture(uShadow, vec3(p.xy + vec2(float(x), float(y)) * spread, z));
+      }
     }
+    s /= 9.0;
+  } else {
+    // Fancy: 4-tap rotated hardware bilinear PCF (55% fewer taps, virtually identical softness).
+    float o = uShadowTexel * 0.85;
+    s += texture(uShadow, vec3(p.xy + vec2(-o, -o * 0.45), z));
+    s += texture(uShadow, vec3(p.xy + vec2( o,  o * 0.45), z));
+    s += texture(uShadow, vec3(p.xy + vec2(-o * 0.45,  o), z));
+    s += texture(uShadow, vec3(p.xy + vec2( o * 0.45, -o), z));
+    s *= 0.25;
   }
-  s /= 9.0;
   // fade out toward the shadow frustum border
   vec2 e = min(p.xy, 1.0 - p.xy);
   float edge = smoothstep(0.0, 0.06, min(e.x, e.y));
@@ -229,7 +241,8 @@ void main() {
   float sky = mix(lightCurve(vLight.x), 1.0, uSkyless);
   float blk = lightCurve(vLight.y);
   float ndl = (dir == 7) ? 0.6 : max(dot(n, uSunDir), 0.0);
-  float sh = ndl > 0.0 ? shadowFactor(n) : 0.0;
+  // Macro tiles sit outside the near shadow caster frustum: skip shadow projection & PCF completely.
+  float sh = (ndl > 0.0 && uMacro < 0.5) ? shadowFactor(n) : 1.0;
   // Hemisphere fill: cool sky bounce on top faces, subtle warm ground bounce on sides/undersides.
   vec3 hemiTint = mix(vec3(1.03, 0.99, 0.94), vec3(0.95, 1.0, 1.06), n.y * 0.5 + 0.5);
   float dirShade = mix(0.68, 1.0, shade);

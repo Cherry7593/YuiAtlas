@@ -1,5 +1,6 @@
 import type { MeshResult } from '../mesh/vertex';
 import type { BakedJson, CompiledResources } from '../resources/baked';
+import { detectGpuRenderer, shouldUseAntialias } from './adaptive';
 import type { Camera } from './camera';
 import { boxVisible, frustumPlanes, invert, mat4, multiply, perspective, transformPoint, viewRotation, type Vec3 } from './math';
 import { Geometry, type ChunkBuffer, type LayerBuffer } from './webgl2/geometry';
@@ -9,7 +10,15 @@ import { MAIN_FS, MAIN_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2
 
 /** 'ultra' = 极清 (shadows, DPR ≤ 2, wider LOD0/LOD1); 'fancy' = 光影 (shadows, DPR ≤ 1.5); 'fast' = 流畅 (no shadows, DPR 1). */
 export type Quality = 'ultra' | 'fancy' | 'fast';
-export interface RenderSettings { time: number; dimension: string; shadows: boolean; raining: boolean; quality?: Quality }
+export interface RenderSettings {
+  time: number;
+  dimension: string;
+  shadows: boolean;
+  raining: boolean;
+  quality?: Quality;
+  /** Optional dynamic resolution scale in [0.5, 1.0] (default 1.0) for the runtime FPS guardrail. */
+  renderScale?: number;
+}
 export interface RenderStats {
   /** drawElements / drawArrays issued by the last frame (all passes). */
   drawCalls: number;
@@ -24,6 +33,10 @@ export interface RenderStats {
 }
 export interface Renderer {
   readonly stats: RenderStats;
+  /** Unmasked WebGL GPU renderer string (or null when unavailable). */
+  readonly gpuRenderer: string | null;
+  /** True while crossfades, fog-emerge animations, or recent mesh/resource mutations require fresh frames. */
+  readonly needsDraw: boolean;
   loadResources(json: BakedJson | null): Promise<CompiledResources>;
   put(key: string, mesh: MeshResult): void;
   remove(key: string): void;
@@ -141,7 +154,7 @@ function shadowTarget(gl: GL) {
 }
 
 export function createRenderer(canvas: HTMLCanvasElement): Renderer {
-  const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance' });
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: shouldUseAntialias(), powerPreference: 'high-performance' });
   if (!gl) throw new Error('此浏览器未启用 WebGL2');
   return initRenderer(canvas, gl);
 }
@@ -165,7 +178,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     const shadow = own(shadowTarget(gl));
     const geo = own(new Geometry(gl));
     let materials = allocateMaterials(gl, null);
-    let generation = 0, dead = false;
+    const gpuRenderer = detectGpuRenderer(gl);
+    let generation = 0, dead = false, dirty = true;
     const chunks = new Map<string, ChunkBuffer>();
     const fades = new Map<string, FadeAnim>();
     const retiring = new Map<string, RetiringChunk>();
@@ -175,6 +189,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       retiring.forEach(r => geo.remove(r.chunk)); retiring.clear();
       fades.clear(); prevVisible.clear();
       shadowKey.valid = false;
+      dirty = true;
     };
     let eye: Vec3 | null = null;
     // Per-frame scratch, reused to keep the render loop free of garbage.
@@ -242,7 +257,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       if (!cssW || !cssH) { eye = null; return; }
       const fast = settings.quality === 'fast';
       const maxDpr = settings.quality === 'ultra' ? 2 : fast ? 1 : 1.5;
-      const dpr = Math.min(maxDpr, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1);
+      const scale = Math.max(0.5, Math.min(1, settings.renderScale ?? 1));
+      const dpr = Math.max(0.5, Math.min(maxDpr, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1) * scale);
       const w = Math.max(1, Math.round(cssW * dpr)), h = Math.max(1, Math.round(cssH * dpr));
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
@@ -469,7 +485,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       // Voxy-style distant clarity: keep near & mid-field fog-free and push horizon fade far out.
       const farFog = Math.min(camera.far, focusDistance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
       gl.uniform2f(main.u('uFog'), farFog * 0.66, farFog);
-      gl.uniform1f(main.u('uShadowOn'), +shadows);
+      gl.uniform1f(main.u('uShadowOn'), shadows ? (settings.quality === 'ultra' ? 2 : 1) : 0);
       gl.uniform1f(main.u('uShadowTexel'), 1 / SHADOW_SIZE);
       gl.uniform1i(main.u('uTex'), 0);
       gl.uniform1i(main.u('uShadow'), 1);
@@ -529,10 +545,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       gl.bindVertexArray(null);
+      dirty = false;
     }
 
     return {
       stats,
+      gpuRenderer,
+      get needsDraw() { return dirty || fades.size > 0 || retiring.size > 0; },
       async loadResources(json) {
         if (dead) throw new Error('渲染器已释放');
         const ticket = ++generation;
@@ -562,12 +581,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
           }
         }
         chunks.set(key, next);
+        dirty = true;
       },
       remove(key) {
         const c = chunks.get(key);
-        if (c) { geo.remove(c); chunks.delete(key); }
+        if (c) { geo.remove(c); chunks.delete(key); dirty = true; }
         const r = retiring.get(key);
-        if (r) { geo.remove(r.chunk); retiring.delete(key); }
+        if (r) { geo.remove(r.chunk); retiring.delete(key); dirty = true; }
         fades.delete(key);
         prevVisible.delete(key);
       },

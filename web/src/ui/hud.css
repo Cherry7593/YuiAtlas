@@ -35,8 +35,9 @@ svg:not(.symbols) { height: 19px; width: 19px; fill: none; stroke: currentColor;
 
 .glass { position: absolute; background: var(--glass); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 6px #0a13151f, 0 8px 28px #07161224; }
 @supports ((backdrop-filter: blur(12px)) or (-webkit-backdrop-filter: blur(12px))) {
-  .glass { background: rgb(21 33 31 / .84); -webkit-backdrop-filter: saturate(125%) blur(14px); backdrop-filter: saturate(125%) blur(14px); }
+  :root:not([data-quality="fast"]) .glass { background: rgb(21 33 31 / .84); -webkit-backdrop-filter: saturate(125%) blur(14px); backdrop-filter: saturate(125%) blur(14px); }
 }
+:root[data-quality="fast"] .glass { background: rgb(21 33 31 / .93); }
 
 /* ── Top-left: identity + coordinate badge ─────────────────────────────── */
 .corner { position: absolute; top: var(--top); left: var(--left); display: flex; flex-direction: column; align-items: flex-start; gap: var(--gap); max-width: calc(100% - var(--left) - var(--right)); pointer-events: none; }

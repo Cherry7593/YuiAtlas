@@ -6,7 +6,15 @@ import type { Vec3 } from '../render/math';
 import { MapInput } from './input';
 import { Places } from './places';
 
-interface Callbacks { world(id: string): void; spawn(): void; copy(): Promise<void>; quality?(q: Quality): void }
+interface Callbacks {
+  world(id: string): void;
+  spawn(): void;
+  copy(): Promise<void>;
+  /** Fired whenever quality changes; `manual` is true when triggered by a user click. */
+  quality?(q: Quality, manual: boolean): void;
+  /** Hardware-detected fallback quality used on first visit (when no saved preference exists). */
+  defaultQuality?: Quality;
+}
 
 const STATUS: Record<LiveStatus, string> = { connecting: '连接中…', open: '实时已连接', closed: '连接已断开，正在重连' };
 const PANEL_LABEL = { open: '隐藏面板', closed: '展开面板' } as const;
@@ -33,11 +41,11 @@ function hintDismissed(): boolean {
 function rememberHint(): void {
   try { localStorage.setItem(HINT_KEY, '1'); } catch { /* private mode: dismiss for this visit only */ }
 }
-function parseQuality(v: string | null | undefined): Quality {
-  return v === 'ultra' || v === 'fast' ? v : 'fancy';
+function parseQuality(v: string | null | undefined, fallback: Quality = 'fancy'): Quality {
+  return v === 'ultra' || v === 'fancy' || v === 'fast' ? v : fallback;
 }
-function savedQuality(): Quality {
-  try { return parseQuality(localStorage.getItem(QUALITY_KEY)); } catch { return 'fancy'; }
+function savedQuality(fallback: Quality): Quality {
+  try { return parseQuality(localStorage.getItem(QUALITY_KEY), fallback); } catch { return fallback; }
 }
 
 export class Hud {
@@ -56,6 +64,8 @@ export class Hud {
   private coords = byId('coords');
   private stats = byId('stats');
   private needle = byId('needle');
+  private qualityChips: HTMLButtonElement[] = [];
+  private onQualityChange?: (q: Quality, manual: boolean) => void;
   private open = true;
   private mode: ViewMode | null = null;
   private statsAt = -Infinity;
@@ -99,7 +109,7 @@ export class Hud {
     const shadows = byId<HTMLInputElement>('shadows');
     shadows.onchange = () => { this.shadows = shadows.checked; };
     this.shadows = shadows.checked;
-    this.initQuality(callbacks.quality);
+    this.initQuality(callbacks.quality, callbacks.defaultQuality ?? 'fancy');
 
     const hint = byId('hint');
     if (hintDismissed()) hint.hidden = true;
@@ -149,18 +159,22 @@ export class Hud {
     set(null);
   }
 
-  private initQuality(onChange?: (q: Quality) => void): void {
-    const chips = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-quality]'));
-    const set = (q: Quality, save: boolean) => {
-      this.quality = q;
-      for (const c of chips) c.setAttribute('aria-pressed', String(c.dataset.quality === q));
-      if (save) {
-        try { localStorage.setItem(QUALITY_KEY, q); } catch { /* private mode: this visit only */ }
-        onChange?.(q);
-      }
-    };
-    for (const c of chips) c.onclick = () => set(parseQuality(c.dataset.quality), true);
-    set(savedQuality(), false);
+  private initQuality(onChange?: (q: Quality, manual: boolean) => void, fallback: Quality = 'fancy'): void {
+    this.onQualityChange = onChange;
+    this.qualityChips = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-quality]'));
+    for (const c of this.qualityChips) c.onclick = () => this.setQuality(parseQuality(c.dataset.quality), true, true);
+    this.setQuality(savedQuality(fallback), false, false);
+  }
+
+  /** Switches active quality preset, updates HUD chips & root `data-quality` (toggling CSS blur). */
+  setQuality(q: Quality, persist = false, manual = false): void {
+    this.quality = q;
+    document.documentElement.dataset.quality = q;
+    for (const c of this.qualityChips) c.setAttribute('aria-pressed', String(c.dataset.quality === q));
+    if (persist) {
+      try { localStorage.setItem(QUALITY_KEY, q); } catch { /* private mode: this visit only */ }
+    }
+    if (persist || manual) this.onQualityChange?.(q, manual);
   }
 
   private copied(button: HTMLButtonElement): void {

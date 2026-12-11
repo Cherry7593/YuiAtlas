@@ -126,6 +126,17 @@ describe('defaultWorkerCount', () => {
     vi.stubGlobal('navigator', {});
     expect(defaultWorkerCount()).toBe(3); // unknown: assume 4 cores
   });
+
+  it('caps workers on low-memory devices while keeping 8+ GB unchanged', () => {
+    const at = (hc: number, deviceMemory: number) => {
+      vi.stubGlobal('navigator', { hardwareConcurrency: hc, deviceMemory });
+      return defaultWorkerCount();
+    };
+    expect(at(12, 2)).toBe(2);
+    expect(at(12, 4)).toBe(3);
+    expect(at(12, 6)).toBe(4);
+    expect(at(12, 8)).toBe(8);
+  });
 });
 
 describe('MeshWorkerPool priority queue', () => {

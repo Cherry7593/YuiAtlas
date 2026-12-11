@@ -108,10 +108,13 @@ export class InlineEndpoint implements Endpoint {
 
 export type WorkerFactory = () => Worker;
 
-/** ¾ of the logical cores, 2..8: 8 cores → 6 workers, 12+ → 8, 2–3 → 2. */
+/** ¾ of the logical cores (2..8), additionally capped on low-RAM devices (<= 6 GB) to avoid memory pressure. */
 export function defaultWorkerCount(): number {
-  const hc = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-  return Math.max(2, Math.min(8, Math.floor(hc * 0.75)));
+  const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }) : undefined;
+  const hc = nav?.hardwareConcurrency ? nav.hardwareConcurrency : 4;
+  const mem = nav?.deviceMemory;
+  const cap = mem === undefined ? 8 : mem <= 2 ? 2 : mem <= 4 ? 3 : mem <= 6 ? 4 : 8;
+  return Math.max(2, Math.min(cap, Math.floor(hc * 0.75)));
 }
 
 export class MeshWorkerPool {

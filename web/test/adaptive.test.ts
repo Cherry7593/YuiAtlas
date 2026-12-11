@@ -1,0 +1,109 @@
+import { describe, expect, it } from 'vitest';
+import {
+  detectInitialQuality, GUARD_RECOVER_MS, GUARD_SCALE_FLOOR, GUARD_SCALE_STEP1, GUARD_WARMUP_MS,
+  IDLE_DELAY_MS, IDLE_INTERVAL_MS, IdleThrottle, PerformanceGuard, type DeviceEnv,
+} from '../src/render/adaptive';
+
+const desktop = (over: Partial<DeviceEnv> = {}): DeviceEnv => ({
+  renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11)',
+  cores: 12,
+  memoryGb: 16,
+  coarsePointer: false,
+  compactScreen: false,
+  ...over,
+});
+
+describe('hardware-aware default quality detection', () => {
+  it('keeps discrete GPUs, Apple Silicon and capable laptops on fancy', () => {
+    expect(detectInitialQuality(desktop())).toBe('fancy');
+    expect(detectInitialQuality(desktop({ renderer: 'Apple M3 Pro', cores: 12, memoryGb: 18 }))).toBe('fancy');
+    expect(detectInitialQuality(desktop({ renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics)', cores: 12, memoryGb: 16 }))).toBe('fancy');
+    expect(detectInitialQuality(desktop({ renderer: null, cores: 8, memoryGb: 8 }))).toBe('fancy');
+  });
+
+  it('defaults software rasterizers, phones, low-RAM/low-core machines and weak low-RAM iGPUs to fast', () => {
+    expect(detectInitialQuality(desktop({ renderer: 'Google SwiftShader' }))).toBe('fast');
+    expect(detectInitialQuality(desktop({ renderer: 'llvmpipe (LLVM 15.0)' }))).toBe('fast');
+    expect(detectInitialQuality(desktop({ renderer: 'Microsoft Basic Render Driver' }))).toBe('fast');
+    expect(detectInitialQuality(desktop({ renderer: 'Apple GPU', coarsePointer: true, compactScreen: true }))).toBe('fast');
+    expect(detectInitialQuality(desktop({ memoryGb: 2 }))).toBe('fast');
+    expect(detectInitialQuality(desktop({ cores: 2 }))).toBe('fast');
+    expect(detectInitialQuality(desktop({ renderer: 'Intel(R) UHD Graphics 620', cores: 4, memoryGb: 4 }))).toBe('fast');
+  });
+});
+
+describe('PerformanceGuard runtime FPS guardrail', () => {
+  it('ignores warmup and single GC spikes, scales resolution first, then steps quality down, and recovers when fast', () => {
+    const g = new PerformanceGuard(0);
+    // During warmup, even 15 FPS triggers nothing.
+    for (let t = 50; t < GUARD_WARMUP_MS; t += 66) expect(g.sample(t, 66, 'fancy')).toBeNull();
+    // Single 500 ms tab-switch spike is ignored.
+    expect(g.sample(GUARD_WARMUP_MS + 100, 500, 'fancy')).toBeNull();
+
+    // Sustained ~20 FPS (50 ms/frame) for GUARD_WINDOW_MS -> step 1 trims renderScale to 0.8.
+    let action = null;
+    let t = GUARD_WARMUP_MS + 200;
+    for (let i = 0; i < 120 && !action; i++, t += 50) action = g.sample(t, 50, 'fancy');
+    expect(action).toEqual({ renderScale: GUARD_SCALE_STEP1 });
+    expect(g.renderScale).toBe(GUARD_SCALE_STEP1);
+
+    // Still ~20 FPS after cooldown -> step 2 downgrades fancy -> fast with user-facing toast and resets scale to 1.0.
+    action = null;
+    t += GUARD_WARMUP_MS;
+    for (let i = 0; i < 120 && !action; i++, t += 50) action = g.sample(t, 50, 'fancy');
+    expect(action?.quality).toBe('fast');
+    expect(action?.renderScale).toBe(1);
+    expect(action?.toast).toContain('流畅');
+
+    // Now on fast, if still < 28 FPS, trims scale to 0.8 then 0.75 floor, then recovers to 1.0 when >= 50 FPS.
+    action = null;
+    t += GUARD_WARMUP_MS;
+    for (let i = 0; i < 120 && !action; i++, t += 50) action = g.sample(t, 50, 'fast');
+    expect(action).toEqual({ renderScale: GUARD_SCALE_STEP1 });
+    action = null;
+    t += GUARD_WARMUP_MS;
+    for (let i = 0; i < 120 && !action; i++, t += 50) action = g.sample(t, 50, 'fast');
+    expect(action).toEqual({ renderScale: GUARD_SCALE_FLOOR });
+
+    // Sustained 60 FPS (16 ms/frame) for GUARD_RECOVER_MS restores renderScale to 1.0.
+    action = null;
+    t += GUARD_WARMUP_MS;
+    const end = t + GUARD_RECOVER_MS + 2000;
+    for (; t < end && !action; t += 16) action = g.sample(t, 16, 'fast');
+    expect(action).toEqual({ renderScale: 1 });
+    expect(g.renderScale).toBe(1);
+  });
+
+  it('never overrides a manually pinned quality preset, only trims renderScale', () => {
+    const g = new PerformanceGuard(0);
+    g.onManualQuality(100);
+    let t = 100 + GUARD_WARMUP_MS + 50;
+    const actions: Array<{ renderScale: number; quality?: string }> = [];
+    for (let i = 0; i < 300; i++, t += 50) {
+      const a = g.sample(t, 50, 'ultra');
+      if (a) actions.push(a);
+    }
+    expect(actions.some(a => a.quality !== undefined)).toBe(false);
+    expect(g.renderScale).toBe(GUARD_SCALE_FLOOR);
+  });
+});
+
+describe('IdleThrottle', () => {
+  it('draws every frame while active and during grace tail, throttles to ~10 FPS when quiet, and wakes immediately', () => {
+    const idle = new IdleThrottle();
+    expect(idle.shouldDraw(1000, true)).toBe(true);
+    expect(idle.idle).toBe(false);
+    // Quiet within IDLE_DELAY_MS: still full rate.
+    expect(idle.shouldDraw(1000 + IDLE_DELAY_MS - 50, false)).toBe(true);
+    expect(idle.idle).toBe(false);
+    // Quiet past IDLE_DELAY_MS: throttled until IDLE_INTERVAL_MS elapsed since last draw.
+    const t0 = 1000 + IDLE_DELAY_MS + 10;
+    expect(idle.shouldDraw(t0, false)).toBe(false);
+    expect(idle.idle).toBe(true);
+    expect(idle.shouldDraw(t0 + IDLE_INTERVAL_MS, false)).toBe(true);
+    expect(idle.shouldDraw(t0 + IDLE_INTERVAL_MS + 16, false)).toBe(false);
+    // Instant wake-up on any active frame.
+    expect(idle.shouldDraw(t0 + IDLE_INTERVAL_MS + 32, true)).toBe(true);
+    expect(idle.idle).toBe(false);
+  });
+});

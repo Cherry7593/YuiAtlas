@@ -491,4 +491,31 @@ describe('bidirectional LOD crossfade and macro fog emergence', () => {
     expect(fake.count('deleteVertexArray')).toBe(1);
     expect(r.stats.macroChunks).toBe(1);
   });
+
+  it('applies dynamic renderScale, selects 4-tap fancy vs 9-tap ultra shadows, and clears needsDraw once settled', () => {
+    const fake = fakeGl();
+    const canvas = { clientWidth: 800, clientHeight: 600, width: 0, height: 0 } as unknown as HTMLCanvasElement;
+    let now = 1000;
+    const r = initRenderer(canvas, fake.gl, { now: () => now });
+    const visible = new Set<string>(['d']);
+    const camera = new Camera();
+    camera.jumpTo([32, 64, 32], 120);
+    r.put('d', solidMesh(0, 0, 0, 1));
+    expect(r.needsDraw).toBe(true);
+
+    fake.reset();
+    r.draw(camera, { ...noon, shadows: true, quality: 'fancy', renderScale: 0.75 }, visible);
+    expect(canvas.width).toBe(600);
+    expect(canvas.height).toBe(450);
+    const shadowMode = () => fake.calls.filter(c => c.name === 'uniform1f' && (c.args[0] as { name: string }).name === 'uShadowOn').map(c => c.args[1]);
+    expect(shadowMode()).toEqual([1]); // fancy: 4-tap PCF
+    expect(r.needsDraw).toBe(true); // detail fade-in active
+
+    fake.reset();
+    now += DETAIL_FADE_IN_MS + 10;
+    r.draw(camera, { ...noon, shadows: true, quality: 'ultra', renderScale: 1 }, visible);
+    expect(canvas.width).toBe(800);
+    expect(shadowMode()).toEqual([2]); // ultra: 9-tap PCF
+    expect(r.needsDraw).toBe(false); // settled: idle throttle may engage
+  });
 });

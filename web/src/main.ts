@@ -3,6 +3,7 @@ import { mergeUpdate, planUpdate, type PendingUpdate } from './net/pendingUpdate
 import { LiveSocket } from './net/liveSocket';
 import { CancelledError, VmapClient } from './net/vmapClient';
 import { TileCache } from './net/tileCache';
+import { currentDeviceEnv, detectInitialQuality, IdleThrottle, PerformanceGuard } from './render/adaptive';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer } from './render/renderer';
 import { STREAM_QUALITY_PRESETS, WorldStream } from './stream/worldStream';
@@ -34,6 +35,9 @@ async function start() {
   const api = new Api(new URL('./', base).href, fetch.bind(window));
   const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
   const renderer = createRenderer(canvas);
+  const defaultQuality = detectInitialQuality(currentDeviceEnv(renderer.gpuRenderer));
+  const guard = new PerformanceGuard(performance.now());
+  const idle = new IdleThrottle();
   const pool = new MeshWorkerPool(() => new Worker(new URL('./worker/meshWorker.ts', import.meta.url), { type: 'module' }));
   // Shared by every world/dimension client: keys carry the world URL and the pinned ETag.
   const tileCache = new TileCache();
@@ -59,7 +63,11 @@ async function start() {
     world: id => select(id, false),
     spawn: () => { if (world) camera.flyTo(world.spawn, 140); },
     copy: () => copyLink(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
-    quality: q => stream?.setOptions(STREAM_QUALITY_PRESETS[q]),
+    defaultQuality,
+    quality: (q, manual) => {
+      if (manual) guard.onManualQuality(performance.now());
+      stream?.setOptions(STREAM_QUALITY_PRESETS[q]);
+    },
   });
   let pendingUpdate: PendingUpdate | null = null;
   let firstView = true;
@@ -166,6 +174,7 @@ async function start() {
 
   function switchWorld(id: string, initial: boolean) {
     clearPendingUpdate(); applying = null; firstView = true;
+    guard.resetWindow(performance.now());
     stream?.dispose(); client?.dispose(); stream = undefined; client = undefined;
     world = worlds.find(w => w.id === id) ?? worlds[0];
     hud.worlds(worlds, world?.id ?? '');
@@ -239,14 +248,17 @@ async function start() {
   }
 
   let timer: number | undefined;
+  const onVisibility = () => { if (!document.hidden) guard.resetWindow(performance.now()); };
   const stop = () => {
     if (stopped) return;
-    stopped = true; clearPendingUpdate(); clearTimeout(setsTimer); cancelAnimationFrame(frame); clearInterval(timer); live.stop();
-    stream?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
+    stopped = true; clearPendingUpdate(); clearTimeout(setsTimer); cancelAnimationFrame(frame); clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVisibility);
+    live.stop(); stream?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
   };
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); stop(); hud.notice('error', '图形设备连接中断，正在恢复'); });
   canvas.addEventListener('webglcontextrestored', () => location.reload(), { once: true });
   window.addEventListener('pagehide', e => { if (!e.persisted) stop(); });
+  document.addEventListener('visibilitychange', onVisibility);
 
   try { await refresh(true); } catch (err) { stop(); throw err; }
   if (stopped) return;
@@ -256,13 +268,18 @@ async function start() {
   void loadExtensions(api.fetchFn, api.base, document);
   // Resource-pack replacements don't necessarily publish a new map frame.
   timer = window.setInterval(scheduleMeta, 30_000);
-  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0, lastPose = '';
+  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0, lastPose = '', lastDrawSig = '';
   const empty = new Set<string>();
   const hudStats = () => stream?.hudStats ?? { macro: 0, detail: 0 };
   const tick = (now: number) => {
     if (stopped) return;
-    const dt = Math.max(0.001, (now - last) / 1000); last = now;
-    fps += (1 / dt - fps) * 0.06;
+    const dtMs = Math.max(1, now - last);
+    const dt = dtMs / 1000;
+    last = now;
+    if (document.hidden) {
+      frame = requestAnimationFrame(tick);
+      return;
+    }
     camera.update(now); stream?.update(camera, now);
     // Do not cancel the initial visible requests to chase publications on a busy server. An empty
     // view also settles: a queued delta may be the one that adds the very first shard here.
@@ -272,7 +289,28 @@ async function start() {
       if (pendingUpdate) flushMapUpdate();
     }
     const env = world && live.worlds.get(world.id);
-    renderer.draw(camera, { time: hud.time ?? env?.time ?? 6000, dimension: world?.dimension ?? 'overworld', shadows: hud.shadows, raining: env?.raining ?? false, quality: hud.quality }, stream?.visible ?? empty);
+    const drawTime = hud.time ?? env?.time ?? 6000;
+    const drawDim = world?.dimension ?? 'overworld';
+    const drawRain = env?.raining ?? false;
+    const eye = camera.eye();
+    const drawSig = `${eye[0]},${eye[1]},${eye[2]},${camera.yaw},${camera.pitch},${camera.fov},${canvas.clientWidth},${canvas.clientHeight},${drawTime},${drawDim},${hud.shadows},${drawRain},${hud.quality},${guard.renderScale},${stream?.visible.size ?? 0}`;
+    const active = drawSig !== lastDrawSig || renderer.needsDraw || Boolean(stream && (stream.inFlight || stream.macroInFlight));
+    if (idle.shouldDraw(now, active)) {
+      lastDrawSig = drawSig;
+      if (!idle.idle) {
+        fps += (1 / dt - fps) * 0.06;
+        const action = guard.sample(now, dtMs, hud.quality);
+        if (action?.quality) {
+          hud.setQuality(action.quality, false, false);
+          stream?.setOptions(STREAM_QUALITY_PRESETS[action.quality]);
+          if (action.toast) hud.toast(action.toast);
+        }
+      }
+      renderer.draw(camera, {
+        time: drawTime, dimension: drawDim, shadows: hud.shadows, raining: drawRain,
+        quality: hud.quality, renderScale: guard.renderScale,
+      }, stream?.visible ?? empty);
+    }
     if (now - lastStats > 500) {
       // Diagnostics for headless checks and bug reports (draw calls, triangles, shadow cache misses).
       lastStats = now;
