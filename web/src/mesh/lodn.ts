@@ -5,7 +5,7 @@
  * use the texture's average colour; biome tint and recorded lighting are preserved.
  */
 import { AFFINE_TOP, DIR_AXIS, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
-import type { LodGrid } from '../vmap/format';
+import type { LodGrid, LodUnderlay } from '../vmap/format';
 import { RECT_ORDER, tintColor } from './lod0';
 import type { MeshResources, PaletteMapping } from './palette';
 import { FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, VertexWriter, emptyMesh, yBaseFor, type MeshResult } from './vertex';
@@ -186,27 +186,93 @@ function cellStyle(state: number, biomeId: number, h: number, pal: PaletteMappin
 
 const EMPTY_STYLE: CellStyle = { empty: true, top: 0, topLayer: WHITE_LAYER, topRgb: 0, topAffine: -1, sideRgb: 0, flags: 0, emission: 0 };
 
+/** Floating cell: a deck spanning `[deck, style.top]` above an optional real ground / sea surface. */
+interface Underlay {
+  deck: number;
+  /** Null when the ground block renders nothing (barrier, structure void, ...). */
+  ground: CellStyle | null;
+  groundLight: number;
+}
+
+function underlayOf(u: LodUnderlay, pal: PaletteMapping, res: MeshResources): Underlay {
+  const ground = cellStyle(u.groundState, u.groundBiome, u.groundY, pal, res);
+  return { deck: u.deckBottom, ground: ground.empty ? null : ground, groundLight: u.groundLight };
+}
+
+/**
+ * Attaches underlay record `u` to field cell `at`. A deck that renders nothing (barrier, structure void, ...)
+ * must not hide the real ground beneath it: the visible ground then becomes the cell's ordinary surface.
+ */
+function applyUnderlay(
+  u: LodUnderlay, at: number, styles: CellStyle[], lights: Uint8Array, under: (Underlay | undefined)[],
+  pal: PaletteMapping, res: MeshResources,
+): void {
+  const ul = underlayOf(u, pal, res);
+  if (!styles[at]!.empty) under[at] = ul;
+  else if (ul.ground) {
+    styles[at] = ul.ground;
+    lights[at] = u.groundLight;
+  }
+}
+
+/** Packed vertex y covers `[yBase - 2048, yBase + 2048)` blocks (`Y_BIAS` in vertex.ts). */
+const VERTEX_Y_HALF = 2048;
+
+/** `yBaseFor`, re-centred when its 256-aligned origin would clip a tall (deck + ground) span that still fits. */
+function lodYBase(lo: number, hi: number): number {
+  const base = yBaseFor(lo, hi);
+  if (lo - base >= -VERTEX_Y_HALF && hi - base < VERTEX_Y_HALF) return base;
+  // Spans wider than the vertex range keep the tops exact and clip the deepest skirts.
+  return hi - lo < 2 * VERTEX_Y_HALF - 8 ? Math.round((lo + hi) / 2) : Math.ceil(hi) - VERTEX_Y_HALF + 8;
+}
+
 /**
  * Meshes a `w×w` cell field (`step` blocks per cell). Positions are written in mesh units of `scale` blocks
  * (1 for a superchunk; the macro span for macro tiles) while heights stay in blocks and tiled (s, t) stay in
  * world blocks, so the 16-bit x/z of the 20-byte vertex covers 64·scale blocks without changing the format.
- * Skirts drop toward lower neighbours inside the field, and by a fixed depth at its border and beside holes.
+ *
+ * Every cell occupies up to two vertical intervals: a grounded column `(-∞, top]`, or for a floating cell
+ * (`under[i]`) a deck `[deck, top]` plus the real ground column `(-∞, ground.top]` beneath it. A side wall is
+ * drawn only where the cell's own interval is not covered by the neighbour's intervals, so floating decks stop
+ * at their underside, the ground under them joins the surrounding terrain seamlessly, and grounded towers still
+ * reach the ground. Border / hole skirts drop a fixed depth so mixed-LOD seams never show background.
+ *
+ * `legacy[i]` marks cells of grids without any underlay record (pre-underlay files): only those may use the
+ * narrow-bridge geometry heuristic.
  */
 function meshCells(
   scX: number, scZ: number, lod: number, w: number, step: number, scale: number,
   styles: readonly CellStyle[], lights: Uint8Array, voxels: number,
+  under: (Underlay | undefined)[], legacy: Uint8Array,
 ): MeshResult {
+  if (legacy.some((v) => v !== 0)) {
+    const floatBase = detectFloatingSpans(w, step, styles);
+    const deckThick = Math.min(3, Math.max(1.5, step * 0.75));
+    for (let i = 0; i < w * w; i++) {
+      const b = floatBase[i]!;
+      if (b >= 0 && legacy[i] && !under[i]) under[i] = { deck: styles[i]!.top - deckThick, ground: styles[b]!, groundLight: lights[b]! };
+    }
+  }
   const writer = new VertexWriter(Math.min(w * w * 4 * 3, 1 << 18));
   let hLo = Infinity, hHi = -Infinity;
-  for (let i = 0; i < w * w; i++) if (!styles[i]!.empty) { hLo = Math.min(hLo, styles[i]!.top); hHi = Math.max(hHi, styles[i]!.top); }
+  for (let i = 0; i < w * w; i++) {
+    const st = styles[i]!;
+    if (st.empty) continue;
+    hLo = Math.min(hLo, st.top);
+    hHi = Math.max(hHi, st.top);
+    const u = under[i];
+    if (u) {
+      hLo = Math.min(hLo, u.deck);
+      if (u.ground) hLo = Math.min(hLo, u.ground.top);
+    }
+  }
   const skirt = step * 2 + 6;
-  writer.yBase = yBaseFor(hLo - skirt, hHi);
+  writer.yBase = lodYBase(hLo - skirt, hHi);
   let minY = Infinity;
   let maxY = -Infinity;
   const inv = 1 / scale, p = [0, 0, 0];
 
   const rect = (
-    wr: VertexWriter,
     dir: number,
     plane: number,
     s0: number,
@@ -222,7 +288,7 @@ function meshCells(
     emission: number,
   ): void => {
     const [sa, ta] = tangentAxes(dir), axis = DIR_AXIS[dir]!;
-    const v = wr.beginQuad(), ord = RECT_ORDER[dir]!;
+    const v = writer.beginQuad(), ord = RECT_ORDER[dir]!;
     p[axis] = plane;
     for (let k = 0; k < 4; k++) {
       const c = ord[k]!;
@@ -231,15 +297,60 @@ function meshCells(
       p[sa] = s;
       p[ta] = t;
       // Flat-colour quads sample the white layer: their uv does not matter. Tiles repeat per world block.
-      wr.vertex(v + k, p[0]! * inv, p[1]!, p[2]! * inv, affine < 0 ? 0 : s, affine < 0 ? 0 : t, affine, layer, rgb, 255, sky, blk, flags | dir, emission);
+      writer.vertex(v + k, p[0]! * inv, p[1]!, p[2]! * inv, affine < 0 ? 0 : s, affine < 0 ? 0 : t, affine, layer, rgb, 255, sky, blk, flags | dir, emission);
     }
+    if (dir !== 1 && dir !== 0) {
+      if (t0 < minY) minY = t0;
+    } else if (plane < minY) minY = plane;
+    if (dir === 1 && plane > maxY) maxY = plane;
   };
 
-  const floatBase = detectFloatingSpans(w, step, styles);
-  const deckThick = Math.min(3, Math.max(1.5, step * 0.75));
-  const groundTopOf = (idx: number): number => {
-    const b = floatBase[idx]!;
-    return b >= 0 ? styles[b]!.top : styles[idx]!.top;
+  /** Occupied intervals `[lo0, hi0, lo1, hi1]` (ascending, -∞ = down to the ground) of cell `j`, or null if empty. */
+  const occ = new Float64Array(4);
+  const occupancy = (j: number): number => {
+    const st = styles[j]!;
+    if (st.empty) return 0;
+    const u = under[j];
+    if (!u) {
+      occ[0] = -Infinity; occ[1] = st.top;
+      return 2;
+    }
+    if (!u.ground) {
+      occ[0] = u.deck; occ[1] = st.top;
+      return 2;
+    }
+    occ[0] = -Infinity; occ[1] = u.ground.top; occ[2] = u.deck; occ[3] = st.top;
+    return 4;
+  };
+
+  /** Side walls of the interval `[a, b]` of cell (gx, gz) wherever no neighbour interval covers it. */
+  const walls = (gx: number, gz: number, a: number, b: number, style: CellStyle, sky: number, blk: number): void => {
+    const x0 = gx * step, z0 = gz * step;
+    const flags = FLAG_OPAQUE | (style.flags & (FLAG_WATER | FLAG_EMISSIVE));
+    const wallSky = Math.max(0, sky - 17);
+    for (let dir = 2; dir < 6; dir++) {
+      const dv = DIR_VEC[dir]!;
+      const nx = gx + dv[0];
+      const nz = gz + dv[2];
+      const n = nx < 0 || nx >= w || nz < 0 || nz >= w ? 0 : occupancy(nz * w + nx);
+      const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
+      const s0 = dir < 4 ? x0 : z0;
+      const emit = (lo: number, hi: number): void => {
+        if (lo === -Infinity) lo = hi - skirt;
+        if (hi > lo) rect(dir, plane, s0, s0 + step, lo, hi, WHITE_LAYER, style.sideRgb, -1, flags, wallSky, blk, style.emission * 17);
+      };
+      let cur = a;
+      let done = false;
+      for (let k = 0; k < n && !done; k += 2) {
+        const lo = occ[k]!, hi = occ[k + 1]!;
+        if (hi <= cur) continue;
+        if (lo >= b) break;
+        if (lo > cur) emit(cur, lo);
+        cur = Math.max(cur, hi);
+        if (cur >= b) done = true;
+      }
+      if (!done && cur < b) emit(cur, b);
+    }
   };
 
   for (let gz = 0; gz < w; gz++) {
@@ -253,73 +364,25 @@ function meshCells(
       const x0 = gx * step;
       const z0 = gz * step;
       const top = st.top;
-      const baseIdx = floatBase[i]!;
-      rect(writer, 1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17);
-      if (top > maxY) maxY = top;
-      if (baseIdx >= 0) {
-        // Floating linear span (railway / bridge): render a thin deck with underside instead of a full-height wall,
-        // and continue the ground/water surface seamlessly underneath.
-        const deckBottom = top - deckThick;
-        rect(writer, 0, deckBottom, x0, x0 + step, z0, z0 + step, WHITE_LAYER, st.sideRgb, -1, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 51), blk, st.emission * 17);
-        for (let dir = 2; dir < 6; dir++) {
-          const dv = DIR_VEC[dir]!;
-          const nx = gx + dv[0];
-          const nz = gz + dv[2];
-          let bottom: number;
-          if (nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty) bottom = deckBottom;
-          else {
-            const nt = styles[nz * w + nx]!.top;
-            if (nt >= top) continue;
-            bottom = Math.max(nt, deckBottom);
-          }
-          if (bottom < minY) minY = bottom;
-          const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
-          const s0 = dir < 4 ? x0 : z0;
-          rect(writer, dir, plane, s0, s0 + step, bottom, top, WHITE_LAYER, st.sideRgb, -1, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 17), blk, st.emission * 17);
-        }
-        const base = styles[baseIdx]!;
-        const bLight = lights[baseIdx]!;
-        const bSky = (bLight >> 4) * 17;
-        const bBlk = Math.max(bLight & 15, base.emission) * 17;
-        const bTop = base.top;
-        rect(writer, 1, bTop, x0, x0 + step, z0, z0 + step, base.topLayer, base.topRgb, base.topAffine, base.flags, bSky, bBlk, base.emission * 17);
-        if (bTop < minY) minY = bTop;
-        for (let dir = 2; dir < 6; dir++) {
-          const dv = DIR_VEC[dir]!;
-          const nx = gx + dv[0];
-          const nz = gz + dv[2];
-          let bottom: number;
-          if (nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty) bottom = bTop - skirt;
-          else {
-            const nt = groundTopOf(nz * w + nx);
-            if (nt >= bTop) continue;
-            bottom = nt;
-          }
-          if (bottom < minY) minY = bottom;
-          const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
-          const s0 = dir < 4 ? x0 : z0;
-          rect(writer, dir, plane, s0, s0 + step, bottom, bTop, WHITE_LAYER, base.sideRgb, -1, FLAG_OPAQUE | (base.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, bSky - 17), bBlk, base.emission * 17);
-        }
+      rect(1, top, x0, x0 + step, z0, z0 + step, st.topLayer, st.topRgb, st.topAffine, st.flags, sky, blk, st.emission * 17);
+      const u = under[i];
+      if (!u) {
+        // Grounded column: walls toward every lower neighbour surface (or a fixed skirt at borders / holes).
+        walls(gx, gz, -Infinity, top, st, sky, blk);
         continue;
       }
-      // skirts: N(-z) S(+z) W(-x) E(+x)
-      for (let dir = 2; dir < 6; dir++) {
-        const dv = DIR_VEC[dir]!;
-        const nx = gx + dv[0];
-        const nz = gz + dv[2];
-        let bottom: number;
-        if (nx < 0 || nx >= w || nz < 0 || nz >= w || styles[nz * w + nx]!.empty) bottom = top - skirt;
-        else {
-          const nt = groundTopOf(nz * w + nx);
-          if (nt >= top) continue;
-          bottom = nt;
-        }
-        if (bottom < minY) minY = bottom;
-        const plane = dir === 2 ? z0 : dir === 3 ? z0 + step : dir === 4 ? x0 : x0 + step;
-        const s0 = dir < 4 ? x0 : z0;
-        rect(writer, dir, plane, s0, s0 + step, bottom, top, WHITE_LAYER, st.sideRgb, -1, FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE)), Math.max(0, sky - 17), blk, st.emission * 17);
-      }
-      if (top < minY) minY = top;
+      // Floating deck: darker underside, walls that stop at the deck bottom.
+      const deckFlags = FLAG_OPAQUE | (st.flags & (FLAG_WATER | FLAG_EMISSIVE));
+      rect(0, u.deck, x0, x0 + step, z0, z0 + step, WHITE_LAYER, st.sideRgb, -1, deckFlags, Math.max(0, sky - 51), blk, st.emission * 17);
+      walls(gx, gz, u.deck, top, st, sky, blk);
+      const g = u.ground;
+      if (!g) continue;
+      // The real ground / sea surface beneath, joined to the surrounding terrain.
+      const gl = u.groundLight;
+      const gSky = (gl >> 4) * 17;
+      const gBlk = Math.max(gl & 15, g.emission) * 17;
+      rect(1, g.top, x0, x0 + step, z0, z0 + step, g.topLayer, g.topRgb, g.topAffine, g.flags, gSky, gBlk, g.emission * 17);
+      walls(gx, gz, -Infinity, g.top, g, gSky, gBlk);
     }
   }
   const result: MeshResult = {
@@ -341,20 +404,20 @@ function meshCells(
 export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMapping, res: MeshResources, _opts: LodOptions): MeshResult {
   const w = g.width;
   const styles: CellStyle[] = new Array(w * w);
-  let any = false;
-  for (let i = 0; i < w * w; i++) {
-    const st = cellStyle(g.states[i]!, g.biomes[i]!, g.heights[i]!, pal, res);
-    styles[i] = st;
-    if (!st.empty) any = true;
-  }
-  if (!any) return emptyMesh(scX, scZ, g.lod);
-  return meshCells(scX, scZ, g.lod, w, 64 / w, 1, styles, g.lights, w * w);
+  for (let i = 0; i < w * w; i++) styles[i] = cellStyle(g.states[i]!, g.biomes[i]!, g.heights[i]!, pal, res);
+  const under: (Underlay | undefined)[] = new Array(w * w);
+  const records = g.underlay ?? [];
+  const lights = records.length ? g.lights.slice() : g.lights;
+  for (const u of records) applyUnderlay(u, u.cell, styles, lights, under, pal, res);
+  if (styles.every((st) => st.empty)) return emptyMesh(scX, scZ, g.lod);
+  const legacy = new Uint8Array(w * w).fill(records.length === 0 ? 1 : 0);
+  return meshCells(scX, scZ, g.lod, w, 64 / w, 1, styles, lights, w * w, under, legacy);
 }
 
 /**
  * Merges the LOD grids of a span×span macro tile (`grids[localZ * span + localX]`, null = no superchunk) into
- * ONE mesh: one upload and one or two draw calls for 512×512 / 1024×1024 blocks. Neighbour heights are read
- * across superchunk borders, so only real height steps get a wall: no seam skirts inside the tile.
+ * ONE mesh: one upload and one or two draw calls for 512×512 / 1024×1024 blocks. Neighbour heights and floating
+ * underlays are read across superchunk borders, so only real height steps get a wall: no seam skirts inside the tile.
  * The result has `scX = mx·span`, `scZ = mz·span` and `unitScale = span`.
  */
 export function meshMacroLodN(
@@ -369,6 +432,8 @@ export function meshMacroLodN(
   const scX = mx * span, scZ = mz * span;
   const styles: CellStyle[] = new Array(W * W).fill(EMPTY_STYLE);
   const lights = new Uint8Array(W * W);
+  const under: (Underlay | undefined)[] = new Array(W * W);
+  const legacy = new Uint8Array(W * W);
   const scMaxY = new Int16Array(span * span).fill(-32768);
   let any = false, voxels = 0;
   for (let lz = 0; lz < span; lz++) {
@@ -378,18 +443,27 @@ export function meshMacroLodN(
       if (g.lod !== lod || g.width !== w) throw new RangeError('macro grid LOD mismatch');
       voxels += w * w;
       let localMax = -32768;
+      const isLegacy = !g.underlay?.length;
       for (let z = 0; z < w; z++) {
         const row = (lz * w + z) * W + lx * w;
         for (let x = 0; x < w; x++) {
           const i = z * w + x;
-          const st = cellStyle(g.states[i]!, g.biomes[i]!, g.heights[i]!, pal, res);
-          styles[row + x] = st;
+          styles[row + x] = cellStyle(g.states[i]!, g.biomes[i]!, g.heights[i]!, pal, res);
           lights[row + x] = g.lights[i]!;
-          if (!st.empty) {
-            any = true;
-            const top = Math.ceil(st.top);
-            if (top > localMax) localMax = top;
-          }
+          if (isLegacy) legacy[row + x] = 1;
+        }
+      }
+      for (const u of g.underlay ?? []) {
+        applyUnderlay(u, (lz * w + Math.floor(u.cell / w)) * W + lx * w + (u.cell % w), styles, lights, under, pal, res);
+      }
+      for (let z = 0; z < w; z++) {
+        const row = (lz * w + z) * W + lx * w;
+        for (let x = 0; x < w; x++) {
+          const st = styles[row + x]!;
+          if (st.empty) continue;
+          any = true;
+          const top = Math.ceil(st.top);
+          if (top > localMax) localMax = top;
         }
       }
       if (localMax > -32768) scMaxY[lz * span + lx] = Math.max(-32767, Math.min(32767, localMax));
@@ -400,7 +474,7 @@ export function meshMacroLodN(
     empty.unitScale = span;
     return empty;
   }
-  const mesh = meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels);
+  const mesh = meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels, under, legacy);
   mesh.scMaxY = scMaxY;
   return mesh;
 }

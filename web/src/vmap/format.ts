@@ -344,6 +344,20 @@ export function decodeLod0(raw: Uint8Array, stateCount: number, biomeCount: numb
   return out;
 }
 
+/**
+ * Floating LOD1..4 cell (optional sparse underlay trailer): the cell's column is a deck spanning
+ * `[deckBottom, heights[cell]]` that hovers over the real ground / sea surface block at `groundY`.
+ */
+export interface LodUnderlay {
+  cell: number;
+  deckBottom: number;
+  groundY: number;
+  groundState: number;
+  groundBiome: number;
+  /** `(sky << 4) | block` of the ground block. */
+  groundLight: number;
+}
+
 /** LOD1..4 grid: `w*w` cells in `gz*w+gx` order. */
 export interface LodGrid {
   lod: number;
@@ -352,7 +366,12 @@ export interface LodGrid {
   states: Uint32Array;
   biomes: Uint32Array;
   lights: Uint8Array;
+  /** Floating cells in strictly ascending `cell` order; absent (or empty) for grounded frames and legacy files. */
+  underlay?: LodUnderlay[];
 }
+
+/** ASCII `U`: start of the optional LOD1..4 sparse underlay trailer. */
+export const UNDERLAY_MAGIC = 0x55;
 
 export const HEIGHT_MIN = -524288;
 export const HEIGHT_MAX = 524287;
@@ -383,6 +402,33 @@ export function decodeLodGrid(raw: Uint8Array, lod: number, stateCount: number, 
     biomes[i] = id;
   }
   const lights = r.slice(n).slice();
+  const grid: LodGrid = { lod, width, heights, states, biomes, lights };
+  if (r.remaining > 0) grid.underlay = decodeUnderlay(r, heights, stateCount, biomeCount);
   r.expectEnd('LOD grid payload');
-  return { lod, width, heights, states, biomes, lights };
+  return grid;
+}
+
+function decodeUnderlay(r: ByteReader, heights: Int32Array, stateCount: number, biomeCount: number): LodUnderlay[] {
+  const n = heights.length;
+  if (r.u8() !== UNDERLAY_MAGIC) throw new VmapError('bad LOD underlay magic');
+  const count = r.varint();
+  if (count < 1 || count > n || count > r.remaining / 6) throw new VmapError('LOD underlay count out of range');
+  const out: LodUnderlay[] = new Array(count);
+  let cell = -1;
+  for (let k = 0; k < count; k++) {
+    const d = r.varint();
+    if (cell < 0 ? d >= n : d < 1 || d >= n - cell) throw new VmapError('LOD underlay cells not strictly increasing');
+    cell = cell < 0 ? d : cell + d;
+    const deckBottom = heights[cell]! - r.varint();
+    if (deckBottom < HEIGHT_MIN) throw new VmapError('LOD underlay deck out of range');
+    const gap = r.varint();
+    const groundY = deckBottom - gap;
+    if (gap < 1 || groundY < HEIGHT_MIN) throw new VmapError('LOD underlay ground out of range');
+    const groundState = r.varint();
+    if (groundState >= stateCount) throw new VmapError('block state id out of range');
+    const groundBiome = r.varint();
+    if (groundBiome >= biomeCount) throw new VmapError('biome id out of range');
+    out[k] = { cell, deckBottom, groundY, groundState, groundBiome, groundLight: r.u8() };
+  }
+  return out;
 }
