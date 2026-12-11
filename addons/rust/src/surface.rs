@@ -833,17 +833,19 @@ impl<'a> Job<'a> {
                 break;
             }
             let gap = hi - y;
-            let wet = v.flags(lx, y, lz, end) & WATER != 0;
-            let water = wet && y <= SEA_LEVEL;
+            let water = (v.flags(lx, y, lz, end) & WATER != 0) && y <= SEA_LEVEL;
             if gap >= MIN_FLOAT_GAP && (sky || (hi >= SEA_LEVEL && (water || gap >= OPEN_SKY_GAP)))
             {
                 deck.get_or_insert(hi + 1);
                 ground = y;
-                let mut solid = 0;
-                while solid < SOLID_GROUND_THICKNESS && !air(y - solid) {
-                    solid += 1;
-                }
-                if wet || solid >= SOLID_GROUND_THICKNESS {
+                if water || {
+                    let target = (y - SOLID_GROUND_THICKNESS + 1).min(SEA_LEVEL);
+                    let mut yy = y;
+                    while yy >= target && yy >= v.min_y && !air(yy) {
+                        yy -= 1;
+                    }
+                    yy < target || yy < v.min_y
+                } {
                     break;
                 }
             }

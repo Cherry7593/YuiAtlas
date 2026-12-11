@@ -1075,6 +1075,63 @@ fn double_floating_layers_keep_the_sea_below_a_railway_that_runs_under_a_station
 }
 
 #[test]
+fn multi_story_floating_machine_with_thick_floors_and_upper_water_reaches_real_ground() {
+    let over_ocean = world(
+        ring_range(0),
+        ring_range(0),
+        0..=10,
+        None,
+        None,
+        Some(constant_nibbles(15)),
+        |x, y, z| {
+            let m = (20..=39).contains(&x) && (20..=39).contains(&z);
+            if m && ((158..=160).contains(&y) || (135..=140).contains(&y) || (113..=114).contains(&y)) {
+                STONE
+            } else if (m && y == 115) || (56..=62).contains(&y) {
+                WATER_S
+            } else if y <= 55 {
+                STONE
+            } else {
+                AIR_S
+            }
+        },
+    );
+    let ocean_data = extract((0, 0), 0, &over_ocean);
+    let oc = under(lod(&ocean_data, 1), cell1(30, 30));
+    assert_eq!(
+        (oc.deck_bottom, oc.ground_y, &*oc.ground_state),
+        (158, 62, WATER_S)
+    );
+
+    let over_hill = world(
+        ring_range(0),
+        ring_range(0),
+        0..=11,
+        None,
+        None,
+        Some(constant_nibbles(15)),
+        |x, y, z| {
+            let m = (20..=39).contains(&x) && (20..=39).contains(&z);
+            if m && ((170..=172).contains(&y) || (140..=145).contains(&y)) {
+                STONE
+            } else if y == 85 {
+                GRASS
+            } else if (51..=84).contains(&y) || y <= 39 {
+                STONE
+            } else {
+                AIR_S
+            }
+        },
+    );
+    let hill_data = extract((0, 0), 0, &over_hill);
+    let hc = under(lod(&hill_data, 1), cell1(30, 30));
+    assert_eq!(
+        (hc.deck_bottom, hc.ground_y, &*hc.ground_state),
+        (170, 85, GRASS)
+    );
+}
+
+#[test]
 fn grounded_hollow_house_tower_and_short_tree_canopy_never_float() {
     let chunks = world(
         ring_range(0),

@@ -319,8 +319,9 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
          * is an open floating gap when `hi - lo + 1 >= MIN_FLOAT_GAP` and (it records sky light `> 0`, or
          * `hi >= SEA_LEVEL` and (the block below is water at/below sea level or the run spans `>= OPEN_SKY_GAP`)).
          * The first open gap fixes the deck (`hi + 1`); each further open gap moves the ground down (`lo - 1`), so a
-         * thin railway below a station is never mistaken for the ground. The scan stops at a real surface: water,
-         * or `>= SOLID_GROUND_THICKNESS` consecutive non-air blocks.
+         * thin railway or multi-story machine floor with water or thick blocks above sea level is never mistaken for
+         * the ground. The scan stops at a real surface: sea water (`y <= SEA_LEVEL`), or terrain anchored solidly
+         * down through `SEA_LEVEL` (and at least [SOLID_GROUND_THICKNESS] blocks thick).
          */
         private fun floatDeck(c: Int): Int {
             if (deckOf[c] != UNSCANNED) return deckOf[c]
@@ -345,7 +346,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                     if (gap >= MIN_FLOAT_GAP && (sky || (hi >= SEA_LEVEL && (water || gap >= OPEN_SKY_GAP)))) {
                         if (deck == NONE) deck = hi + 1
                         ground = y
-                        if (v.flags(lx, y, lz) and WATER != 0 || solidRun(v, lx, y, lz) >= SOLID_GROUND_THICKNESS) break
+                        if (water || isAnchoredGround(v, lx, y, lz)) break
                     }
                 }
             }
@@ -354,11 +355,15 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             return deck
         }
 
-        /** Consecutive non-air blocks from [y] downward, capped at [SOLID_GROUND_THICKNESS]. */
-        private fun solidRun(v: ChunkView, lx: Int, y: Int, lz: Int): Int {
-            var n = 0
-            while (n < SOLID_GROUND_THICKNESS && v.flags(lx, y - n, lz) and AIR == 0) n++
-            return n
+        /** True when [y] is anchored to real terrain down through [SEA_LEVEL] with at least [SOLID_GROUND_THICKNESS] non-air blocks. */
+        private fun isAnchoredGround(v: ChunkView, lx: Int, y: Int, lz: Int): Boolean {
+            val target = minOf(y - SOLID_GROUND_THICKNESS + 1, SEA_LEVEL)
+            var yy = y
+            while (yy >= target && yy >= v.minY) {
+                if (v.flags(lx, yy, lz) and AIR != 0) return false
+                yy--
+            }
+            return true
         }
 
         private fun col(x: Int, z: Int) = (z + 1) * G + (x + 1)

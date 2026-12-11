@@ -437,6 +437,39 @@ class SurfaceExtractorTest {
     }
 
     @Test
+    fun `multi-story floating machine with thick floors and upper water still reaches real sea or hill ground`() {
+        val overOcean = world(ringRange(0), ringRange(0), 0..10, skyLight = NibbleArray.constant(15)) { x, y, z ->
+            val m = x in 20..39 && z in 20..39
+            when {
+                m && y in 158..160 -> stone // roof
+                m && y in 135..140 -> stone // 6-block thick middle floor (>= SOLID_GROUND_THICKNESS)
+                m && y == 115 -> water // upper flushing water stream (y > SEA_LEVEL)
+                m && y in 113..114 -> stone
+                y in 56..62 -> water
+                y <= 55 -> stone
+                else -> air
+            }
+        }
+        val oceanCell = lod(SurfaceExtractor().extract(0, 0, overOcean), 1).underlay.single { it.cell == cell1(30, 30) }
+        assertEquals(Triple(158, 62, water), Triple(oceanCell.deckBottom, oceanCell.groundY, oceanCell.groundState))
+
+        val overHill = world(ringRange(0), ringRange(0), 0..11, skyLight = NibbleArray.constant(15)) { x, y, z ->
+            val m = x in 20..39 && z in 20..39
+            when {
+                m && y in 170..172 -> stone // roof
+                m && y in 140..145 -> stone // thick mid-air floor
+                y == 85 -> grass // real hill anchored continuously down through sea level
+                y in 51..84 -> stone
+                y in 40..50 -> air // sky-lit cavern underneath the anchored hill must not override hill surface
+                y <= 39 -> stone
+                else -> air
+            }
+        }
+        val hillCell = lod(SurfaceExtractor().extract(0, 0, overHill), 1).underlay.single { it.cell == cell1(30, 30) }
+        assertEquals(Triple(170, 85, grass), Triple(hillCell.deckBottom, hillCell.groundY, hillCell.groundState))
+    }
+
+    @Test
     fun `grounded hollow house tower and short tree canopy never float`() {
         val chunks = world(ringRange(0), ringRange(0), 0..7, skyLight = NibbleArray.constant(0)) { x, y, z ->
             val house = x in 20..39 && z in 20..39
