@@ -202,6 +202,25 @@ describe('LOD0 mesh render tracks', () => {
       expect(z1 - z0).toBeLessThanOrEqual(4);
     }
   });
+
+  it('culls translucent ice sheet walls on 64x64 superchunk borders while keeping freestanding border walls', () => {
+    const { pal, res, iceLayer } = resources();
+    const voxels: Voxel[] = [];
+    // Frozen ocean patch touching West (x=0) and North (z=0) borders, plus a 1-block ice tip next to water on x=0.
+    for (let x = 0; x < 4; x++) for (let z = 0; z < 4; z++) voxels.push([x, 2, z, ICE]);
+    voxels.push([0, 2, 8, ICE], [1, 2, 8, WATER]);
+    // Freestanding 1-block-thick vertical ice wall on x=0 with air inward (x=1 is empty): must keep its West face.
+    voxels.push([0, 6, 12, ICE]);
+    const m = meshLod0(0, 0, [section(voxels)], pal, res, { skyDefault: 15 });
+    const iceQuads = readQuads(m.translucent).filter((q) => q[0]!.tex === iceLayer);
+    const westAt0 = atDir(iceQuads, Dir.WEST).filter((q) => span(q, 0)[0] === 0);
+    // Only the freestanding ice block at y=6..7 keeps its West border face; sheet & shoreline ice at y=2..3 have none.
+    expect(westAt0).toHaveLength(1);
+    expect(span(westAt0[0]!, 1)).toEqual([6, 7]);
+    expect(atDir(iceQuads, Dir.NORTH).filter((q) => span(q, 2)[0] === 0)).toEqual([]);
+    // Interior east edge of the 4x4 patch at x=4 still keeps its vertical wall.
+    expect(atDir(iceQuads, Dir.EAST).some((q) => span(q, 0)[0] === 4 && span(q, 1)[0] === 2)).toBe(true);
+  });
 });
 
 describe('compact vertex heights', () => {

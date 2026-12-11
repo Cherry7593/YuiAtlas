@@ -398,8 +398,16 @@ export function meshLod0(
         // Custom models (stairs, rails, ...) follow the baked cullface only; a missing cullface never culls.
         const boundaryCull = boundary && b.track === Track.CUBE;
         if (explicitCull || boundaryCull) {
-          const dv = DIR_VEC[explicitCull ? cull : dir]!;
-          const nb = blockAt(x + dv[0], y + dv[1], z + dv[2]);
+          const cullDir = explicitCull ? cull : dir;
+          const dv = DIR_VEC[cullDir]!;
+          const nx = x + dv[0], ny = y + dv[1], nz = z + dv[2];
+          // Continuous translucent sheets (frozen ocean ice, stained-glass roofs) must not draw double vertical
+          // walls on 64x64 superchunk borders; keep outward walls of freestanding 1-block walls (air inward).
+          if (cullDir >= 2 && explicitCull && b.selfCull && qi[o + QI_LAYER] === 2 && !inside(nx, nz)) {
+            const inward = blockAt(x - dv[0], y, z - dv[2]);
+            if (inward && (inward.blockId === b.blockId || b.blockId === 'minecraft:ice')) continue;
+          }
+          const nb = blockAt(nx, ny, nz);
           if (nb?.opaque || (explicitCull && b.selfCull && nb?.blockId === b.blockId)) continue;
         }
         const tintKind = qi[o + QI_TINT_KIND]!;
