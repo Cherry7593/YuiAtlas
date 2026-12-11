@@ -1,4 +1,4 @@
-//! A shard is the atomic publication unit. Within it, read strips with a one-chunk halo,
+//! A shard is the atomic publication unit. Within it, read ordered tile windows and their halos,
 //! extract in parallel, encode in palette order, and compress in parallel before ordered commit.
 use crate::{
     Dimension, Scan,
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -174,37 +174,39 @@ fn save_checkpoint(path: &Path, c: &Checkpoint) -> Result<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
 }
-// Split the 300 MiB working-set target between decoded chunks, active jobs and headroom
-// for the allocator, decode buffers, compact pending payloads and the global palette/index.
-const CACHE_BUDGET: usize = 112 << 20;
-const JOB_BUDGET: usize = 96 << 20;
+const MIB: usize = 1 << 20;
 const INITIAL_CHUNK_BYTES: usize = 256 << 10;
 const DEFAULT_MAX_THREADS: usize = 32;
 
-/// Keep strips rectangular and row-major (ID order). Narrow even a single row on dense saves.
-fn strip_shape(threads: usize, chunk_bytes: usize) -> (usize, usize) {
-    let tiles = threads.clamp(1, 32);
-    let fits = |w, h| (4 * w + 2) * (4 * h + 2) <= CACHE_BUDGET / chunk_bytes.max(1);
-    let width = (1..=tiles.min(8)).rev().find(|&w| fits(w, 1)).unwrap_or(1);
-    let height = if width < 8 {
-        1
-    } else {
-        (1..=tiles.div_ceil(8))
-            .rev()
-            .find(|&h| fits(8, h))
-            .unwrap_or(1)
-    };
-    (width, height)
+#[derive(Clone, Copy)]
+struct Budget {
+    cache: usize,
+    jobs: usize,
+    wide: bool,
+}
+
+impl Budget {
+    fn new(mib: u32, threads: usize) -> Self {
+        // Keep the original 112/96 MiB split at 300. Reserve allocator, decode and
+        // compact-tile headroom even when scaling up on large machines.
+        let bytes = u64::from(mib) * MIB as u64;
+        let bytes_usize = |n| usize::try_from(n).unwrap_or(usize::MAX);
+        Self {
+            cache: bytes_usize(bytes * 112 / 300),
+            jobs: bytes_usize(bytes * 96 / 300 + (bytes.saturating_sub(300 << 20) * 8 / 100)),
+            wide: mib >= 600 && threads > 8,
+        }
+    }
 }
 
 /// Longest prefix that fits; a single oversized job must still make progress.
-fn job_count<T>(jobs: &[T], weight: impl Fn(&T) -> usize) -> usize {
+fn job_count<T>(jobs: &[T], budget: usize, weight: impl Fn(&T) -> usize) -> usize {
     let mut used = 0usize;
     jobs.iter()
         .take_while(|j| {
-            let next = used.saturating_add(weight(j));
-            let fits = used == 0 || next <= JOB_BUDGET;
-            used = next;
+            let weight = weight(j);
+            let fits = used == 0 || weight <= budget.saturating_sub(used);
+            used = used.saturating_add(weight);
             fits
         })
         .count()
@@ -225,11 +227,16 @@ fn surface_weight(&(x, z): &Coord, chunks: &HashMap<Coord, Chunk>) -> usize {
     (256 << 10) + sections * (4096 * (3 + size_of::<Name>()) + 2048)
 }
 
-fn flush_tiles(pending: &mut Vec<vmap::Tile<Vec<u8>>>, w: &mut Writer, ts: i64) -> Result<()> {
+fn flush_tiles(
+    pending: &mut Vec<vmap::Tile<Vec<u8>>>,
+    w: &mut Writer,
+    ts: i64,
+    budget: usize,
+) -> Result<()> {
     let level = w.level();
     let mut rest = pending.as_slice();
     while !rest.is_empty() {
-        let (wave, tail) = rest.split_at(job_count(rest, |t| t.compression_weight(level)));
+        let (wave, tail) = rest.split_at(job_count(rest, budget, |t| t.compression_weight(level)));
         let frames = wave
             .par_iter()
             .map(|t| t.compress(level))
@@ -311,6 +318,7 @@ pub fn run(s: Scan) -> Result<Summary> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()?;
+    let budget = Budget::new(s.mem_budget_mb, threads);
     let mut summary = Summary::default();
     for shard in shards {
         let path = s.out_dir.join(vmap::shard_file_name(shard));
@@ -376,14 +384,26 @@ pub fn run(s: Scan) -> Result<Summary> {
             continue;
         }
         let mut writer = Writer::start(&path, dim, s.zstd_level, &palette, &replace)?;
-        for &c in &replace {
-            if regions.contains_key(&c) {
-                summary.superchunks_written += pool
-                    .install(|| scan_region(&source, &regions, c, dim, &mut palette, &mut writer))
-                    .with_context(|| format!("Scanning r.{}.{}.mca", c.0, c.1))?;
-                summary.regions_scanned += 1;
-            }
+        let live: Vec<_> = replace
+            .iter()
+            .copied()
+            .filter(|c| regions.contains_key(c))
+            .collect();
+        // Small machines keep only one region's file handles and halo in play.
+        for batch in live.chunks(if budget.wide { 64 } else { 1 }) {
+            summary.superchunks_written += pool.install(|| {
+                scan_batch(
+                    &source,
+                    &regions,
+                    batch,
+                    dim,
+                    budget,
+                    &mut palette,
+                    &mut writer,
+                )
+            })?;
         }
+        summary.regions_scanned += live.len();
         vmap::save_global(&s.out_dir, dim, &palette, s.zstd_level)?;
         writer.finish(&palette)?;
         cp.header = header_bytes(&path)?;
@@ -404,117 +424,168 @@ pub fn run(s: Scan) -> Result<Summary> {
     Ok(summary)
 }
 
-fn scan_region(
+type Inputs = HashMap<Coord, Region>;
+
+fn plan_batch(dir: &Path, catalog: &Catalog, regions: &[Coord]) -> Result<(Inputs, Vec<Coord>)> {
+    // Only headers and tile coordinates are planned up front, never a shard of Chunks.
+    let mut inputs = HashMap::new();
+    let mut tiles = Vec::new();
+    for &r in regions {
+        for i in 0..9 {
+            let c = nearby(r, i);
+            let Some(stamp) = catalog.get(&c) else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = inputs.entry(c) {
+                ensure!(
+                    stamp.mca.2 == 0 || stamp.mca.2 >= 8192,
+                    "Truncated Anvil header at r.{}.{}.mca",
+                    c.0,
+                    c.1
+                );
+                let path = dir.join(format!("r.{}.{}.mca", c.0, c.1));
+                e.insert(Region::open(&path, c.0, c.1)?);
+            }
+        }
+        let center = &inputs[&r];
+        for z in 0..8 {
+            for x in 0..8 {
+                if (0..16).any(|i| center.present((x * 4 + i % 4) as u8, (z * 4 + i / 4) as u8)) {
+                    tiles.push((r.0 * 8 + x, r.1 * 8 + z));
+                }
+            }
+        }
+    }
+    Ok((inputs, tiles))
+}
+
+// Count allocated slots only, and charge a halo shared by multiple tiles only once.
+fn next_window(
+    todo: &[Coord],
+    inputs: &Inputs,
+    max_tiles: usize,
+    chunk_limit: usize,
+) -> (usize, HashSet<Coord>) {
+    let mut need = HashSet::new();
+    let mut n = 0;
+    for &(x, z) in todo.iter().take(max_tiles) {
+        let missing: Vec<_> = (0..36)
+            .map(|i| (x * 4 + i % 6 - 1, z * 4 + i / 6 - 1))
+            .filter(|&(cx, cz)| {
+                !need.contains(&(cx, cz))
+                    && inputs
+                        .get(&(cx.div_euclid(32), cz.div_euclid(32)))
+                        .is_some_and(|r| {
+                            r.present(cx.rem_euclid(32) as u8, cz.rem_euclid(32) as u8)
+                        })
+            })
+            .collect();
+        if n > 0 && need.len() + missing.len() > chunk_limit {
+            break;
+        }
+        need.extend(missing);
+        n += 1;
+    }
+    (n, need)
+}
+
+fn scan_batch(
     dir: &Path,
     catalog: &Catalog,
-    r: Coord,
+    regions: &[Coord],
     dim: u8,
+    budget: Budget,
     p: &mut Palette,
     w: &mut Writer,
 ) -> Result<usize> {
-    let mut inputs = HashMap::new();
-    for i in 0..9 {
-        let c = nearby(r, i);
-        if let Some(stamp) = catalog.get(&c) {
-            ensure!(
-                stamp.mca.2 == 0 || stamp.mca.2 >= 8192,
-                "Truncated Anvil header at r.{}.{}.mca",
-                c.0,
-                c.1
-            );
-            let path = dir.join(format!("r.{}.{}.mca", c.0, c.1));
-            inputs.insert(c, Region::open(&path, c.0, c.1)?);
-        }
-    }
-    let center = &inputs[&r];
+    let (inputs, tiles) = plan_batch(dir, catalog, regions)?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    let threads = rayon::current_num_threads().max(1);
+    let threads = rayon::current_num_threads();
     let level = w.level();
-    let mut estimate = None::<usize>;
-    let mut count = 0;
     let mut cached = HashMap::<Coord, Chunk>::new();
-    let mut z0 = 0;
-    while z0 < 8 {
-        let (width, rows) = strip_shape(threads, estimate.unwrap_or(INITIAL_CHUNK_BYTES));
-        // Probe the first row before expanding a strip to unknown chunk density.
-        let rows = if z0 == 0 { 1 } else { rows.min(8 - z0) };
-        for start in (0..8).step_by(width) {
-            let mut need = BTreeSet::new();
-            let mut tiles = vec![];
-            for z in z0..z0 + rows {
-                for x in start..(start + width).min(8) {
-                    let (x, z) = (x as i32, z as i32);
-                    if !(0..16)
-                        .any(|i| center.present((x * 4 + i % 4) as u8, (z * 4 + i / 4) as u8))
-                    {
-                        continue;
-                    }
-                    let sc = (r.0 * 8 + x, r.1 * 8 + z);
-                    tiles.push(sc);
-                    for dz in -1..=4 {
-                        for dx in -1..=4 {
-                            need.insert((sc.0 * 4 + dx, sc.1 * 4 + dz));
-                        }
-                    }
-                }
-            }
-            cached.retain(|c, _| need.remove(c));
-            let loaded = need
-                .into_par_iter()
-                .map(|(x, z)| -> Result<_> {
-                    let reg = (x.div_euclid(32), z.div_euclid(32));
-                    let chunk = match inputs.get(&reg) {
-                        Some(f) => f.chunk(x.rem_euclid(32) as u8, z.rem_euclid(32) as u8)?,
-                        None => None,
-                    };
-                    Ok(chunk.map(|v| ((x, z), v)))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            cached.extend(loaded.into_iter().flatten());
-            if !cached.is_empty() {
-                // A denser strip shrinks subsequent strips; do not grow on a sparse outlier.
-                let total: usize = cached.values().map(chunk_bytes).sum();
-                estimate = Some(estimate.unwrap_or(0).max(total / cached.len()));
-            }
-            tiles.retain(|&(x, z)| {
-                (0..16).any(|i| cached.contains_key(&(x * 4 + i % 4, z * 4 + i / 4)))
-            });
-            let mut pending = Vec::new();
-            let mut pending_weight = 0;
-            let mut rest = tiles.as_slice();
-            while !rest.is_empty() {
-                let (group, tail) =
-                    rest.split_at(job_count(rest, |sc| surface_weight(sc, &cached)));
-                let surfaces: Vec<_> = group
-                    .par_iter()
-                    .map(|&sc| surface::extract(sc, dim, &cached))
-                    .collect();
-                // Assign buried and visible IDs exactly as the sequential writer did. Release each
-                // Arc-heavy surface as soon as its much smaller raw payload is available.
-                for (&sc, surface) in group.iter().zip(surfaces) {
-                    for i in 0..16 {
-                        if let Some(chunk) = cached.get(&(sc.0 * 4 + i % 4, sc.1 * 4 + i / 4)) {
-                            for sec in chunk.values() {
-                                for state in &sec.states {
-                                    p.add_state(state)?;
-                                }
+    let mut estimate = None::<usize>;
+    let max_tiles = if budget.wide {
+        threads
+    } else {
+        threads.min(32)
+    };
+    let mut pending = Vec::new();
+    let mut pending_weight = 0usize;
+    let mut count = 0;
+    let mut todo = tiles.as_slice();
+    while !todo.is_empty() {
+        // Probe a small first window before growing on measured chunk density.
+        let cap = if estimate.is_none() {
+            max_tiles.min(8)
+        } else {
+            max_tiles
+        };
+        let (n, mut need) = next_window(
+            todo,
+            &inputs,
+            cap,
+            budget.cache / estimate.unwrap_or(INITIAL_CHUNK_BYTES).max(1),
+        );
+        let (window, tail) = todo.split_at(n);
+        todo = tail;
+        cached.retain(|c, _| need.remove(c));
+        let loaded = need
+            .into_par_iter()
+            .map(|(cx, cz)| -> Result<_> {
+                let r = &inputs[&(cx.div_euclid(32), cz.div_euclid(32))];
+                Ok(r.chunk(cx.rem_euclid(32) as u8, cz.rem_euclid(32) as u8)?
+                    .map(|c| ((cx, cz), c)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        cached.extend(loaded.into_iter().flatten());
+        if !cached.is_empty() {
+            let average = cached.values().map(chunk_bytes).sum::<usize>() / cached.len();
+            estimate = Some(estimate.unwrap_or(0).max(average));
+        }
+        let active: Vec<_> = window
+            .iter()
+            .copied()
+            .filter(|&(x, z)| (0..16).any(|i| cached.contains_key(&(x * 4 + i % 4, z * 4 + i / 4))))
+            .collect();
+        count += active.len();
+        let mut rest = active.as_slice();
+        while !rest.is_empty() {
+            let (group, tail) = rest.split_at(job_count(rest, budget.jobs, |sc| {
+                surface_weight(sc, &cached)
+            }));
+            let surfaces: Vec<_> = group
+                .par_iter()
+                .map(|&sc| surface::extract(sc, dim, &cached))
+                .collect();
+            // Indexed collect + serial ID assignment preserves region, (z,x), slot,
+            // section and palette order even when the workers finish out of order.
+            for (&sc, surface) in group.iter().zip(surfaces) {
+                for i in 0..16 {
+                    if let Some(chunk) = cached.get(&(sc.0 * 4 + i % 4, sc.1 * 4 + i / 4)) {
+                        for sec in chunk.values() {
+                            for state in &sec.states {
+                                p.add_state(state)?;
                             }
                         }
                     }
-                    let tile = vmap::encode(sc, &surface, p)?;
-                    pending_weight += tile.compression_weight(level);
-                    pending.push(tile);
                 }
-                if pending_weight >= JOB_BUDGET || tail.is_empty() {
-                    flush_tiles(&mut pending, w, ts)?;
-                    pending_weight = 0;
-                }
-                rest = tail;
+                let tile = vmap::encode(sc, &surface, p)?;
+                pending_weight = pending_weight.saturating_add(tile.compression_weight(level));
+                pending.push(tile);
             }
-            count += tiles.len();
+            // No surfaces remain live during compression. On a large host compact tiles
+            // can cross extraction-window and region boundaries to fill the next wave.
+            if pending_weight >= budget.jobs
+                || pending.len() >= threads
+                || (!budget.wide && tail.is_empty())
+            {
+                flush_tiles(&mut pending, w, ts, budget.jobs)?;
+                pending_weight = 0;
+            }
+            rest = tail;
         }
-        z0 += rows;
     }
+    flush_tiles(&mut pending, w, ts, budget.jobs)?;
     Ok(count)
 }
 
@@ -523,18 +594,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_scale_but_shrink_for_dense_chunks() {
-        assert_eq!(strip_shape(1, INITIAL_CHUNK_BYTES), (1, 1));
-        assert_eq!(strip_shape(16, INITIAL_CHUNK_BYTES), (8, 2));
-        assert_eq!(strip_shape(32, 32 << 10), (8, 4));
-        assert!(strip_shape(32, 1 << 20).0 < 8);
-    }
-
-    #[test]
-    fn compression_waves_are_weighted_not_just_thread_limited() {
-        assert_eq!(job_count(&[2 << 20; 32], |w| *w), 32);
-        assert_eq!(job_count(&[48 << 20; 32], |w| *w), 2);
-        assert_eq!(job_count(&[usize::MAX; 2], |w| *w), 1);
+    fn compression_waves_scale_with_budget() {
+        let small = Budget::new(300, 16);
+        let large = Budget::new(4096, 64);
+        assert_eq!((small.cache, small.jobs), (112 * MIB, 96 * MIB));
+        assert!(!small.wide && large.wide);
+        let weights = [16 * MIB; 64];
+        assert_eq!(job_count(&weights, small.jobs, |w| *w), 6);
+        assert_eq!(job_count(&weights, large.jobs, |w| *w), 64);
+        assert_eq!(job_count(&[usize::MAX; 2], small.jobs, |w| *w), 1);
     }
 
     #[test]

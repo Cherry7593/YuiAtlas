@@ -45,6 +45,9 @@ struct Scan {
     /// Worker count (default: available CPUs, capped at 32).
     #[arg(long,value_parser=clap::value_parser!(u16).range(1..=256))]
     threads: Option<u16>,
+    /// Working-set target in MiB (not a hard process RSS limit).
+    #[arg(long, value_name="MB", default_value_t=300, value_parser=clap::value_parser!(u32).range(128..=65536))]
+    mem_budget_mb: u32,
     #[arg(long,default_value_t=3,value_parser=clap::value_parser!(i32).range(1..=19))]
     zstd_level: i32,
     #[arg(long)]
