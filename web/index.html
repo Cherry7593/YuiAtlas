@@ -25,6 +25,14 @@
   <main aria-label="YuiAtlas 3D 地图">
     <canvas id="map" tabindex="0" aria-label="三维地图，左键拖动平移，右键拖动旋转，滚轮缩放，双击聚焦，方向键或 WASD 移动，数字键 1 至 3 切换模式">你的浏览器无法显示三维地图</canvas>
     <div id="pins" aria-hidden="true"></div>
+    <div id="splash" class="splash" role="status" aria-live="polite" data-state="loading">
+      <div class="splash-card">
+        <div class="splash-mark" aria-hidden="true"><svg><use href="#cube"/></svg></div>
+        <p class="splash-title">YuiAtlas 3D 地图</p>
+        <p id="splash-stage" class="splash-stage">正在连接世界…</p>
+        <div class="splash-bar" aria-hidden="true"><i></i></div>
+      </div>
+    </div>
 
     <div class="corner">
       <header class="brand glass">

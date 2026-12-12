@@ -13,6 +13,7 @@ import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, t
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
 import { Hud } from './ui/hud';
 import { coalesced } from './ui/placeIndex';
+import { LoadingSplash } from './ui/splash';
 import { createBridge, loadExtensions } from './ext/bridge';
 import { LayerStore } from './ext/layers';
 import { ExtOverlay } from './ext/overlay';
@@ -44,6 +45,7 @@ async function copyLink(url: string) {
 }
 
 async function start() {
+  const splash = LoadingSplash.attach();
   const api = new Api(new URL('./', base).href, fetch.bind(window));
   const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
   const renderer = createRenderer(canvas);
@@ -59,6 +61,10 @@ async function start() {
   });
   const streamPreset = (q: Parameters<typeof streamPresetFor>[0]) => streamPresetFor(q, device.memoryGb);
   const camera = new Camera();
+  const empty = new Set<string>();
+  const settings: RenderSettings = { time: 6000, dimension: 'overworld', shadows: defaultQuality !== 'fast', raining: false, quality: defaultQuality, renderScale: 1 };
+  // Paint the sky dome immediately so the WebGL canvas never sits on its default black framebuffer during startup.
+  renderer.draw(camera, settings, empty);
   const link = parseDeepLink(location.search, location.hash);
   // After a lost WebGL context the page reloads: the exact view it had is waiting in sessionStorage.
   const contextStore = sessionStore();
@@ -81,7 +87,7 @@ async function start() {
   };
   const report = (err: unknown) => {
     if (stopped || err instanceof CancelledError || isAbort(err)) return;
-    console.warn('YuiAtlas', err); message = '地图加载失败，请刷新重试'; notices();
+    console.warn('YuiAtlas', err); message = '地图加载失败，请刷新重试'; splash.dismiss(); notices();
   };
   const hud = new Hud(camera, {
     world: id => select(id, false),
@@ -253,7 +259,12 @@ async function start() {
   const patient = async <T>(run: () => Promise<T>): Promise<T> => {
     const value = await retryTransient(run, {
       signal: session.signal, online,
-      onWait: w => { console.warn('YuiAtlas', w.error); waiting = true; message = w.offline ? OFFLINE : RETRYING; notices(); },
+      onWait: w => {
+        console.warn('YuiAtlas', w.error); waiting = true;
+        message = w.offline ? OFFLINE : RETRYING;
+        splash.setMessage(message);
+        notices();
+      },
     });
     if (waiting) {
       waiting = false;
@@ -264,12 +275,14 @@ async function start() {
   async function refresh(initial = false) {
     const observed = client, reconcile = observed?.metaReconciler();
     const load = <T>(run: () => Promise<T>) => initial ? patient(run) : run();
+    if (initial) splash.setStage('connect');
     const meta = await load(() => api.meta(session.signal));
     if (stopped) return;
     // Start the snapshot handshake now. The animation loop (and thus meshing) starts after setResources.
     if (initial) {
       worlds = meta.worlds;
       select(restored && worlds.some(w => w.id === restored!.world) ? restored.world : link.world ?? '', true);
+      splash.setStage('resources');
     }
     for (let attempt = 0; meta.resourcesHash !== hash; attempt++) {
       const baked = await load(() => api.baked(attempt ? '' : meta.resourcesHash, session.signal));
@@ -318,6 +331,7 @@ async function start() {
     document.removeEventListener('visibilitychange', onVisibility);
     // Every request still in flight (first-load retries, marker sets, atlas pages) ends here.
     worldAbort.abort(); session.abort();
+    splash.dismiss();
     live.stop(); stream?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
   };
   // A lost context takes all GPU state with it: keep the exact view for the reload that follows its restoration.
@@ -339,8 +353,9 @@ async function start() {
   window.addEventListener('pagehide', e => { if (!e.persisted) stop(); });
   document.addEventListener('visibilitychange', onVisibility);
 
-  try { await refresh(true); } catch (err) { if (stopped) return; stop(); throw err; }
+  try { await refresh(true); } catch (err) { splash.dismiss(); if (stopped) return; stop(); throw err; }
   if (stopped) return;
+  if (!world) splash.dismiss(); else splash.setStage('terrain');
   live.start();
   window.yuiAtlas = ext.bridge;
   ext.emit('ready');
@@ -348,7 +363,6 @@ async function start() {
   // Resource-pack replacements don't necessarily publish a new map frame.
   timer = window.setInterval(scheduleMeta, 30_000);
   let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0, lastPose = '';
-  const empty = new Set<string>();
   // What the last drawn frame looked like, field by field: comparing numbers every frame allocates nothing
   // (a joined signature string was ~200 bytes of garbage per frame).
   const drawn = {
@@ -356,7 +370,6 @@ async function start() {
     shadows: false, raining: false, quality: '', scale: NaN, visible: -1,
   };
   const eye: [number, number, number] = [0, 0, 0];
-  const settings: RenderSettings = { time: 6000, dimension: 'overworld', shadows: true, raining: false, quality: 'fancy', renderScale: 1 };
   const hudStats = () => stream?.hudStats ?? { macro: 0, detail: 0 };
   const tick = (now: number) => {
     if (stopped) return;
@@ -409,6 +422,7 @@ async function start() {
       settings.time = drawTime; settings.dimension = drawDim; settings.shadows = hud.shadows; settings.raining = drawRain;
       settings.quality = hud.quality; settings.renderScale = guard.renderScale;
       renderer.draw(camera, settings, stream?.visible ?? empty);
+      if (splash.active && (shown > 0 || !firstView)) splash.reveal();
     }
     if (now - lastStats > 500) {
       // Diagnostics for headless checks and bug reports (draw calls, triangles, shadow cache misses).
@@ -437,6 +451,8 @@ async function start() {
 
 start().catch(err => {
   console.error('YuiAtlas', err);
+  const splash = document.querySelector<HTMLElement>('#splash');
+  if (splash) splash.hidden = true;
   const notice = document.querySelector<HTMLElement>('#notice')!;
   notice.hidden = false; notice.textContent = `无法打开地图：${err instanceof Error ? err.message : String(err)}`;
 });
