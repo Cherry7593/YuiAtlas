@@ -1,21 +1,33 @@
-import { Api, HttpError, type ShardMeta, type WorldMeta } from './net/api';
+import { Api, HttpError, type Marker, type ShardMeta, type WorldMeta } from './net/api';
 import { mergeUpdate, planUpdate, type PendingUpdate } from './net/pendingUpdate';
 import { LiveSocket } from './net/liveSocket';
+import { browserOnline, isAbort, retryTransient } from './net/retry';
 import { CancelledError, VmapClient } from './net/vmapClient';
-import { TileCache, tileCacheBytesFor } from './net/tileCache';
+import { TileCache, tileCacheBytesFor, tileCachePendingBytesFor } from './net/tileCache';
 import { currentDeviceEnv, detectInitialQuality, IdleThrottle, PerformanceGuard } from './render/adaptive';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer, type RenderSettings } from './render/renderer';
-import { streamPresetFor, WorldStream } from './stream/worldStream';
+import { firstViewMoved, firstViewPlan, streamPresetFor, WorldStream, type FirstViewPlan } from './stream/worldStream';
 import { MeshWorkerPool } from './worker/pool';
+import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, takeSavedPose } from './ui/contextRecovery';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
 import { Hud } from './ui/hud';
+import { coalesced } from './ui/placeIndex';
 import { createBridge, loadExtensions } from './ext/bridge';
 import { LayerStore } from './ext/layers';
 import { ExtOverlay } from './ext/overlay';
 
 const EMPTY = '该世界暂无地图数据，可在游戏内执行 /yuiatlas render all 开始生成';
 const NO_PACK = '尚未加载原版资源包，当前以纯色方块预览';
+const RETRYING = '网络不稳，正在重试';
+const OFFLINE = '网络已断开，恢复后自动继续';
+const CONTEXT_LOST = '图形设备连接中断，正在恢复';
+const CONTEXT_STUCK = '图形设备没有恢复，请刷新页面';
+const CONTEXT_HALT = '图形设备不稳定，已改用流畅画质，请刷新页面';
+/** How long a lost WebGL context may take to come back before the notice asks for a manual refresh. */
+const CONTEXT_RESTORE_WAIT_MS = 10_000;
+/** Shared "no markers": the 查找 index keeps its marker half while it is handed the same array. */
+const NO_MARKERS: Marker[] = [];
 const MAP_UPDATE_COOLDOWN_MS = 30_000;
 const DIMENSION_ID: Record<WorldMeta['dimension'], number> = { overworld: 0, nether: 1, end: 2 };
 const base = pageBase(location);
@@ -42,10 +54,19 @@ async function start() {
   const pool = new MeshWorkerPool(() => new Worker(new URL('./worker/meshWorker.ts', import.meta.url), { type: 'module' }));
   // Shared by every world/dimension client: keys carry the world URL and the pinned ETag.
   // Low-memory devices keep a smaller in-heap tile LRU and smaller mesh caches (the disk cache is unchanged).
-  const tileCache = new TileCache({ maxBytes: tileCacheBytesFor(device.memoryGb) });
+  const tileCache = new TileCache({
+    maxBytes: tileCacheBytesFor(device.memoryGb), maxPendingBytes: tileCachePendingBytesFor(device.memoryGb),
+  });
   const streamPreset = (q: Parameters<typeof streamPresetFor>[0]) => streamPresetFor(q, device.memoryGb);
   const camera = new Camera();
   const link = parseDeepLink(location.search, location.hash);
+  // After a lost WebGL context the page reloads: the exact view it had is waiting in sessionStorage.
+  const contextStore = sessionStore();
+  let restored = takeSavedPose(contextStore, Date.now());
+  /** Aborted when the page stops: every request of the page hangs off it. */
+  const session = new AbortController();
+  /** Aborted on every world switch: requests that only make sense for the world they were started for. */
+  let worldAbort = new AbortController();
   let world: WorldMeta | undefined;
   let client: VmapClient | undefined;
   let stream: WorldStream | undefined;
@@ -59,7 +80,7 @@ async function start() {
     lastNotice = text; hud.notice('map', text);
   };
   const report = (err: unknown) => {
-    if (stopped || err instanceof CancelledError) return;
+    if (stopped || err instanceof CancelledError || isAbort(err)) return;
     console.warn('YuiAtlas', err); message = '地图加载失败，请刷新重试'; notices();
   };
   const hud = new Hud(camera, {
@@ -68,10 +89,12 @@ async function start() {
     copy: () => copyLink(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
     defaultQuality,
     quality: (q, manual) => {
-      if (manual) guard.onManualQuality(performance.now());
+      if (manual) { guard.onManualQuality(performance.now()); clearContextFallback(contextStore); }
       stream?.setOptions(streamPreset(q));
     },
   });
+  // The graphics device gave up twice in a row in this tab: stay on the light preset until the player picks one.
+  if (contextFallback(contextStore) && hud.quality !== 'fast') hud.setQuality('fast', false, false);
   let pendingUpdate: PendingUpdate | null = null;
   let firstView = true;
   // An update request in flight: its own onChange events must not extend the cooldown or start another reload.
@@ -116,13 +139,15 @@ async function start() {
     pendingUpdate = mergeUpdate(pendingUpdate, id, etag, coords, shards, paletteEtag);
     flushMapUpdate();
   };
-  const syncLive = () => { if (world) hud.live(live.players, live.markers.get(world.id) ?? [], world.id, overlay.listed()); };
+  // A socket snapshot notifies players and then the markers of every world: one HUD update per burst is enough.
+  const syncLive = coalesced(() => { if (world && !stopped) hud.live(live.players, live.markers.get(world.id) ?? NO_MARKERS, world.id, overlay.listed()); });
   // Plugin marker sets (server, per world) and page-local client layers; see docs/http-api-v1.md §9.
   const layers = new LayerStore(api.base);
   const overlay = new ExtOverlay(layers, syncLive);
   // One request in flight per world; notifications during it cause exactly one follow-up fetch, so a
   // slow link under a steady stream of updates still applies results. A world switch supersedes it.
   // Transient failures (network, 5xx) retry with back-off until the world changes; 404 means no support.
+  // The request carries the world's abort signal: a world switch (or the page stopping) cancels it at once.
   let setsSeq = 0, setsBusy: string | null = null, setsAgain = false, setsRetry = 0;
   let setsTimer: number | undefined;
   const loadMarkerSets = async (id: string) => {
@@ -131,12 +156,14 @@ async function start() {
     const seq = ++setsSeq;
     setsBusy = id; setsAgain = false;
     let retry = false;
+    const { signal } = worldAbort;
     try {
-      const json = await api.markerSets(id);
-      if (seq === setsSeq && !stopped) { layers.setServer(id, json); setsRetry = 0; }
+      const json = await api.markerSets(id, signal);
+      if (seq === setsSeq && !stopped && !signal.aborted) { layers.setServer(id, json); setsRetry = 0; }
     } catch (err) {
+      // Cancelled by a world switch or the page stopping: nothing to report or retry.
       // Older servers and static hosting have no such route: no extension layers.
-      if (!(err instanceof HttpError && err.status === 404)) { console.warn('YuiAtlas', err); retry = true; }
+      if (!signal.aborted && !(err instanceof HttpError && err.status === 404)) { console.warn('YuiAtlas', err); retry = true; }
     } finally {
       if (seq === setsSeq) {
         setsBusy = null;
@@ -175,8 +202,12 @@ async function start() {
     if ((world?.id ?? null) !== before) ext.emit('worldChanged', world?.id ?? null);
   }
 
+  // What the opening view of the current client asked for ahead of its first frame (null: nothing pending).
+  let prefetchPlan: FirstViewPlan | null = null;
+
   function switchWorld(id: string, initial: boolean) {
-    clearPendingUpdate(); applying = null; firstView = true;
+    clearPendingUpdate(); applying = null; firstView = true; prefetchPlan = null;
+    worldAbort.abort(); worldAbort = new AbortController();
     guard.resetWindow(performance.now());
     stream?.dispose(); client?.dispose(); stream = undefined; client = undefined;
     world = worlds.find(w => w.id === id) ?? worlds[0];
@@ -191,7 +222,13 @@ async function start() {
     // Open high above the spawn (a dozen macro tiles fill the view at once); deep links open closer.
     const linkedY = link.y !== null ? Math.max(-128, Math.min(link.y, 700)) : y;
     camera.jumpTo(useLink ? [link.x ?? x, linkedY, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
+    // Reloaded after a lost graphics context: back to the exact view (mode, angles, distance), once.
+    if (initial && restored?.world === world.id) camera.restore(restored);
+    if (initial) restored = null;
     const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn, { dimension: DIMENSION_ID[world.dimension] ?? 0, tileCache });
+    // As soon as the versions are known the centre coordinate lists and macro tiles are fetched, next to the palette
+    // and the resource pack, instead of after the first frame: the first plan then finds them in the tile cache.
+    current.setFirstView(() => client === current ? prefetchPlan = firstViewPlan(camera, streamPreset(hud.quality)) : null);
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
@@ -207,19 +244,42 @@ async function start() {
 
   // Serialize model-table swaps: every uploaded mesh and texture array must share layer numbering.
   let refreshing = false, requested = false;
+  // First load only: a network blip or a 5xx/429 on /meta, baked.json or an atlas page is retried (capped back-off
+  // with jitter, at once when the browser comes back online) instead of ending in a dead page — the socket and
+  // the 30 s refresh that could recover it are not running yet. One awaited loop: nothing is ever started twice.
+  // Later refreshes keep failing fast: the timer is their retry.
+  let waiting = false;
+  const online = browserOnline();
+  const patient = async <T>(run: () => Promise<T>): Promise<T> => {
+    const value = await retryTransient(run, {
+      signal: session.signal, online,
+      onWait: w => { console.warn('YuiAtlas', w.error); waiting = true; message = w.offline ? OFFLINE : RETRYING; notices(); },
+    });
+    if (waiting) {
+      waiting = false;
+      if (message === RETRYING || message === OFFLINE) { message = ''; notices(); }
+    }
+    return value;
+  };
   async function refresh(initial = false) {
     const observed = client, reconcile = observed?.metaReconciler();
-    const meta = await api.meta();
+    const load = <T>(run: () => Promise<T>) => initial ? patient(run) : run();
+    const meta = await load(() => api.meta(session.signal));
     if (stopped) return;
     // Start the snapshot handshake now. The animation loop (and thus meshing) starts after setResources.
-    if (initial) { worlds = meta.worlds; select(link.world ?? '', true); }
+    if (initial) {
+      worlds = meta.worlds;
+      select(restored && worlds.some(w => w.id === restored!.world) ? restored.world : link.world ?? '', true);
+    }
     for (let attempt = 0; meta.resourcesHash !== hash; attempt++) {
-      const baked = await api.baked(attempt ? '' : meta.resourcesHash);
+      const baked = await load(() => api.baked(attempt ? '' : meta.resourcesHash, session.signal));
       if (stopped) return;
       const json = baked.json;
       const pack = json?.format === 'yuiatlas-baked-v1' && Object.values(json.textures).some(t => t.present) ? json : null;
       try {
-        const tables = await renderer.loadResources(pack);
+        // A resource reload rebuilds every mesh: whatever was fetched ahead for the first view goes with it.
+        if (!initial) { client?.cancelPrefetch(); prefetchPlan = null; }
+        const tables = await load(() => renderer.loadResources(pack, session.signal));
         if (stopped) return;
         pool.setResources(tables); hash = baked.hash; havePack = tables.hasResources;
         stream?.resourcesChanged(); notices();
@@ -256,14 +316,30 @@ async function start() {
     if (stopped) return;
     stopped = true; clearPendingUpdate(); clearTimeout(setsTimer); cancelAnimationFrame(frame); clearInterval(timer);
     document.removeEventListener('visibilitychange', onVisibility);
+    // Every request still in flight (first-load retries, marker sets, atlas pages) ends here.
+    worldAbort.abort(); session.abort();
     live.stop(); stream?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
   };
-  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); stop(); hud.notice('error', '图形设备连接中断，正在恢复'); });
-  canvas.addEventListener('webglcontextrestored', () => location.reload(), { once: true });
+  // A lost context takes all GPU state with it: keep the exact view for the reload that follows its restoration.
+  // A second loss within a minute means the device is not coping: no more automatic reloads (see contextRecovery).
+  let reloadOnRestore = false;
+  canvas.addEventListener('webglcontextlost', e => {
+    e.preventDefault();
+    const next = noteContextLoss(contextStore, Date.now(), world ? { world: world.id, ...camera.capture() } : null);
+    stop();
+    reloadOnRestore = next === 'reload';
+    hud.notice('error', reloadOnRestore ? CONTEXT_LOST : CONTEXT_HALT);
+    if (reloadOnRestore) window.setTimeout(() => { if (reloadOnRestore) hud.notice('error', CONTEXT_STUCK); }, CONTEXT_RESTORE_WAIT_MS);
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    if (!reloadOnRestore) return;
+    reloadOnRestore = false;
+    location.reload();
+  });
   window.addEventListener('pagehide', e => { if (!e.persisted) stop(); });
   document.addEventListener('visibilitychange', onVisibility);
 
-  try { await refresh(true); } catch (err) { stop(); throw err; }
+  try { await refresh(true); } catch (err) { if (stopped) return; stop(); throw err; }
   if (stopped) return;
   live.start();
   window.yuiAtlas = ext.bridge;
@@ -292,6 +368,12 @@ async function start() {
       return;
     }
     camera.update(now); stream?.update(camera, now);
+    // Fetched ahead for a view the camera has left since: stop and drop it. Once the first view is on screen the
+    // plan has done its job (anything still arriving just lands in the tile cache).
+    if (prefetchPlan) {
+      if (!firstView) prefetchPlan = null;
+      else if (firstViewMoved(prefetchPlan, camera)) { client?.cancelPrefetch(); prefetchPlan = null; }
+    }
     // Do not cancel the initial visible requests to chase publications on a busy server. An empty
     // view also settles: a queued delta may be the one that adds the very first shard here.
     if (firstView && client?.state === 'ready' && stream &&

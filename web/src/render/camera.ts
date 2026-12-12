@@ -18,6 +18,17 @@ interface Pose {
   fov: number;
 }
 
+/** A complete camera pose (`Camera.capture` / `Camera.restore`): enough to come back to the very same view. */
+export interface CameraPose {
+  mode: ViewMode;
+  target: Vec3;
+  distance: number;
+  yaw: number;
+  pitch: number;
+  fov: number;
+  flyPos: Vec3;
+}
+
 const DEG = Math.PI / 180;
 export const PITCH_MIN = -89.5 * DEG;
 export const PITCH_MAX = 89.5 * DEG;
@@ -146,6 +157,36 @@ export class Camera {
 
   private pose(): Pose {
     return { target: [...this.target], yaw: this.yaw, pitch: this.pitch, distance: this.distance, fov: this.fov };
+  }
+
+  /** The rendered pose right now (mid-animation included), as plain data. */
+  capture(): CameraPose {
+    return {
+      mode: this.mode, target: [...this.target], distance: this.distance, yaw: this.yaw, pitch: this.pitch, fov: this.fov,
+      flyPos: [...this.flyPos],
+    };
+  }
+
+  /**
+   * Jumps to a captured pose: no animation, no inertia, and zoom no longer overrides the pitch (it is the one the
+   * player had). Returns false, changing nothing, unless every number is finite; ranges are clamped.
+   */
+  restore(p: CameraPose): boolean {
+    const numbers = [...p.target, ...p.flyPos, p.distance, p.yaw, p.pitch, p.fov];
+    if (!['orbit', 'top', 'fly'].includes(p.mode) || numbers.length !== 10 || !numbers.every(Number.isFinite)) return false;
+    this.anim = null;
+    this.mode = p.mode;
+    this.target = [p.target[0], p.target[1], p.target[2]];
+    this.flyPos = [p.flyPos[0], p.flyPos[1], p.flyPos[2]];
+    this.distance = clamp(p.distance, MIN_DISTANCE, MAX_DISTANCE);
+    this.yaw = wrap(p.yaw);
+    this.pitch = clamp(p.pitch, PITCH_MIN, PITCH_MAX);
+    this.fov = clamp(p.fov, 10 * DEG, 120 * DEG);
+    this.groundY = this.target[1];
+    this.pitchFollowsZoom = false;
+    if (p.mode === 'orbit') this.orbitPose = { pitch: this.pitch, fov: this.fov };
+    this.settle();
+    return true;
   }
 
   private animateTo(to: Partial<Pose>, dur = 900): void {

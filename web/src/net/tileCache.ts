@@ -6,7 +6,10 @@
  *   (`slice(0)`): callers transfer buffers to mesh workers, which detaches them, and the cached original must
  *   survive that. Panning back, zooming or switching quality reuses GPU-evicted tiles with zero network latency.
  * - L2: the browser Cache API (`yuiatlas-tiles-v1`), written asynchronously, so a reload or the next day's visit
- *   draws from disk. Entries beyond `maxEntries` are trimmed lazily, oldest first.
+ *   draws from disk. Entries beyond `maxEntries`, or beyond the estimated `maxL2Bytes`, are trimmed lazily, oldest
+ *   first. Pending writes are bounded in bytes (`maxPendingBytes`, and `maxWriteBytes` per entry): a tile that
+ *   does not fit simply skips L2, so a slow disk can never pin more than that many megabytes of evicted L1
+ *   buffers, and nothing on the request path ever waits for a write.
  *
  * Mutable routes (`/shards`, `/meta`, `/players`, …), unpinned URLs and anything but a 200 for the pinned ETag are
  * never admitted. Missing `caches` (insecure context, Node), private-mode exceptions or a full quota silently degrade
@@ -19,6 +22,13 @@ export const TILE_CACHE_L1_BYTES = 48 * 1024 * 1024;
 export const TILE_CACHE_L1_BYTES_MID = 24 * 1024 * 1024;
 export const TILE_CACHE_L1_BYTES_LOW = 16 * 1024 * 1024;
 export const TILE_CACHE_L2_ENTRIES = 1200;
+/** Estimated byte ceiling of the persistent L2 (the entry limit alone let 1,200 dense tiles grow unbounded). */
+export const TILE_CACHE_L2_BYTES = 192 * 1024 * 1024;
+/** Bytes of L2 writes that may wait for the disk at once; `_LOW` on devices with <= 4 GiB of RAM. */
+export const TILE_CACHE_PENDING_BYTES = 16 * 1024 * 1024;
+export const TILE_CACHE_PENDING_BYTES_LOW = 8 * 1024 * 1024;
+/** Assumed size of an L2 entry written by an earlier visit until this one has measured its own average. */
+export const TILE_CACHE_ENTRY_ESTIMATE = 96 * 1024;
 
 /**
  * L1 byte budget for a device with `memoryGb` GiB of RAM (undefined when the browser does not tell: the full
@@ -28,6 +38,10 @@ export const TILE_CACHE_L2_ENTRIES = 1200;
 export function tileCacheBytesFor(memoryGb: number | undefined): number {
   if (memoryGb === undefined || !(memoryGb > 0)) return TILE_CACHE_L1_BYTES;
   return memoryGb <= 2 ? TILE_CACHE_L1_BYTES_LOW : memoryGb <= 4 ? TILE_CACHE_L1_BYTES_MID : TILE_CACHE_L1_BYTES;
+}
+/** Pending-write byte budget for a device with `memoryGb` GiB of RAM (unknown = the regular 16 MiB). */
+export function tileCachePendingBytesFor(memoryGb: number | undefined): number {
+  return memoryGb !== undefined && memoryGb > 0 && memoryGb <= 4 ? TILE_CACHE_PENDING_BYTES_LOW : TILE_CACHE_PENDING_BYTES;
 }
 /** An L2 trim keeps this fraction of `maxEntries`, so the next ones stay rare. */
 const TRIM_KEEP = 0.9;
@@ -40,6 +54,12 @@ export interface TileCacheOptions {
   maxBytes?: number;
   /** L2 entry limit. */
   maxEntries?: number;
+  /** Estimated L2 byte limit (default 192 MiB). */
+  maxL2Bytes?: number;
+  /** Total bytes of L2 writes that may be pending at once (default 16 MiB); a write beyond it is skipped. */
+  maxPendingBytes?: number;
+  /** Largest single entry written to L2 (default: a quarter of `maxPendingBytes`); larger ones stay in L1 only. */
+  maxWriteBytes?: number;
   cacheName?: string;
   /** CacheStorage to use; default `globalThis.caches`; null disables L2. */
   storage?: CacheStorage | null;
@@ -76,8 +96,11 @@ const copyOf = (bytes: Uint8Array | ArrayBuffer): ArrayBuffer =>
 export class TileCache {
   readonly maxBytes: number;
   readonly maxEntries: number;
+  readonly maxL2Bytes: number;
+  readonly maxPendingBytes: number;
+  readonly maxWriteBytes: number;
   readonly cacheName: string;
-  readonly stats = { l1Hits: 0, l2Hits: 0, misses: 0, l2Writes: 0, l2Errors: 0, l2Trims: 0 };
+  readonly stats = { l1Hits: 0, l2Hits: 0, misses: 0, l2Writes: 0, l2Errors: 0, l2Trims: 0, l2Skipped: 0 };
 
   /** Insertion order = recency (a hit re-inserts). */
   private readonly l1 = new Map<string, ArrayBuffer>();
@@ -86,6 +109,11 @@ export class TileCache {
   private opened: Promise<Cache | null> | null = null;
   /** Estimated L2 entry count: unknown until the first trim counts the keys, then bumped per write. */
   private l2Count: number | null = null;
+  /** Sizes of the L2 entries this page wrote or read (the Cache API cannot tell a size without reading the body). */
+  private readonly l2Sizes = new Map<string, number>();
+  private l2Known = 0;
+  /** Bytes of the L2 writes not settled yet (their closures hold the buffers). */
+  private pending = 0;
   private trimming: Promise<void> | null = null;
   private quotaPending = false;
   /** Pending L2 writes (tests and shutdown may await them). */
@@ -98,6 +126,9 @@ export class TileCache {
   constructor(options: TileCacheOptions = {}) {
     this.maxBytes = Math.max(0, options.maxBytes ?? TILE_CACHE_L1_BYTES);
     this.maxEntries = Math.max(0, options.maxEntries ?? TILE_CACHE_L2_ENTRIES);
+    this.maxL2Bytes = Math.max(0, options.maxL2Bytes ?? TILE_CACHE_L2_BYTES);
+    this.maxPendingBytes = Math.max(0, options.maxPendingBytes ?? TILE_CACHE_PENDING_BYTES);
+    this.maxWriteBytes = Math.max(0, Math.min(this.maxPendingBytes, options.maxWriteBytes ?? Math.floor(this.maxPendingBytes / 4)));
     this.cacheName = options.cacheName ?? TILE_CACHE_NAME;
     if (options.storage !== undefined) this.storage = options.storage;
     else {
@@ -116,6 +147,36 @@ export class TileCache {
   /** L1 entries. */
   get size(): number {
     return this.l1.size;
+  }
+
+  /** Bytes of L2 writes still waiting for the disk (never above `maxPendingBytes`). */
+  get pendingBytes(): number {
+    return this.pending;
+  }
+
+  /**
+   * Estimated bytes held by L2: the measured sizes of this page's entries plus, for entries of earlier visits
+   * (counted by the first trim), their number times the measured average. 0 until anything is known.
+   */
+  get l2Bytes(): number {
+    const unknown = Math.max(0, (this.l2Count ?? this.l2Sizes.size) - this.l2Sizes.size);
+    return this.l2Known + unknown * this.entryEstimate();
+  }
+
+  private entryEstimate(): number {
+    return this.l2Sizes.size ? this.l2Known / this.l2Sizes.size : TILE_CACHE_ENTRY_ESTIMATE;
+  }
+
+  private sized(key: string, bytes: number | null): void {
+    const prev = this.l2Sizes.get(key);
+    if (prev !== undefined) {
+      this.l2Sizes.delete(key);
+      this.l2Known -= prev;
+    }
+    if (bytes !== null) {
+      this.l2Sizes.set(key, bytes);
+      this.l2Known += bytes;
+    }
   }
 
   /** True while the persistent L2 is usable (it turns off for good after the storage refuses to open). */
@@ -152,6 +213,7 @@ export class TileCache {
             return null; // possibly the very bytes just refused: go to the network
           }
           this.remember(key, buf);
+          this.sized(key, buf.byteLength);
           this.stats.l2Hits++;
           return buf.slice(0);
         }
@@ -179,8 +241,23 @@ export class TileCache {
     }
     const buf = copyOf(res.bytes);
     this.remember(key, buf);
-    if (this.storage) this.enqueue(key, () => this.write(key, buf));
+    if (this.storage) this.persist(key, buf);
     return true;
+  }
+
+  /**
+   * Queues the L2 write of `buf` unless it is too large or the pending writes already hold their byte budget: the
+   * tile then lives in L1 only (and is fetched again after an eviction), instead of piling buffers up behind a slow
+   * disk. The budget is released when the write settles, whatever its outcome.
+   */
+  private persist(key: string, buf: ArrayBuffer): void {
+    const size = buf.byteLength;
+    if (size > this.maxWriteBytes || this.pending + size > this.maxPendingBytes) {
+      this.stats.l2Skipped++;
+      return;
+    }
+    this.pending += size;
+    this.enqueue(key, () => this.write(key, buf).finally(() => { this.pending -= size; }));
   }
 
   /** Runs `op` after every earlier L2 operation on `key`. */
@@ -211,7 +288,9 @@ export class TileCache {
     this.enqueue(key, async () => {
       try {
         const cache = await this.cache();
-        if (cache && await cache.delete(key) && this.l2Count !== null) this.l2Count = Math.max(0, this.l2Count - 1);
+        const gone = cache !== null && await cache.delete(key);
+        this.sized(key, null);
+        if (gone && this.l2Count !== null) this.l2Count = Math.max(0, this.l2Count - 1);
       } catch {
         this.stats.l2Errors++;
       }
@@ -273,7 +352,10 @@ export class TileCache {
         headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(buf.byteLength) },
       }));
       this.stats.l2Writes++;
-      if (this.l2Count === null || ++this.l2Count > this.maxEntries) this.trim();
+      const fresh = !this.l2Sizes.has(key);
+      this.sized(key, buf.byteLength);
+      if (this.l2Count !== null && fresh) this.l2Count++;
+      if (this.l2Count === null || this.l2Count > this.maxEntries || this.l2Bytes > this.maxL2Bytes) this.trim();
     } catch {
       // Quota exceeded or storage gone: make room for later writes, never fail the caller.
       this.stats.l2Errors++;
@@ -282,9 +364,10 @@ export class TileCache {
   }
 
   /**
-   * Counts L2 and, beyond `maxEntries`, deletes the oldest entries down to 90 % of it (Cache keys come back in
-   * insertion order); `quota` (a refused write) also drops the oldest 20 % below the limit. Single flight, in the
-   * background; writes landing meanwhile stay counted and trigger another round once it is done.
+   * Counts L2 and, beyond `maxEntries` or the estimated `maxL2Bytes`, deletes the oldest entries down to 90 % of the
+   * exceeded limit (Cache keys come back in insertion order, and entries always go oldest first, one after the
+   * other); `quota` (a refused write) also drops the oldest 20 % below the limits. Single flight, in the background;
+   * writes landing meanwhile stay counted and trigger another round once it is done.
    */
   private trim(quota = false): void {
     if (!this.storage) return;
@@ -301,10 +384,19 @@ export class TileCache {
         this.l2Count = keys.length;
         const keep = keys.length > this.maxEntries ? Math.max(1, Math.floor(this.maxEntries * TRIM_KEEP))
           : quota ? Math.floor(keys.length * (1 - QUOTA_DROP)) : keys.length;
-        const extra = keys.length - keep;
+        let extra = keys.length - keep;
+        // Byte watermark: walk the oldest entries until the estimate is back under 90 % of the limit.
+        const urls = keys.map(req => req.url);
+        if (this.l2Bytes > this.maxL2Bytes) {
+          const estimate = this.entryEstimate(), target = this.maxL2Bytes * TRIM_KEEP;
+          let left = this.l2Bytes, n = 0;
+          while (n < keys.length - 1 && left > target) left -= this.l2Sizes.get(this.keyOf(urls[n++]!)) ?? estimate;
+          extra = Math.max(extra, n);
+        }
         if (extra <= 0) return;
-        for (const req of keys.slice(0, extra)) {
-          await cache.delete(req);
+        for (let i = 0; i < extra; i++) {
+          await cache.delete(keys[i]!);
+          this.sized(this.keyOf(urls[i]!), null);
           this.l2Count = Math.max(0, this.l2Count - 1);
         }
         this.stats.l2Trims++;
@@ -317,8 +409,16 @@ export class TileCache {
         if (this.quotaPending) {
           this.quotaPending = false;
           this.trim(true);
-        } else if (done && this.l2Count !== null && this.l2Count > this.maxEntries) this.trim();
+        } else if (done && this.l2Count !== null && (this.l2Count > this.maxEntries || this.l2Bytes > this.maxL2Bytes)) this.trim();
       }
     })();
+  }
+
+  /** The cache key of a stored request: browsers resolve the path-only key against the page origin. */
+  private keyOf(url: string): string {
+    if (this.l2Sizes.has(url)) return url;
+    const at = url.indexOf('://');
+    const path = at < 0 ? -1 : url.indexOf('/', at + 3);
+    return path < 0 ? url : url.slice(path);
   }
 }

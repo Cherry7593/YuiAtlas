@@ -48,6 +48,17 @@
  * - The palette is keyed by `paletteEtag` (append-only, shared by every shard), so shard changes never resend it.
  *   A worker failing with a block state / biome id out of range refreshes the palette once (shared by all
  *   failing jobs) and refetches the frame: its transferred buffer is detached by then.
+ *
+ * Memory guard rails:
+ *
+ * - Roof heights (`TopHeights`) are stored per 64×64-superchunk shard and freed with the last resident mesh of
+ *   that shard, so a long flight no longer leaves a height per superchunk ever seen behind.
+ * - The upload queues are also bounded in bytes (`readyBudgetBytes`), not only in entries.
+ * - Meshes the view wants are never evicted, so a very dense area could pin more than the budgets. Once the
+ *   pinned bytes (wanted or displayed meshes, queued uploads, meshes still cross-fading out) come close to a
+ *   budget, a `MemoryGovernor` defers the refinement farthest from the camera first: fewer detail superchunks
+ *   (the macro tile under them stays on screen) and narrower fine-LOD macro rings (coarser tiles cover the same
+ *   ground). Coverage is never given up; the refinement returns with hysteresis once there is room again.
  */
 import { SHARD_SPAN, shardOf, type ShardView } from '../net/shards';
 import { CancelledError, StaleSnapshotError, type FrameData, type MacroData, type SnapshotChange, type VmapClient } from '../net/vmapClient';
@@ -97,6 +108,34 @@ export const MACRO_VIEW_DISTANCE = 2400;
 export const MACRO_MAX_RADIUS = 9000;
 export const MAX_MACRO_TASKS = 8;
 export const MACRO_BUDGET_BYTES = 256 * 1024 * 1024;
+/**
+ * Byte high-water mark of the meshes waiting for an upload slot (half for each layer's queue). The queues were
+ * bounded by entries only (24 + 16): a burst of very dense meshes could hold hundreds of megabytes of vertex data
+ * in the JS heap. While a queue is above its half no new fetch of that layer starts.
+ */
+export const READY_BUDGET_BYTES = 64 * 1024 * 1024;
+/**
+ * How long a replaced mesh is assumed to stay on the GPU next to its replacement (the renderer cross-fades LOD
+ * swaps of visible chunks for `MACRO_CROSSFADE_MS`, starting with the next drawn frame).
+ */
+export const RETIRE_ESTIMATE_MS = 400;
+/** Pinned bytes / budget at which refinement is deferred one more step… */
+export const PRESSURE_HIGH = 0.9;
+/** …and the projected ratio (after giving a step back) below which it returns. */
+export const PRESSURE_LOW = 0.72;
+/** Shortest time between two deferral steps. */
+export const PRESSURE_RAISE_MS = 400;
+/** Calm time before a step is given back; doubles (up to `PRESSURE_RECOVER_MAX_MS`) when a recovery had to be undone. */
+export const PRESSURE_RECOVER_MS = 3000;
+export const PRESSURE_RECOVER_MAX_MS = 60_000;
+/** A deferral step within this time of a recovery counts as that recovery failing. */
+const PRESSURE_RELAPSE_MS = 10_000;
+/** Detail superchunk cap per governor level (share of `maxDetail`); the nearest ones always stay. */
+export const DETAIL_PRESSURE_SCALES: readonly number[] = [1, 0.7, 0.5, 0.35, 0.25];
+/** Fine-LOD ring reach per governor level (share of the macro / fallback LOD ranges). */
+export const RANGE_PRESSURE_SCALES: readonly number[] = [1, 0.8, 0.62, 0.48, 0.36];
+/** Detail superchunks kept under any pressure: the 3×3 around the focus. */
+export const MIN_PRESSURE_DETAIL = 9;
 
 /** Streaming LOD/budget presets paired with HUD quality chips (极清 / 光影 / 流畅). */
 export const STREAM_QUALITY_PRESETS = {
@@ -140,7 +179,10 @@ export function streamPresetFor(quality: StreamQuality, memoryGb?: number): Worl
   const scale = memoryGb === undefined || !(memoryGb > 0) ? 1
     : memoryGb <= 2 ? LOW_MEMORY_BUDGET_SCALE.low : memoryGb <= 4 ? LOW_MEMORY_BUDGET_SCALE.mid : 1;
   if (scale === 1) return preset;
-  return { ...preset, budgetBytes: Math.round(preset.budgetBytes * scale), macroBudgetBytes: Math.round(preset.macroBudgetBytes * scale) };
+  return {
+    ...preset, budgetBytes: Math.round(preset.budgetBytes * scale), macroBudgetBytes: Math.round(preset.macroBudgetBytes * scale),
+    readyBudgetBytes: Math.round(READY_BUDGET_BYTES * scale),
+  };
 }
 const MACRO_TILE = 8 * 64;
 const MACRO_GROUP = 16 * 64;
@@ -178,6 +220,8 @@ export interface WorldStreamOptions {
   macroMaxRadius?: number;
   maxMacroTasks?: number;
   macroBudgetBytes?: number;
+  /** Byte high-water mark of the upload queues (default `READY_BUDGET_BYTES`). */
+  readyBudgetBytes?: number;
 }
 
 /**
@@ -212,6 +256,244 @@ export function macroKeyOf(span: number, scX: number, scZ: number): string {
 }
 
 const coordKey = (x: number, z: number) => `${x}:${z}`;
+
+/** Distance `d` to the square `[x0, x0+size)²`, discounted when it lies straight ahead of the camera. */
+function forwardPriority(eye: readonly number[], fwd: readonly number[], fl: number, x0: number, z0: number, size: number, d: number): number {
+  const dx = x0 + size / 2 - eye[0]!, dz = z0 + size / 2 - eye[2]!;
+  const dl = Math.hypot(dx, dz);
+  // Looking straight down (fl ≈ 0) has no horizontal forward direction.
+  const dot = fl > 1e-6 && dl > 1e-6 ? (fwd[0]! * dx + fwd[2]! * dz) / (fl * dl) : 0;
+  return d * (1 - FORWARD_BIAS * dot * Math.min(1, fl));
+}
+
+/** `[lod1, lod2, lod3]` upper distances of the macro bands; `lod1` is -1 for the two-band form (no LOD1 tiles). */
+function macroBands(ranges: readonly number[]): [number, number, number] {
+  return ranges.length >= 3 ? [ranges[0]!, ranges[1]!, ranges[2]!] : [-1, ranges[0]!, ranges[1]!];
+}
+
+/** LOD of a span-8 tile at eye distance `d8` (`cur`: its wanted or resident LOD, for the hysteresis). */
+function macroFineLod(d8: number, cur: number | undefined, lod1: number, lod2: number): number {
+  return lod1 >= 0
+    ? 1 + pickLod(d8, cur === undefined ? undefined : cur - 1, [lod1, lod2])
+    : 2 + pickLod(d8, cur === undefined ? undefined : cur - 2, [lod2]);
+}
+
+/** Camera quantities every plan starts from. */
+function viewOf(camera: Camera) {
+  const eye = camera.eye(), focus = camera.focus(), fwd = camera.forward();
+  const refY = camera.mode === 'fly' ? Math.min(eye[1], FLY_GROUND_Y) : camera.target[1];
+  return { eye, focus, fwd, refY, height: Math.max(0, eye[1] - refY), fl: Math.hypot(fwd[0], fwd[2]) };
+}
+
+/** One macro tile the opening view asks for. */
+export interface FirstViewTile { lod: number; span: number; mx: number; mz: number }
+/**
+ * What a fresh stream requests first for a camera: the most urgent macro tiles around the focus and the shards
+ * holding them, plus the focus the plan was made for (`x`, `z`).
+ */
+export interface FirstViewPlan { x: number; z: number; shards: [number, number][]; macro: FirstViewTile[] }
+/** Macro tiles named by a first-view plan. */
+export const FIRST_VIEW_TILES = 4;
+/** A focus this far (blocks) from the planned one makes a first-view plan useless: one macro tile. */
+export const FIRST_VIEW_MOVE_LIMIT = 512;
+
+/**
+ * The macro tiles (LOD, span and position exactly as `WorldStream.planMacro` picks them for a stream with no
+ * wants and no residents yet) a first frame with `camera` starts with, most urgent first, at most `max`, and the
+ * shards they lie in. Pure: the page uses it to fetch those tiles and coordinate lists while the resource pack is
+ * still loading (see `VmapClient.setFirstView`). The directory is unknown here, so a named tile may not exist.
+ */
+export function firstViewPlan(camera: Camera, options: WorldStreamOptions = {}, max = FIRST_VIEW_TILES): FirstViewPlan {
+  const { eye, focus, fwd, height, fl } = viewOf(camera);
+  const cx = focus[0], cz = focus[2];
+  const plan: FirstViewPlan = { x: cx, z: cz, shards: [], macro: [] };
+  if (![cx, cz, height, ...eye].every(Number.isFinite) || max <= 0) return plan;
+  const radius = Math.min(options.macroMaxRadius ?? MACRO_MAX_RADIUS, (options.macroViewDistance ?? MACRO_VIEW_DISTANCE) + 2 * height);
+  const [lod1, lod2, lod3] = macroBands(options.macroLodRanges ?? MACRO_LOD_RANGES);
+  const found: (FirstViewTile & { priority: number })[] = [];
+  const add = (lod: number, span: number, mx: number, mz: number, d: number) => {
+    const size = span * SUPER_CHUNK;
+    found.push({ lod, span, mx, mz, priority: forwardPriority(eye, fwd, fl, mx * size, mz * size, size, d) });
+  };
+  const a0 = Math.floor((cx - radius) / MACRO_GROUP), a1 = Math.floor((cx + radius) / MACRO_GROUP);
+  const b0 = Math.floor((cz - radius) / MACRO_GROUP), b1 = Math.floor((cz + radius) / MACRO_GROUP);
+  for (let a = a0; a <= a1; a++) {
+    for (let b = b0; b <= b1; b++) {
+      if (rectDistance(cx, cz, 0, a * MACRO_GROUP, b * MACRO_GROUP, MACRO_GROUP) > radius) continue;
+      const d16 = rectDistance(eye[0], eye[2], height, a * MACRO_GROUP, b * MACRO_GROUP, MACRO_GROUP);
+      if (d16 > lod3) { add(4, 16, a, b, d16); continue; }
+      for (let i = 0; i < 4; i++) {
+        const mx = 2 * a + (i & 1), mz = 2 * b + (i >> 1);
+        const d8 = rectDistance(eye[0], eye[2], height, mx * MACRO_TILE, mz * MACRO_TILE, MACRO_TILE);
+        add(macroFineLod(d8, undefined, lod1, lod2), 8, mx, mz, d8);
+      }
+    }
+  }
+  found.sort((p, q) => p.priority - q.priority);
+  const shards = new Set<string>();
+  for (const t of found.slice(0, max)) {
+    plan.macro.push({ lod: t.lod, span: t.span, mx: t.mx, mz: t.mz });
+    const sx = shardOf(t.mx * t.span), sz = shardOf(t.mz * t.span);
+    if (!shards.has(coordKey(sx, sz))) { shards.add(coordKey(sx, sz)); plan.shards.push([sx, sz]); }
+  }
+  return plan;
+}
+
+/** True once the camera focus left the area a first-view plan was made for. */
+export function firstViewMoved(plan: Pick<FirstViewPlan, 'x' | 'z'>, camera: Camera, limit = FIRST_VIEW_MOVE_LIMIT): boolean {
+  const f = camera.focus();
+  return !(Math.hypot(f[0] - plan.x, f[2] - plan.z) <= limit);
+}
+
+/**
+ * Defers refinement in steps while the pinned bytes of a layer sit close to its budget, and gives the steps back
+ * with hysteresis.
+ *
+ * - `ratio >= PRESSURE_HIGH`: one step up (at most one per `PRESSURE_RAISE_MS`).
+ * - A step is given back only after the ratio *projected to the lower level* (`ratio · (scale[l-1] / scale[l])^growth`,
+ *   what the freed refinement would cost again) stayed at or below `PRESSURE_LOW` for the recovery time. In between
+ *   the level holds.
+ * - A step up shortly after a recovery means that recovery was wrong: the recovery time doubles (up to a minute),
+ *   so a view sitting right at the limit settles instead of flapping.
+ */
+export class MemoryGovernor {
+  level = 0;
+  private changedAt = -Infinity;
+  private loweredAt = -Infinity;
+  private calmSince = -1;
+  private recoverMs = PRESSURE_RECOVER_MS;
+
+  /** `scales[level]` is the share of refinement kept; `growth`: how pinned bytes grow with that share (1 = linear). */
+  constructor(readonly scales: readonly number[], private readonly growth = 1) {}
+
+  get scale(): number {
+    return this.scales[this.level]!;
+  }
+
+  /** Feeds the current pinned / budget ratio; returns whether the level changed. */
+  update(ratio: number, now: number): boolean {
+    if (!Number.isFinite(ratio)) return false;
+    if (ratio >= PRESSURE_HIGH) {
+      this.calmSince = -1;
+      if (this.level >= this.scales.length - 1 || now - this.changedAt < PRESSURE_RAISE_MS) return false;
+      if (now - this.loweredAt < PRESSURE_RELAPSE_MS) this.recoverMs = Math.min(PRESSURE_RECOVER_MAX_MS, this.recoverMs * 2);
+      this.level++;
+      this.changedAt = now;
+      return true;
+    }
+    if (this.level === 0) {
+      // Long calm at full detail: the next episode starts with the short recovery time again.
+      if (now - this.changedAt > PRESSURE_RECOVER_MAX_MS) this.recoverMs = PRESSURE_RECOVER_MS;
+      return false;
+    }
+    const projected = ratio * (this.scales[this.level - 1]! / this.scale) ** this.growth;
+    if (projected > PRESSURE_LOW) { this.calmSince = -1; return false; }
+    if (this.calmSince < 0) { this.calmSince = now; return false; }
+    if (now - this.calmSince < this.recoverMs) return false;
+    this.level--;
+    this.calmSince = -1;
+    this.changedAt = this.loweredAt = now;
+    return true;
+  }
+
+  reset(): void {
+    this.level = 0;
+    this.changedAt = this.loweredAt = -Infinity;
+    this.calmSince = -1;
+    this.recoverMs = PRESSURE_RECOVER_MS;
+  }
+}
+
+const NO_HEIGHT = NaN;
+interface HeightBlock { y: Float32Array; max: number; refs: number; stale: boolean }
+
+/**
+ * Known roof height per superchunk, stored per 64×64 shard (one `Float32Array`, 16 KiB) instead of one string-keyed
+ * map entry per superchunk ever seen. A block lives exactly as long as some resident mesh (detail superchunk or
+ * macro tile) of its shard does (`retain` / `release`): heights of everything on screen or cached are always there,
+ * and a long flight frees the shards left behind. `max` is the highest roof of the live blocks, so it also comes
+ * back down.
+ */
+export class TopHeights {
+  private readonly blocks = new Map<string, HeightBlock>();
+  private peak = -Infinity;
+  private dirty = false;
+
+  /** Live shard blocks. */
+  get size(): number {
+    return this.blocks.size;
+  }
+
+  /** Highest known roof of the live shards (-Infinity when none). */
+  get max(): number {
+    if (this.dirty) {
+      this.dirty = false;
+      let peak = -Infinity;
+      for (const b of this.blocks.values()) {
+        if (b.stale) {
+          b.stale = false;
+          let m = -Infinity;
+          for (let i = 0; i < b.y.length; i++) if (b.y[i]! > m) m = b.y[i]!; // NaN never compares greater
+          b.max = m;
+        }
+        if (b.max > peak) peak = b.max;
+      }
+      this.peak = peak;
+    }
+    return this.peak;
+  }
+
+  get(scX: number, scZ: number): number | undefined {
+    const b = this.blocks.get(coordKey(shardOf(scX), shardOf(scZ)));
+    if (!b) return undefined;
+    const y = b.y[TopHeights.cell(scX, scZ)]!;
+    return y === y ? y : undefined;
+  }
+
+  /** Records a roof height; ignored for a shard nothing retains. Returns the previous value. */
+  set(scX: number, scZ: number, y: number): number | undefined {
+    const b = this.blocks.get(coordKey(shardOf(scX), shardOf(scZ)));
+    if (!b) return undefined;
+    const i = TopHeights.cell(scX, scZ), prev = b.y[i]!;
+    y = Math.fround(y); // as stored: the maxima must compare equal to the cells they came from
+    b.y[i] = y;
+    if (y >= b.max) {
+      b.max = y;
+      if (y > this.peak && !this.dirty) this.peak = y;
+    } else if (prev === b.max) {
+      b.stale = true; // the block's highest roof was lowered: recount lazily
+      this.dirty = true;
+    }
+    return prev === prev ? prev : undefined;
+  }
+
+  /** A resident mesh of shard `(sx, sz)` appeared. */
+  retain(sx: number, sz: number): void {
+    const key = coordKey(sx, sz);
+    const b = this.blocks.get(key);
+    if (b) b.refs++;
+    else this.blocks.set(key, { y: new Float32Array(SHARD_SPAN * SHARD_SPAN).fill(NO_HEIGHT), max: -Infinity, refs: 1, stale: false });
+  }
+
+  /** A resident mesh of shard `(sx, sz)` went away; the last one frees the shard's heights. */
+  release(sx: number, sz: number): void {
+    const key = coordKey(sx, sz);
+    const b = this.blocks.get(key);
+    if (!b || --b.refs > 0) return;
+    this.blocks.delete(key);
+    if (b.max >= this.peak) this.dirty = true;
+  }
+
+  clear(): void {
+    this.blocks.clear();
+    this.peak = -Infinity;
+    this.dirty = false;
+  }
+
+  private static cell(scX: number, scZ: number): number {
+    return (scZ - shardOf(scZ) * SHARD_SPAN) * SHARD_SPAN + (scX - shardOf(scX) * SHARD_SPAN);
+  }
+}
 
 /** Superchunk coordinates bucketed in 16×16 cells so planning never scans the whole directory. */
 class CoordIndex {
@@ -295,12 +577,12 @@ interface Task {
   abort: AbortController;
 }
 
-/** `snapshot`: FrameData epoch the mesh was built from; older than a partial invalidation = stale. */
-interface Resident { lod: number; bytes: number; used: number; snapshot: number }
+/** `snapshot`: FrameData epoch the mesh was built from; older than a partial invalidation = stale. `sx`/`sz`: its shard. */
+interface Resident { lod: number; bytes: number; used: number; snapshot: number; sx: number; sz: number }
 interface Want { coord: string; scX: number; scZ: number; lod: number; priority: number }
 interface Failure { lod: number; count: number; until: number }
-/** A finished mesh waiting for an upload slot. */
-interface Ready<T> { task: T; mesh: MeshResult; snapshot: number }
+/** A finished mesh waiting for an upload slot; `bytes`: its GPU size (`meshBytes`), also what it holds in the heap. */
+interface Ready<T> { task: T; mesh: MeshResult; snapshot: number; bytes: number }
 
 /** `group`: key of the span-16 group holding the tile (its own key for a span-16 tile). */
 interface MacroWant { key: string; group: string; span: number; mx: number; mz: number; lod: number; priority: number }
@@ -370,13 +652,56 @@ export const meshBytes = (m: MeshResult): number =>
   m.solid.vertices.byteLength + m.cutout.vertices.byteLength + m.translucent.vertices.byteLength +
   m.translucent.quads * TRANSLUCENT_INDEX_BYTES;
 
-/** Drops queued meshes no longer wanted at their LOD and orders the rest by the new priorities. */
-function replan<T extends { lod: number }>(finished: Map<string, Ready<T>>, wants: ReadonlyMap<string, { lod: number; priority: number }>): void {
-  if (finished.size === 0) return;
-  const keep = [...finished].filter(([k, r]) => wants.get(k)?.lod === r.task.lod)
-    .sort(([a], [b]) => wants.get(a)!.priority - wants.get(b)!.priority);
-  finished.clear();
-  for (const [k, r] of keep) finished.set(k, r);
+/** Finished meshes waiting for an upload slot, in upload order, with their total size. */
+class ReadyQueue<T extends { lod: number }> {
+  private readonly map = new Map<string, Ready<T>>();
+  /** Bytes of the queued meshes. */
+  bytes = 0;
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  has(key: string): boolean {
+    return this.map.has(key);
+  }
+
+  keys(): IterableIterator<string> {
+    return this.map.keys();
+  }
+
+  /** Live iteration: entries may be deleted while it runs. */
+  entries(): IterableIterator<[string, Ready<T>]> {
+    return this.map.entries();
+  }
+
+  set(key: string, ready: Ready<T>): void {
+    this.delete(key);
+    this.map.set(key, ready);
+    this.bytes += ready.bytes;
+  }
+
+  delete(key: string): boolean {
+    const r = this.map.get(key);
+    if (!r) return false;
+    this.map.delete(key);
+    this.bytes -= r.bytes;
+    return true;
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.bytes = 0;
+  }
+
+  /** Drops queued meshes no longer wanted at their LOD and orders the rest by the new priorities. */
+  replan(wants: ReadonlyMap<string, { lod: number; priority: number }>): void {
+    if (this.map.size === 0) return;
+    const keep = [...this.map].filter(([k, r]) => wants.get(k)?.lod === r.task.lod)
+      .sort(([a], [b]) => wants.get(a)!.priority - wants.get(b)!.priority);
+    this.clear();
+    for (const [k, r] of keep) this.set(k, r);
+  }
 }
 
 let nextStreamId = 1;
@@ -398,7 +723,7 @@ export class WorldStream {
   private readonly uploadBudget: number;
   private readonly clock: () => number;
   /** Finished meshes waiting for an upload slot, nearest first since the last plan. */
-  private readonly finished = new Map<string, Ready<Task>>();
+  private readonly finished = new ReadyQueue<Task>();
   private uploads = 0;
   /** Time spent uploading since the last `update`. */
   private uploadMs = 0;
@@ -451,14 +776,26 @@ export class WorldStream {
   private macroOrphans = 0;
   private readonly macroResidents = new Map<string, Resident>();
   private macroBytes = 0;
-  private readonly macroFinished = new Map<string, Ready<MacroTask>>();
+  private readonly macroFinished = new ReadyQueue<MacroTask>();
   private readonly macroFailures = new Map<string, Failure>();
   private readonly macroSince = new Map<string, number>();
   /** Macro keys currently in `visible`. */
   private readonly macroShown = new Set<string>();
   /** Known top Y per superchunk (learned from loaded macro & detail meshes) so tall/high builds switch to LOD0 near their roofs. */
-  private readonly topHeights = new Map<string, number>();
-  private maxTopY = -Infinity;
+  private readonly topHeights = new TopHeights();
+  private readyBudget: number;
+  /** Replaced meshes the renderer may still hold while they cross-fade out (estimate), oldest first. */
+  private readonly retiring: { bytes: number; until: number; macro: boolean }[] = [];
+  private retiringDetail = 0;
+  private retiringMacro = 0;
+  /** Bytes of the meshes the last plan wanted or displayed, per layer. */
+  private pinnedDetail = 0;
+  private pinnedMacro = 0;
+  /** Detail refinement kept under memory pressure (superchunk cap, or the LOD ranges of the fallback mode). */
+  private readonly detailGovernor = new MemoryGovernor(DETAIL_PRESSURE_SCALES);
+  private readonly rangeGovernor = new MemoryGovernor(RANGE_PRESSURE_SCALES, 2);
+  /** Fine-LOD macro rings kept under memory pressure (bytes grow with the ring area). */
+  private readonly macroGovernor = new MemoryGovernor(RANGE_PRESSURE_SCALES, 2);
 
   constructor(
     private readonly client: VmapClient,
@@ -489,6 +826,7 @@ export class WorldStream {
     this.macroMaxRadius = options.macroMaxRadius ?? MACRO_MAX_RADIUS;
     this.maxMacroTasks = options.maxMacroTasks ?? MAX_MACRO_TASKS;
     this.macroBudget = options.macroBudgetBytes ?? MACRO_BUDGET_BYTES;
+    this.readyBudget = Math.max(0, options.readyBudgetBytes ?? READY_BUDGET_BYTES);
     const offChange = client.onChange(this.handleChange);
     const offInvalidate = client.onInvalidate(this.handleInvalidate);
     this.unsubscribe = () => { offChange(); offInvalidate(); };
@@ -507,6 +845,7 @@ export class WorldStream {
     if (options.macroLodRanges !== undefined) this.macroLodRanges = options.macroLodRanges;
     if (options.macroViewDistance !== undefined) this.macroViewDistance = options.macroViewDistance;
     if (options.macroBudgetBytes !== undefined) this.macroBudget = options.macroBudgetBytes;
+    if (options.readyBudgetBytes !== undefined) this.readyBudget = Math.max(0, options.readyBudgetBytes);
     this.dirty = true;
     this.evict();
     this.evictMacro();
@@ -574,6 +913,59 @@ export class WorldStream {
 
   get gpuBytes(): number {
     return this.bytes + this.macroBytes;
+  }
+
+  /**
+   * Memory guard state (diagnostics, tests): bytes of the queued uploads and of the meshes assumed to be fading
+   * out, live roof-height shards and their peak, and the governor levels (0 = nothing deferred).
+   */
+  get memoryStats(): {
+    readyBytes: number; retiringBytes: number; heightShards: number; maxTopY: number;
+    detailLevel: number; rangeLevel: number; macroLevel: number; pinnedDetail: number; pinnedMacro: number;
+  } {
+    return {
+      readyBytes: this.finished.bytes + this.macroFinished.bytes, retiringBytes: this.retiringDetail + this.retiringMacro,
+      heightShards: this.topHeights.size, maxTopY: this.topHeights.max,
+      detailLevel: this.detailGovernor.level, rangeLevel: this.rangeGovernor.level, macroLevel: this.macroGovernor.level,
+      pinnedDetail: this.pinnedDetail, pinnedMacro: this.pinnedMacro,
+    };
+  }
+
+  /** A mesh replaced while visible: the renderer keeps the old one for the cross-fade, so it still counts. */
+  private retire(bytes: number, macro: boolean): void {
+    if (!(bytes > 0)) return;
+    this.retiring.push({ bytes, until: this.now + RETIRE_ESTIMATE_MS, macro });
+    if (macro) this.retiringMacro += bytes; else this.retiringDetail += bytes;
+  }
+
+  private expireRetiring(now: number): void {
+    const list = this.retiring;
+    let n = 0;
+    while (n < list.length && list[n]!.until <= now) {
+      const r = list[n++]!;
+      if (r.macro) this.retiringMacro -= r.bytes; else this.retiringDetail -= r.bytes;
+    }
+    if (n) list.splice(0, n);
+  }
+
+  private clearRetiring(): void {
+    this.retiring.length = 0;
+    this.retiringDetail = this.retiringMacro = 0;
+  }
+
+  /** Feeds the governors with what the last plan pinned; a changed level replans. */
+  private govern(now: number, macro: boolean): void {
+    const ratio = (pinned: number, queued: number, retiring: number, budget: number) => budget > 0 ? (pinned + queued + retiring) / budget : 0;
+    const detail = ratio(this.pinnedDetail, this.finished.bytes, this.retiringDetail, this.budget);
+    // With macro tiles underneath, far detail can simply wait; without them only coarser LODs keep the ground covered.
+    let changed = macro ? this.detailGovernor.update(detail, now) : this.rangeGovernor.update(detail, now);
+    if (macro && this.macroGovernor.update(ratio(this.pinnedMacro, this.macroFinished.bytes, this.retiringMacro, this.macroBudget), now)) changed = true;
+    if (changed) this.dirty = true;
+  }
+
+  private scaled(ranges: readonly number[], governor: MemoryGovernor): readonly number[] {
+    const k = governor.scale;
+    return k === 1 ? ranges : ranges.map(r => r * k);
   }
 
   /**
@@ -691,6 +1083,7 @@ export class WorldStream {
     }
     this.uploads = 0;
     this.uploadMs = 0;
+    if (this.retiring.length) this.expireRetiring(now);
     this.track(camera, now);
     // Replan before uploading: a view change drops the queued meshes it no longer wants and reorders the rest.
     if ((this.dirty || now - this.lastPlan >= this.interval) && this.ready()) {
@@ -892,7 +1285,11 @@ export class WorldStream {
     this.clearMacro();
     this.visible.clear();
     this.topHeights.clear();
-    this.maxTopY = -Infinity;
+    this.clearRetiring();
+    this.pinnedDetail = this.pinnedMacro = 0;
+    this.detailGovernor.reset();
+    this.rangeGovernor.reset();
+    this.macroGovernor.reset();
   }
 
   /** Cancels macro work and forgets its queues, wants and backoffs; resident tiles stay. */
@@ -913,28 +1310,19 @@ export class WorldStream {
   }
 
   private plan(camera: Camera, now: number): void {
-    const eye = camera.eye(), focus = camera.focus(), fwd = camera.forward();
-    const refY = camera.mode === 'fly' ? Math.min(eye[1], FLY_GROUND_Y) : camera.target[1];
-    const height = Math.max(0, eye[1] - refY);
-    const fl = Math.hypot(fwd[0], fwd[2]);
+    const { eye, focus, fwd, refY, height, fl } = viewOf(camera);
     const cx = focus[0], cz = focus[2];
     const isFly = camera.mode === 'fly';
     // Anchor the detail circle on what the user is looking at (the screen-centre focus in orbit/top-down,
     // or just ahead of the lens in fly mode) rather than directly beneath the eye behind the view.
     const dcx = isFly ? eye[0] + (fl > 1e-6 ? (fwd[0] / fl) * Math.min(height, 128) : 0) : cx;
     const dcz = isFly ? eye[2] + (fl > 1e-6 ? (fwd[2] / fl) * Math.min(height, 128) : 0) : cz;
-    const peakY = Math.max(refY, this.maxTopY);
+    const peakY = Math.max(refY, this.topHeights.max);
     const minTopH = Math.max(0, eye[1] - peakY);
     const prev = this.wants;
     const wants = new Map<string, Want>();
     /** Distance discounted for squares straight ahead of the camera. */
-    const priorityOf = (x0: number, z0: number, size: number, d: number) => {
-      const dx = x0 + size / 2 - eye[0], dz = z0 + size / 2 - eye[2];
-      const dl = Math.hypot(dx, dz);
-      // Looking straight down (fl ≈ 0) has no horizontal forward direction.
-      const dot = fl > 1e-6 && dl > 1e-6 ? (fwd[0] * dx + fwd[2] * dz) / (fl * dl) : 0;
-      return d * (1 - FORWARD_BIAS * dot * Math.min(1, fl));
-    };
+    const priorityOf = (x0: number, z0: number, size: number, d: number) => forwardPriority(eye, fwd, fl, x0, z0, size, d);
     const macro = this.macroActive;
     // Lazy shards first: synchronous shard changes (e.g. evictions) then land in the indexes read below.
     if (this.client.sharded) this.requestShards(dcx, dcz, cx, cz, height, minTopH, macro, now);
@@ -960,7 +1348,7 @@ export class WorldStream {
             const coord = coordKey(scX, scZ);
             const was = prev.get(coord);
             const resident = this.residents.get(coord);
-            const topY = Math.max(refY, this.topHeights.get(coord) ?? refY);
+            const topY = Math.max(refY, this.topHeights.get(scX, scZ) ?? refY);
             const topH = Math.max(0, eye[1] - topY);
             const focusD = superChunkDistance(dcx, dcz, topH, scX, scZ);
             const d = isFly ? focusD : Math.max(focusD, superChunkDistance(eye[0], eye[2], topH, scX, scZ) * 0.55);
@@ -970,12 +1358,15 @@ export class WorldStream {
           },
         );
       }
-      if (near.length > this.maxDetail) {
+      // Under memory pressure the cap shrinks: the farthest superchunks wait, shown by the macro tile under them.
+      const cap = this.detailGovernor.level === 0 ? this.maxDetail
+        : Math.min(this.maxDetail, Math.max(MIN_PRESSURE_DETAIL, Math.round(this.maxDetail * this.detailGovernor.scale)));
+      if (near.length > cap) {
         // Sticky cap on the plain view priority: superchunks already wanted keep their place against equally
         // close newcomers (residency must not reorder the cap, or loaded and missing ones would swap forever).
         const rank = (w: Want) => w.priority * (prev.has(w.coord) ? 0.8 : 1);
         near.sort((a, b) => rank(a) - rank(b));
-        near.length = this.maxDetail;
+        near.length = cap;
       }
       for (const w of near) {
         if (!this.residents.has(w.coord)) w.priority *= 0.5; // fill holes before refining
@@ -984,6 +1375,8 @@ export class WorldStream {
     } else {
       const radius = Math.min(this.maxRadius, this.viewDistance + height);
       const outer = radius * (1 + RADIUS_HYSTERESIS);
+      // No macro base here: under memory pressure the same ground is covered by coarser LODs sooner.
+      const lodRanges = this.scaled(this.lodRanges, this.rangeGovernor);
       this.index!.forEach(
         Math.floor((cx - outer) / SUPER_CHUNK), Math.floor((cx + outer) / SUPER_CHUNK),
         Math.floor((cz - outer) / SUPER_CHUNK), Math.floor((cz + outer) / SUPER_CHUNK),
@@ -993,7 +1386,7 @@ export class WorldStream {
           if (superChunkDistance(cx, cz, 0, scX, scZ) > (was ? outer : radius)) return;
           const resident = this.residents.get(coord);
           const d = superChunkDistance(eye[0], eye[2], height, scX, scZ);
-          const lod = pickLod(d, was?.lod ?? resident?.lod, this.lodRanges);
+          const lod = pickLod(d, was?.lod ?? resident?.lod, lodRanges);
           let priority = priorityOf(scX * SUPER_CHUNK, scZ * SUPER_CHUNK, SUPER_CHUNK, d);
           if (!resident) priority *= 0.5; // fill holes before refining
           wants.set(coord, { coord, scX, scZ, lod, priority });
@@ -1008,21 +1401,28 @@ export class WorldStream {
       if (!w || w.lod !== task.lod) this.cancel(task);
       else if (task.stage === 'fetch') this.client.setPriority(task.lod, task.scX, task.scZ, w.priority);
     }
-    replan(this.finished, wants);
+    this.finished.replan(wants);
     this.visible.clear();
+    let pinned = 0;
     for (const coord of wants.keys()) {
       const r = this.residents.get(coord);
       if (!r) continue;
       r.used = now;
+      pinned += r.bytes;
       this.visible.add(this.prefix + coord);
     }
+    this.pinnedDetail = pinned;
     this.queue.length = 0;
     for (const w of wants.values()) if (this.startable(w)) this.queue.push(w);
     this.queue.sort((a, b) => a.priority - b.priority);
     this.head = 0;
     this.evict();
     if (macro) this.planMacro(eye, cx, cz, height, priorityOf, now);
-    else if (this.macroResidents.size || this.macroTasks.size || this.macroWants.size) this.clearMacro();
+    else {
+      if (this.macroResidents.size || this.macroTasks.size || this.macroWants.size) this.clearMacro();
+      this.pinnedMacro = 0;
+    }
+    this.govern(now, macro);
     this.pump();
     this.pumpMacro();
   }
@@ -1056,9 +1456,8 @@ export class WorldStream {
     const outer = radius * (1 + RADIUS_HYSTERESIS);
     const prev = this.macroWants;
     const wants = new Map<string, MacroWant>();
-    const [lod1, lod2, lod3] = this.macroLodRanges.length >= 3
-      ? [this.macroLodRanges[0]!, this.macroLodRanges[1]!, this.macroLodRanges[2]!]
-      : [-1, this.macroLodRanges[0]!, this.macroLodRanges[1]!];
+    // Under memory pressure the fine rings shrink: the same ground is asked for at a coarser LOD.
+    const [lod1, lod2, lod3] = macroBands(this.scaled(this.macroLodRanges, this.macroGovernor));
     // Intersect with the directory first: a far-away focus (e.g. a marker at 1e300) must not spin forever.
     const mb = idx.bounds;
     const a0 = Math.max(mb.a0, Math.floor((cx - outer) / MACRO_GROUP)), a1 = Math.min(mb.a1, Math.floor((cx + outer) / MACRO_GROUP));
@@ -1086,10 +1485,7 @@ export class WorldStream {
         for (const t of kids) {
           const d8 = rectDistance(eye[0]!, eye[2]!, height, t.mx * MACRO_TILE, t.mz * MACRO_TILE, MACRO_TILE);
           const cur = prev.get(t.key)?.lod ?? this.macroResidents.get(t.key)?.lod;
-          const lod = lod1 >= 0
-            ? 1 + pickLod(d8, cur === undefined ? undefined : cur - 1, [lod1, lod2])
-            : 2 + pickLod(d8, cur === undefined ? undefined : cur - 2, [lod2]);
-          want(t.key, group, 8, t.mx, t.mz, lod, d8);
+          want(t.key, group, 8, t.mx, t.mz, macroFineLod(d8, cur, lod1, lod2), d8);
         }
       }
     }
@@ -1102,13 +1498,16 @@ export class WorldStream {
       const w = wants.get(task.key);
       if (!w || w.lod !== task.lod) this.cancelMacro(task);
     }
-    replan(this.macroFinished, wants);
+    this.macroFinished.replan(wants);
     this.macroQueue.length = 0;
     for (const w of wants.values()) if (this.startableMacro(w)) this.macroQueue.push(w);
     this.macroQueue.sort((a, b) => a.priority - b.priority);
     this.macroHead = 0;
     this.showMacro(now);
     this.evictMacro();
+    let pinned = 0;
+    for (const [k, r] of this.macroResidents) if (wants.has(k) || this.macroShown.has(k)) pinned += r.bytes;
+    this.pinnedMacro = pinned;
   }
 
   /**
@@ -1155,7 +1554,8 @@ export class WorldStream {
   private pumpMacro(): void {
     if (!this.ready() || !this.macroActive) return;
     while (this.macroTasks.size + this.macroOrphans < this.maxMacroTasks &&
-        this.macroFinished.size + this.macroTasks.size < this.maxMacroTasks * 2 && this.macroHead < this.macroQueue.length) {
+        this.macroFinished.size + this.macroTasks.size < this.maxMacroTasks * 2 &&
+        this.roomFor(this.macroFinished) && this.macroHead < this.macroQueue.length) {
       const w = this.macroQueue[this.macroHead++]!;
       if (this.macroWants.get(w.key) !== w || !this.startableMacro(w)) continue;
       const task: MacroTask = {
@@ -1219,7 +1619,7 @@ export class WorldStream {
           continue;
         }
         if (!this.currentMacro(task, data.snapshot)) return;
-        const ready = { task, mesh, snapshot: data.snapshot };
+        const ready = { task, mesh, snapshot: data.snapshot, bytes: meshBytes(mesh) };
         if (this.canUpload()) this.timedUpload(() => this.installMacro(ready));
         else this.macroFinished.set(task.key, ready);
         return;
@@ -1249,12 +1649,16 @@ export class WorldStream {
     this.dirty = true;
   }
 
-  private installMacro({ task, mesh, snapshot }: Ready<MacroTask>): void {
-    const bytes = meshBytes(mesh);
-    this.renderer.put(this.prefix + 'm' + task.key, mesh); // replaces the previous LOD of this tile in one step
+  private installMacro({ task, mesh, snapshot, bytes }: Ready<MacroTask>): void {
+    const key = this.prefix + 'm' + task.key;
+    this.renderer.put(key, mesh); // replaces the previous LOD of this tile in one step
     const prev = this.macroResidents.get(task.key);
     this.macroBytes += bytes - (prev?.bytes ?? 0);
-    this.macroResidents.set(task.key, { lod: task.lod, bytes, used: this.now, snapshot });
+    // A macro tile never straddles shards: 64 is a multiple of both spans.
+    const sx = shardOf(task.mx * task.span), sz = shardOf(task.mz * task.span);
+    if (!prev) this.topHeights.retain(sx, sz);
+    else if (prev.lod !== task.lod && this.visible.has(key)) this.retire(prev.bytes, true);
+    this.macroResidents.set(task.key, { lod: task.lod, bytes, used: this.now, snapshot, sx, sz });
     this.macroFailures.delete(task.key);
     if (mesh.scMaxY) {
       let raised = false;
@@ -1263,12 +1667,10 @@ export class WorldStream {
         for (let lx = 0; lx < span; lx++) {
           const y = mesh.scMaxY[lz * span + lx]!;
           if (y === -32768) continue;
-          const c = coordKey(baseX + lx, baseZ + lz);
-          const prevY = this.topHeights.get(c);
+          const prevY = this.topHeights.get(baseX + lx, baseZ + lz);
           if (prevY !== y) {
-            this.topHeights.set(c, y);
-            if (y > this.maxTopY) { this.maxTopY = y; raised = true; }
-            else if (prevY === undefined || y > prevY) raised = true;
+            this.topHeights.set(baseX + lx, baseZ + lz, y);
+            if (prevY === undefined || y > prevY) raised = true;
           }
         }
       }
@@ -1283,6 +1685,7 @@ export class WorldStream {
     if (!r) return;
     this.macroResidents.delete(key);
     this.macroBytes -= r.bytes;
+    this.topHeights.release(r.sx, r.sz);
     if (this.macroShown.delete(key)) this.visible.delete(this.prefix + 'm' + key);
     this.renderer.remove(this.prefix + 'm' + key);
   }
@@ -1323,6 +1726,15 @@ export class WorldStream {
       this.client.state === 'ready' && (snapshot === null || snapshot >= (since ?? this.base));
   }
 
+  /**
+   * Byte high-water mark of an upload queue (each layer owns half of `readyBudgetBytes`, so detail can never starve
+   * the hole-filling macro layer): no new fetch starts while the queued meshes are above it. An empty queue always
+   * has room, whatever the size of the next mesh.
+   */
+  private roomFor(queue: ReadyQueue<Task> | ReadyQueue<MacroTask>): boolean {
+    return queue.size === 0 || queue.bytes < this.readyBudget / 2;
+  }
+
   /** Something left to start for `w`: not fresh at its LOD, not running or awaiting upload, not backing off. */
   private startable(w: Want): boolean {
     const c = w.coord;
@@ -1333,7 +1745,8 @@ export class WorldStream {
   private pump(): void {
     if (!this.ready()) return;
     // Reserve a queue slot for every running task: finished meshes can never exceed 2 × maxTasks.
-    while (this.tasks.size + this.orphans < this.maxTasks && this.finished.size + this.tasks.size < this.maxTasks * 2 && this.head < this.queue.length) {
+    while (this.tasks.size + this.orphans < this.maxTasks && this.finished.size + this.tasks.size < this.maxTasks * 2 &&
+        this.roomFor(this.finished) && this.head < this.queue.length) {
       const w = this.queue[this.head++]!;
       if (this.wants.get(w.coord) !== w || !this.startable(w)) continue;
       const task: Task = {
@@ -1390,7 +1803,7 @@ export class WorldStream {
           continue;
         }
         if (!this.current(task, data)) return;
-        const ready = { task, mesh, snapshot: data.snapshot };
+        const ready = { task, mesh, snapshot: data.snapshot, bytes: meshBytes(mesh) };
         if (this.canUpload()) this.timedUpload(() => this.install(ready));
         else this.finished.set(task.coord, ready);
         return;
@@ -1423,9 +1836,9 @@ export class WorldStream {
     this.pump();
   }
 
-  private drain<T extends { gen: number; lod: number }>(finished: Map<string, Ready<T>>, wants: ReadonlyMap<string, { lod: number }>,
+  private drain<T extends { gen: number; lod: number }>(finished: ReadyQueue<T>, wants: ReadonlyMap<string, { lod: number }>,
     since: ReadonlyMap<string, number>, install: (r: Ready<T>) => void, fail: (task: T, err: Error) => void): void {
-    for (const [key, r] of finished) {
+    for (const [key, r] of finished.entries()) {
       if (!this.canUpload()) break;
       finished.delete(key);
       if (wants.get(key)?.lod !== r.task.lod || !this.live(r.task.gen, r.snapshot, since.get(key))) continue;
@@ -1438,19 +1851,18 @@ export class WorldStream {
     }
   }
 
-  private install({ task, mesh, snapshot }: Ready<Task>): void {
+  private install({ task, mesh, snapshot, bytes }: Ready<Task>): void {
     const key = this.prefix + task.coord;
-    const bytes = meshBytes(mesh);
     this.renderer.put(key, mesh); // replaces the previous LOD in one step
     const prev = this.residents.get(task.coord);
     this.bytes += bytes - (prev?.bytes ?? 0);
-    this.residents.set(task.coord, { lod: task.lod, bytes, used: this.now, snapshot });
+    const sx = shardOf(task.scX), sz = shardOf(task.scZ);
+    if (!prev) this.topHeights.retain(sx, sz);
+    else if (prev.lod !== task.lod && this.visible.has(key)) this.retire(prev.bytes, false);
+    this.residents.set(task.coord, { lod: task.lod, bytes, used: this.now, snapshot, sx, sz });
     if (Number.isFinite(mesh.maxY) && mesh.solid.quads + mesh.cutout.quads + mesh.translucent.quads > 0) {
-      const prevY = this.topHeights.get(task.coord);
-      if (prevY === undefined || mesh.maxY > prevY) {
-        this.topHeights.set(task.coord, mesh.maxY);
-        if (mesh.maxY > this.maxTopY) this.maxTopY = mesh.maxY;
-      }
+      const prevY = this.topHeights.get(task.scX, task.scZ);
+      if (prevY === undefined || mesh.maxY > prevY) this.topHeights.set(task.scX, task.scZ, mesh.maxY);
     }
     this.failures.delete(task.coord);
     if (this.wants.has(task.coord)) this.visible.add(key);
@@ -1462,6 +1874,7 @@ export class WorldStream {
     if (!r) return;
     this.residents.delete(coord);
     this.bytes -= r.bytes;
+    this.topHeights.release(r.sx, r.sz);
     const key = this.prefix + coord;
     this.visible.delete(key);
     this.renderer.remove(key);

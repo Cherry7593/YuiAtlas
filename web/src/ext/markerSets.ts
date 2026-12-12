@@ -143,6 +143,103 @@ export function parseMarkerSets(json: unknown, base: string): MarkerSet[] {
   return out;
 }
 
+/** Edges per segment of a `PathIndex` (a segment and the next share their end vertex). */
+export const PATH_SEGMENT_EDGES = 128;
+/** Stride levels of a segment: every 1st, 2nd, 4th … 128th vertex. */
+export const PATH_LEVELS = 8;
+
+/**
+ * Draw-time index of a long polyline or polygon ring, built once per marker:
+ *
+ * - `xyz`: the vertices as one flat array (a ring keeps `y = 0`; the caller supplies the height).
+ * - `boxes`: the bounding box of every run of `PATH_SEGMENT_EDGES` edges, so runs outside the view are skipped
+ *   without touching their vertices.
+ * - `errors`: per segment and stride level, how far (blocks) a skipped vertex can lie from the chain through
+ *   every 2^level-th vertex: a segment that is small on screen is drawn from a fraction of its vertices with a
+ *   known error bound.
+ */
+export interface PathIndex {
+  vertices: number;
+  /** Edges: `vertices - 1`, or `vertices` for a closed ring (edge `i` joins vertex `i` and `(i + 1) % vertices`). */
+  edges: number;
+  closed: boolean;
+  segments: number;
+  xyz: Float64Array;
+  /** `[minX, minY, minZ, maxX, maxY, maxZ]` per segment. */
+  boxes: Float64Array;
+  /** `PATH_LEVELS` values per segment, non-decreasing; level 0 is always 0. */
+  errors: Float32Array;
+}
+
+/** Squared distance from vertex `i` to the chord between vertices `a` and `b`. */
+function pointToChord(p: Float64Array, i: number, a: number, b: number): number {
+  const ax = p[3 * a]!, ay = p[3 * a + 1]!, az = p[3 * a + 2]!;
+  const dx = p[3 * b]! - ax, dy = p[3 * b + 1]! - ay, dz = p[3 * b + 2]! - az;
+  const px = p[3 * i]! - ax, py = p[3 * i + 1]! - ay, pz = p[3 * i + 2]! - az;
+  const len = dx * dx + dy * dy + dz * dz;
+  const t = len > 0 ? Math.max(0, Math.min(1, (px * dx + py * dy + pz * dz) / len)) : 0;
+  const ex = px - dx * t, ey = py - dy * t, ez = pz - dz * t;
+  return ex * ex + ey * ey + ez * ez;
+}
+
+/** Index of `vertices` points (`xyz`, three numbers each); `closed` adds the edge back to the first one. */
+export function buildPathIndex(xyz: Float64Array, vertices: number, closed: boolean): PathIndex {
+  const edges = closed ? vertices : vertices - 1;
+  const segments = Math.max(0, Math.ceil(edges / PATH_SEGMENT_EDGES));
+  const boxes = new Float64Array(segments * 6), errors = new Float32Array(segments * PATH_LEVELS);
+  for (let s = 0; s < segments; s++) {
+    const i0 = s * PATH_SEGMENT_EDGES, i1 = Math.min(edges, i0 + PATH_SEGMENT_EDGES), len = i1 - i0;
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    for (let i = i0; i <= i1; i++) {
+      const v = 3 * (i % vertices), x = xyz[v]!, y = xyz[v + 1]!, z = xyz[v + 2]!;
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (z < z0) z0 = z; if (z > z1) z1 = z;
+    }
+    boxes.set([x0, y0, z0, x1, y1, z1], s * 6);
+    let worst = 0;
+    for (let level = 1; level < PATH_LEVELS; level++) {
+      const stride = 1 << level;
+      // Strides at least as long as the segment all leave just its two end vertices: the same chord.
+      if (stride < len * 2) {
+        for (let j = 1; j < len; j++) {
+          if (j % stride === 0) continue;
+          const a = i0 + j - (j % stride), b = Math.min(i1, a + stride);
+          const d = pointToChord(xyz, (i0 + j) % vertices, a % vertices, b % vertices);
+          if (d > worst) worst = d;
+        }
+      }
+      errors[s * PATH_LEVELS + level] = Math.sqrt(worst);
+    }
+  }
+  return { vertices, edges, closed, segments, xyz, boxes, errors };
+}
+
+const pathIndexes = new WeakMap<VectorMarker, PathIndex>();
+
+/** The marker's path index, built on first use (markers are immutable; the index goes with the marker object). */
+export function pathIndexOf(m: VectorMarker): PathIndex {
+  let idx = pathIndexes.get(m);
+  if (idx) return idx;
+  if (m.type === 'line') {
+    const xyz = new Float64Array(m.points.length * 3);
+    for (let i = 0; i < m.points.length; i++) { const p = m.points[i]!; xyz[3 * i] = p[0]; xyz[3 * i + 1] = p[1]; xyz[3 * i + 2] = p[2]; }
+    idx = buildPathIndex(xyz, m.points.length, false);
+  } else {
+    const xyz = new Float64Array(m.polygon.length * 3);
+    for (let i = 0; i < m.polygon.length; i++) { const p = m.polygon[i]!; xyz[3 * i] = p[0]; xyz[3 * i + 2] = p[1]; }
+    idx = buildPathIndex(xyz, m.polygon.length, true);
+  }
+  pathIndexes.set(m, idx);
+  return idx;
+}
+
+/** `inRange` for a POI without allocating: squared distances, no closure (20,000 POIs are checked per camera move). */
+export function poiInRange(m: PoiMarker, ex: number, ey: number, ez: number): boolean {
+  const dx = m.x - ex, dy = m.y - ey, dz = m.z - ez, d2 = dx * dx + dy * dy + dz * dz;
+  return d2 >= m.minDistance * m.minDistance && d2 <= m.maxDistance * m.maxDistance;
+}
+
 /** Camera eye → marker distance: the point itself, or the nearest point of a line/shape bounding box. */
 export function markerDistance(m: MapMarker, eye: Vec3): number {
   if (m.type === 'poi') return Math.hypot(m.x - eye[0], m.y - eye[1], m.z - eye[2]);
