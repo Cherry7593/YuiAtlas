@@ -96,9 +96,6 @@ class MapPipelineTest {
             calls.incrementAndGet()
             when {
                 cx == 0 && cz == 0 -> CompletableFuture.completedFuture<ChunkData?>(chunk(0, 0, GOLD))
-                cx == 1 && cz == 0 -> CompletableFuture.failedFuture<ChunkData?>(IllegalStateException("capture failed"))
-                cx == 2 && cz == 0 -> throw IllegalStateException("capture threw")
-                cx == 3 && cz == 0 -> CompletableFuture<ChunkData?>() // never completes: times out
                 else -> CompletableFuture.completedFuture<ChunkData?>(null)
             }
         }
@@ -122,6 +119,56 @@ class MapPipelineTest {
         assertNotNull(wp.lastFlushAtMs)
     }
 
+    @Test fun `a shared capture failure or timeout defers every dependent key without stale disk fallback`() {
+        val w = world(inner8)
+        var attempt = 0
+        val stalled = CompletableFuture<ChunkData?>()
+        val p = pipeline(w) { _, cx, cz ->
+            if (cx != 3 || cz != 3) CompletableFuture.completedFuture(null)
+            else when (attempt) {
+                0 -> CompletableFuture.completedFuture(chunk(cx, cz, GOLD))
+                1 -> throw IllegalStateException("thrown")
+                2 -> CompletableFuture.failedFuture(IllegalStateException("failed"))
+                3 -> stalled
+                else -> CompletableFuture.completedFuture(null)
+            }
+        }
+        fun mark() { for (x in 0..1) for (z in 0..1) p.dirty(w.id, x, z) }
+        mark(); p.flushNow()
+        val before = Files.readAllBytes(root.resolve("world.vmap"))
+        updates.clear(); mark()
+        for (i in 1..3) {
+            attempt = i
+            p.flushNow()
+            assertEquals(4, p.queueSize)
+            assertTrue(updates.isEmpty())
+            assertTrue(before.contentEquals(Files.readAllBytes(root.resolve("world.vmap"))))
+        }
+        assertFalse(stalled.isDone, "the caller's future is never timed out by the pipeline")
+        assertEquals(12L, p.progress().worlds.single().liveFailures)
+        attempt = 4
+        p.flushNow()
+        assertEquals(0, p.queueSize)
+        assertTrue(updates.single().second.contains(0 to 0))
+    }
+
+    @Test fun `identical live capture protects against stale scans and only changed coordinates publish`() {
+        val w = world(inner8)
+        val seed = pipeline(w) { _, x, z -> CompletableFuture.completedFuture(if (x == 0 && z == 0) chunk(x, z, GOLD) else null) }
+        seed.dirty(w.id, 0, 0); seed.flushNow(); seed.close()
+        updates.clear()
+        val p = pipeline(w) { _, x, z -> CompletableFuture.completedFuture(if (x == 0 && z == 0) chunk(x, z, GOLD) else null) }
+        p.dirty(w.id, 0, 0); p.flushNow()
+        assertTrue(updates.isEmpty())
+        assertTrue(p.scan(w.id)); assertTrue(p.awaitScans(60_000))
+        assertEquals(1L, p.progress().worlds.single().scanSkippedLive)
+        assertTrue(blocks(assertNotNull(w.store.readSuperChunk(0, 0))).any { it.state == GOLD })
+        updates.clear()
+        writeFlat(region(), inner8, GOLD)
+        p.dirty(w.id, 1, 1); p.flushNow()
+        assertEquals(listOf(1 to 1), updates.single().second)
+    }
+
     @Test fun `scan keeps fresher live renders`() {
         val w = world(inner4)
         val p = pipeline(w) { _, cx, cz ->
@@ -142,6 +189,7 @@ class MapPipelineTest {
         val w = world(inner4)
         val p = pipeline(w, ratio = 0.3)
         repeat(4) {
+            writeFlat(region(), inner4, if (it % 2 == 0) STONE else GOLD)
             p.dirty("world", 0, 0)
             p.flushNow()
         }
@@ -244,6 +292,7 @@ class MapPipelineTest {
         assertTrue(p.scan("world"))
         assertTrue(p.awaitScans(60_000))
         val before = p.progress().worlds.single().compactions
+        writeFlat(region(), chunks, GOLD)
         updates.clear()
         assertTrue(p.scan("world"))
         assertTrue(p.awaitScans(60_000))
@@ -255,13 +304,16 @@ class MapPipelineTest {
         assertTrue(warnings.isEmpty(), warnings.joinToString())
     }
 
-    @Test fun `live flush works in small batches`() {
+    @Test fun `two by two live batch captures exactly 100 distinct chunks instead of 144`() {
         val w = world(inner8)
-        val p = pipeline(w)
+        val calls = ArrayList<Pair<Int, Int>>()
+        val p = pipeline(w) { _, x, z -> calls += x to z; CompletableFuture.completedFuture(null) }
         for (x in 0..1) for (z in 0..1) p.dirty("world", x, z)
         p.flushNow()
         assertEquals(0, p.queueSize)
-        assertEquals(1, updates.size.coerceAtLeast(1))
+        assertEquals(100, calls.size)
+        assertEquals(100, calls.toSet().size)
+        assertEquals(1, updates.size)
         assertEquals(setOf(0 to 0, 1 to 0, 0 to 1, 1 to 1), updates.flatMap { it.second }.toSet())
     }
 
@@ -389,6 +441,7 @@ class MapPipelineTest {
         // The store is replaced by a much smaller one: the live size measured above no longer applies.
         Files.delete(root.resolve("world.vmap"))
         repeat(2) {
+            if (it == 1) writeFlat(region(), inner16, GOLD)
             p.dirty("world", 0, 0)
             p.flushNow()
         }
@@ -418,7 +471,12 @@ class MapPipelineTest {
         updates.clear()
         for ((x, z) in coords) p.dirty("world", x, z)
         p.flushNow()
-        assertEquals(1, updates.size, "second multi-batch flush still emits one update")
+        assertTrue(updates.isEmpty())
+        assertEquals(gen1, w.store.read { it.readHeader().generation })
+        writeFlat(region(), inner12, GOLD)
+        for ((x, z) in coords) p.dirty("world", x, z)
+        p.flushNow()
+        assertEquals(1, updates.size, "a changed multi-batch flush still emits one update")
         assertEquals(gen1 + 1L, w.store.read { it.readHeader().generation }, "only one generation bump per flush")
     }
 
@@ -426,6 +484,7 @@ class MapPipelineTest {
         val w = world(inner4)
         val p = pipeline(w, ratio = 0.05, compactCooldownMillis = 60_000L)
         repeat(4) {
+            writeFlat(region(), inner4, if (it % 2 == 0) STONE else GOLD)
             p.dirty("world", 0, 0)
             p.flushNow()
         }
@@ -440,10 +499,12 @@ class MapPipelineTest {
             captureTimeoutMillis = 300, liveProtectMillis = 0, compactCooldownMillis = 60_000L,
         ).also { pipelines += it }
         repeat(2) {
+            if (it == 1) writeFlat(region("w2"), inner4, GOLD)
             p2.dirty("w2", 0, 0)
             p2.flushNow()
         }
         assertEquals(1L, p2.progress().worlds.single().compactions, "first live auto-compact")
+        writeFlat(region("w2"), inner4, STONE)
         assertTrue(p2.scan("w2"))
         assertTrue(p2.awaitScans(60_000))
         assertEquals(2L, p2.progress().worlds.single().compactions, "scan end bypasses live cooldown")

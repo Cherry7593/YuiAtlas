@@ -44,7 +44,7 @@ class PaperWorldSet(
          * disabled); each store is a shard directory `<data>/maps/<id>` (a legacy `<id>.vmap` is migrated automatically). Performs file-system IO, so call it
          * off the server threads.
          */
-        fun build(infos: List<PaperWorldInfo>, config: AtlasConfig, data: Path, warn: (String) -> Unit): PaperWorldSet {
+        fun build(infos: List<PaperWorldInfo>, config: AtlasConfig, data: Path, warn: (String) -> Unit, token: GenerationToken? = null): PaperWorldSet {
             val ids = AtlasPaths.uniqueIds(infos.map { it.name })
             Files.createDirectories(AtlasPaths.mapsDir(data))
             val worlds = LinkedHashMap<String, AtlasWorld>()
@@ -56,7 +56,8 @@ class PaperWorldSet(
                 val id = ids.getValue(info.name)
                 if (id != AtlasPaths.worldId(info.name)) warn("世界 ${info.name} 的地图编号与其他世界冲突，已改用 $id")
                 val dimension = settings.dimension ?: dimensionOf(info.environment)
-                val store = ShardedVmapStore(AtlasPaths.shardDir(data, id), dimension)
+                token?.check("opening $id")
+                val store = ShardedVmapStore(AtlasPaths.shardDir(data, id), dimension) { token?.check("opening shards of $id") }
                 worlds[id] = AtlasWorld(
                     id = id,
                     displayName = settings.displayName ?: info.name,

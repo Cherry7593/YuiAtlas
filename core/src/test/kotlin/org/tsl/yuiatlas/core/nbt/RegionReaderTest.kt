@@ -213,6 +213,47 @@ class RegionReaderTest {
     }
 
     @Test
+    fun `readSelected uses one open and one location table read and isolates bad slots`() {
+        val file = McaTestWriter.write(temp, 0, 0, mapOf(
+            (0 to 0) to McaTestWriter.Chunk(simpleChunk(0, 0, "minecraft:stone"), RegionReader.ZLIB),
+            (1 to 0) to McaTestWriter.Raw(5000, 1), // beyond file end
+            (2 to 0) to McaTestWriter.Chunk(simpleChunk(5, 5, "minecraft:dirt"), RegionReader.ZLIB), // slot mismatch
+            (3 to 0) to McaTestWriter.Chunk(simpleChunk(3, 0, "minecraft:sand"), RegionReader.ZLIB),
+        ))
+        val reader = RegionReader(file)
+        val r = reader.readSelected(listOf(0 to 0, 1 to 0, 2 to 0, 4 to 0, 3 to 0, 0 to 0))
+        assertNull(r.headerProblem)
+        assertEquals(setOf(0 to 0, 2 to 0, 3 to 0), r.chunks.keys)
+        assertEquals(2, r.chunks.getValue(2 to 0).x, "slot position wins over NBT position")
+        assertEquals(setOf(1 to 0), r.failures.keys)
+        assertTrue("beyond file end" in r.failures.getValue(1 to 0))
+        assertEquals(1, reader.openCount)
+        assertEquals(1, reader.locationTableReads)
+        assertTrue(reader.errors.any { "mismatches file slot" in it })
+    }
+
+    @Test
+    fun `readSelected reports truncated header and tolerates empty files and empty selection`() {
+        val short = temp.resolve("r.0.0.mca")
+        Files.write(short, ByteArray(100))
+        val reader = RegionReader(short)
+        val r = reader.readSelected(listOf(0 to 0, 1 to 1))
+        assertTrue(r.chunks.isEmpty() && r.failures.isEmpty())
+        assertTrue("shorter than header" in r.headerProblem!!)
+
+        val empty = temp.resolve("r.1.0.mca")
+        Files.write(empty, ByteArray(0))
+        val e = RegionReader(empty).readSelected(listOf(0 to 0))
+        assertNull(e.headerProblem)
+        assertTrue(e.chunks.isEmpty())
+
+        val none = RegionReader(short)
+        none.readSelected(emptyList())
+        assertEquals(0, none.openCount)
+        assertFailsWith<IllegalArgumentException> { none.readSelected(listOf(32 to 0)) }
+    }
+
+    @Test
     fun `invalid storage lengths fall back to the first palette entry`() {
         val palette = NbtList.ofStrings(listOf("minecraft:stone", "minecraft:dirt", "minecraft:sand"))
         val badLength = ChunkNbtParser.parse(chunk(0, 0, listOf(section(0, palette, LongArray(3) { -1L }))), 0, 0)

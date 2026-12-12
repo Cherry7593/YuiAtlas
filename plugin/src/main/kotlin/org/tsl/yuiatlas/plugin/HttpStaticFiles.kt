@@ -6,6 +6,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 静态资源：仅暴露 `GET /`（web/index.html）与 `GET /assets/{name}`（web/assets/…），其余路径一律 NotFound。
@@ -15,19 +16,47 @@ import java.nio.file.StandardOpenOption
  *
  * 校验器：内置资源用内容摘要强 ETag；覆盖目录文件不提供校验器（mtime+长度无法保证字节相同），
  * 由调用方按 `no-store` 经 [Content.openChannel] 打开的句柄流式输出。
+ *
+ * 缓存：只缓存 Jar（classpath）内置资源，且仅限本实例（随服务器实例创建与 [close]），绝不使用全局/静态缓存；
+ * 插件热重载换了新类加载器就是新实例。每条保存原文、可选 gzip 副本与各自独立的强 ETag，
+ * 按估算字节 ≤ [cacheBudget]、条目 ≤ [cacheEntries] LRU 淘汰；单项超预算只读不缓存。未找到的路径不缓存。
+ * 覆盖目录文件永不进缓存，每次请求都重新解析并读取（热改立即生效）。
  */
 internal class HttpStaticFiles(
     overrideRoot: Path?,
     private val loader: ClassLoader = HttpStaticFiles::class.java.classLoader,
-) {
+    cacheBudget: Long = DEFAULT_CACHE_BUDGET,
+    cacheEntries: Int = DEFAULT_CACHE_ENTRIES,
+) : AutoCloseable {
     private val root: Path? = overrideRoot?.toAbsolutePath()?.normalize()
+    private val cache = HttpCache(cacheBudget, cacheEntries)
+    private val loads = AtomicLong()
+
+    /** 从 classpath 实际读取内置资源的次数（测试与诊断：缓存命中与 304 不应增加） */
+    val classpathLoads: Long get() = loads.get()
+
+    /** 当前缓存的内置资源条目数与估算字节 */
+    val cachedEntries: Int get() = cache.size
+    val cachedBytes: Long get() = cache.weight
+
+    /**
+     * 一份内置资源的不可变表示：原文 [bytes] 与强 ETag [etag]；可压缩类型且 gzip 确实更小时
+     * 另有 [gzip] 副本与独立强 ETag [gzipEtag]（不同字节不共用校验器）。
+     */
+    class Asset(val bytes: ByteArray, val gzip: ByteArray?) {
+        private val digest = HttpEncoding.digestTag(bytes)
+        val etag: String = "\"" + digest + "\""
+        val gzipEtag: String? = gzip?.let { "\"" + HttpEncoding.digestTag(it) + "\"" }
+        val weight: Long get() = bytes.size.toLong() + (gzip?.size ?: 0) + 256L
+    }
 
     /**
      * 已解析的静态内容：[name] 用于推断 Content-Type。
-     * 内置资源 [bytes] 非空，[etag] 为其内容摘要强 ETag（含引号）；覆盖文件 [path] 非空且 [etag] 为 null。
+     * 内置资源 [asset] 非空（[bytes]/[etag] 为其原文与强 ETag）；覆盖文件 [path] 非空且 [etag] 为 null。
      */
-    class Content(val name: String, val bytes: ByteArray?, val path: Path?) {
-        val etag: String? = bytes?.let { "\"" + HttpEncoding.digestTag(it) + "\"" }
+    class Content(val name: String, val asset: Asset?, val path: Path?) {
+        val bytes: ByteArray? get() = asset?.bytes
+        val etag: String? get() = asset?.etag
 
         /** 以只读且不跟随末级符号链接的方式打开覆盖文件；调用方负责关闭 */
         fun openChannel(): FileChannel =
@@ -46,7 +75,25 @@ internal class HttpStaticFiles(
             if (rel != listOf("index.html")) return null
         }
         fromOverride(rel)?.let { return Content(rel.last(), null, it) }
-        return fromClasspath(rel)?.let { Content(rel.last(), it, null) }
+        return classpathAsset(rel)?.let { Content(rel.last(), it, null) }
+    }
+
+    /** 释放缓存并进入终态：之后仍可解析，但不再缓存（含关闭时正在读取的资源） */
+    override fun close() = cache.clear()
+
+    private class Missing : RuntimeException(null, null, false, false)
+
+    /** 实例级缓存命中时不碰 classpath；未命中按路径单飞读取一次（并发未命中只读一遍） */
+    private fun classpathAsset(rel: List<String>): Asset? {
+        val key = rel.joinToString("/")
+        return try {
+            cache.getOrBuild(key, JAR_TAG, Asset::weight) {
+                val bytes = fromClasspath(rel) ?: throw Missing()
+                Asset(bytes, gzipCopy(rel.last(), bytes))
+            }
+        } catch (_: Missing) {
+            null
+        }
     }
 
     private fun fromOverride(rel: List<String>): Path? {
@@ -74,6 +121,7 @@ internal class HttpStaticFiles(
             // A hot-reloaded jar must not stay open in the JVM-wide JarFileFactory cache.
             val conn = url.openConnection()
             conn.useCaches = false
+            loads.incrementAndGet()
             conn.getInputStream().use { it.readAllBytes() }
         } catch (_: IOException) {
             null
@@ -87,6 +135,22 @@ internal class HttpStaticFiles(
             seg.none { it == '/' || it == '\\' || it == ':' || it == '\u0000' || Character.isISOControl(it) }
 
     companion object {
+        /** 内置资源缓存默认估算上限（原文 + gzip）与条目上限 */
+        const val DEFAULT_CACHE_BUDGET = 16L * 1024 * 1024
+        const val DEFAULT_CACHE_ENTRIES = 256
+        /** 小于该字节数的资源不值得压缩 */
+        const val MIN_GZIP_BYTES = 256
+        private const val JAR_TAG = "jar"
+        private val COMPRESSIBLE = setOf("html", "htm", "js", "mjs", "css", "json", "map", "txt", "svg", "wasm", "wgsl", "glsl")
+
+        /** 可压缩类型且足够大时生成 gzip 副本；压后不更小则不提供 */
+        internal fun gzipCopy(fileName: String, bytes: ByteArray): ByteArray? {
+            if (bytes.size < MIN_GZIP_BYTES) return null
+            val dot = fileName.lastIndexOf('.')
+            if (dot < 0 || fileName.substring(dot + 1).lowercase() !in COMPRESSIBLE) return null
+            return HttpEncoding.gzip(bytes).takeIf { it.size < bytes.size }
+        }
+
         private val TYPES = mapOf(
             "html" to "text/html; charset=utf-8",
             "htm" to "text/html; charset=utf-8",

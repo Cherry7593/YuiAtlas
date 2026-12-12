@@ -38,12 +38,49 @@ interface VmapWriter {
     fun compact()
 }
 
+/**
+ * What one incremental write actually did (see [WorldMapStore.putAllChanges]). Coordinates are super-chunk (scX, scZ).
+ * A super-chunk given more than once in one batch is reported once: in [changed] if any of its occurrences wrote a frame.
+ */
+class VmapWriteResult(
+    /** Super-chunks with at least one LOD frame (re)written, new super-chunks included. */
+    val changed: Set<Pair<Int, Int>>,
+    /** Super-chunks whose five decompressed payloads all equal the stored ones: nothing was written for them. */
+    val unchanged: Set<Pair<Int, Int>>,
+    /**
+     * True when this call made a new generation visible (frames, palette growth, or a sharded world publish).
+     * False: no file was touched and the published etag(s) stay the same.
+     */
+    val published: Boolean,
+) {
+    override fun toString() = "VmapWriteResult(changed=$changed, unchanged=$unchanged, published=$published)"
+}
+
 /** A per-world map store: legacy single-file [VmapStore] or [ShardedVmapStore]. */
 interface WorldMapStore : VmapWriter {
     val dimension: Dimension
     override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long) { putAll(chunks, updatedAtSec, emptyList()) }
-    /** Keep source states from scanned sections, including buried states omitted from LOD0. */
+    /**
+     * Keep source states from scanned sections, including buried states omitted from LOD0. Same write as
+     * [putAllChanges] (incremental for [VmapStore] / [ShardedVmapStore]), result discarded.
+     */
     fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>)
+
+    /**
+     * Like [putAll], but reports which super-chunks actually changed. The built-in stores compare each LOD's
+     * decompressed payload with the stored one: unchanged frames keep their entry (offset, CRC, updatedAtSec), a
+     * super-chunk without any changed frame is not recompressed, and a batch without changes (and without palette
+     * growth) commits and publishes nothing. Failures propagate exactly like [putAll]. This default (for wrappers)
+     * delegates to [putAll] and conservatively reports every given super-chunk as changed and published.
+     */
+    fun putAllChanges(
+        chunks: Iterable<SuperChunkData>, updatedAtSec: Long = Instant.now().epochSecond,
+        sourceStates: Iterable<String> = emptyList(),
+    ): VmapWriteResult {
+        val list = chunks.toList()
+        putAll(list, updatedAtSec, sourceStates)
+        return VmapWriteResult(list.mapTo(LinkedHashSet()) { it.scX to it.scZ }, emptySet(), true)
+    }
     fun readSuperChunk(x: Int, z: Int): SuperChunkData?
     /** One consistent VMAP representation; usable only inside [action]. */
     fun <T> snapshot(action: (VmapSnapshot) -> T): T
@@ -100,45 +137,83 @@ class VmapStore private constructor(
     }
     override fun readSuperChunk(x: Int, z: Int): SuperChunkData? = read { it.readSuperChunk(x, z) }
 
-    override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>): Unit =
-        writeChunks(chunks, updatedAtSec, frozen = false) { old -> (old ?: Palette()).also { p -> sourceStates.forEach { p.states.id(it) } } }
+    override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>) {
+        putAllChanges(chunks, updatedAtSec, sourceStates)
+    }
 
     /**
-     * Like [putAll], but IDs come from [seed], a prefix of one append-only global palette. The file keeps the longer of
-     * its own palette and [seed] per table (each must be a prefix of the other), so a racing writer holding an older
-     * seed never rolls IDs back. Names missing from the result are rejected, never appended locally.
+     * Incremental write (see [WorldMapStore.putAllChanges]). New super-chunks and changed LOD frames are appended with
+     * [updatedAtSec]; unchanged frames keep their entries. Commits only when a frame was appended or [sourceStates] /
+     * new names grew the palette. A missing file is written whole (no comparison), exactly as before.
      */
-    internal fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, seed: VmapPalette): Unit =
+    override fun putAllChanges(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>): VmapWriteResult =
+        writeChunks(chunks, updatedAtSec, frozen = false) { old -> (old ?: Palette()).also { p -> sourceStates.forEach { p.states.id(it) } } }.result
+
+    /**
+     * Like [putAllChanges], but IDs come from [seed], a prefix of one append-only global palette. The file keeps the
+     * longer of its own palette and [seed] per table (each must be a prefix of the other), so a racing writer holding an
+     * older seed never rolls IDs back. Names missing from the result are rejected, never appended locally. Without a
+     * changed frame nothing is committed, even when [seed] is longer than the file's palette (the global palette lives
+     * elsewhere; the shard palette only has to cover its own frames).
+     */
+    internal fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, seed: VmapPalette): VmapCommit =
         writeChunks(chunks, updatedAtSec, frozen = true) { old ->
             (old ?: Palette()).also { p -> extend(p.states, seed.blockStates); extend(p.biomes, seed.biomes) }
         }
 
     private fun writeChunks(
         chunks: Iterable<SuperChunkData>, updatedAtSec: Long, frozen: Boolean, paletteOf: (Palette?) -> Palette,
-    ): Unit = lock.write {
+    ): VmapCommit = lock.write {
         check(lock.writeHoldCount == 1) { "Nested VMAP write" }
-        fun commit(ch: FileChannel, old: VmapReader?) {
+        fun commit(ch: FileChannel, old: VmapReader?): VmapCommit {
+            // Sizes before paletteOf, which extends the reader's palette object in place.
+            val oldStates = old?.palette?.states?.strings?.size; val oldBiomes = old?.palette?.biomes?.strings?.size
             val palette = paletteOf(old?.palette)
             val states = palette.states.strings.size; val biomes = palette.biomes.strings.size
             val entries = old?.readDirectory().orEmpty().associateByTo(sortedMapOf()) { it.key }
             ch.position(maxOf(ch.size(), VMAP_HEADER_SIZE.toLong()))
+            val changed = LinkedHashSet<Pair<Int, Int>>(); val unchanged = LinkedHashSet<Pair<Int, Int>>()
             for (chunk in chunks) {
                 require(chunk.lods.size == 4) { "Expected four LOD grids" }
+                var wrote = false
                 for (lod in 0..4) {
                     val key = VmapKey(lod, chunk.scX, chunk.scZ)
                     val raw = if (lod == 0) Payload.sections(chunk.sections, palette) else Payload.grid(lod, chunk.lods[lod-1], palette)
+                    // A brand-new file keeps the original non-incremental write; otherwise compare decompressed payloads
+                    // (IDs are stable: the palette only ever appends), so a frame compressed differently still matches.
+                    val prev = if (old != null) entries[key] else null
+                    if (prev != null && sameRaw(ch, prev, raw)) continue
                     val bytes = pack(raw)
                     entries[key] = VmapEntry(key, ch.position(), bytes.size, raw.size, crc(bytes), updatedAtSec)
                     ch.append(bytes)
+                    wrote = true
                 }
+                if (wrote) changed += chunk.scX to chunk.scZ else unchanged += chunk.scX to chunk.scZ
             }
             if (frozen) require(palette.states.strings.size == states && palette.biomes.strings.size == biomes) {
                 "Name missing from the supplied global palette"
             }
-            publish(ch, entries.values, palette, next(old))
+            val grew = states != oldStates || biomes != oldBiomes
+            val publishing = old == null || changed.isNotEmpty() || (!frozen && grew)
+            val generation = if (publishing) next(old).also { publish(ch, entries.values, palette, it) } else old.readHeader().generation
+            unchanged.removeAll(changed)
+            val frames = entries.values.sumOf { it.compressedSize.toLong() }
+            return VmapCommit(VmapWriteResult(changed, unchanged, publishing), generation, frames)
         }
         if (Files.notExists(path)) replace { commit(it, null) }
         else FileChannel.open(path, READ, WRITE).use { commit(it, checkedReader(it)) }
+    }
+
+    /**
+     * True if [e]'s stored frame decompresses to exactly [raw]. Reads through the write channel, so entries appended
+     * earlier in the same batch are compared too. A damaged frame (CRC, Zstd) counts as changed and gets rewritten.
+     */
+    private fun sameRaw(ch: FileChannel, e: VmapEntry, raw: ByteArray): Boolean {
+        if (e.uncompressedSize != raw.size) return false
+        return try {
+            val stored = ch.readAt(e.dataOffset, e.compressedSize)
+            crc(stored) == e.crc32 && unpack(stored, e.uncompressedSize).contentEquals(raw)
+        } catch (_: IllegalArgumentException) { false }
     }
 
     override fun compact() = lock.write {
@@ -173,15 +248,22 @@ class VmapStore private constructor(
         }
         ch.position((generation % 2) * SLOT); ch.append(header.encode()); ch.force(true)
     }
-    private fun replace(write: (FileChannel) -> Unit) {
+    private fun <T> replace(write: (FileChannel) -> T): T {
         val tmp = Files.createTempFile(path.parent, ".vmap-", ".tmp")
         try {
-            FileChannel.open(tmp, WRITE).use(write)
+            val result = FileChannel.open(tmp, WRITE).use(write)
             Files.move(tmp, path, ATOMIC_MOVE, REPLACE_EXISTING)
             fileEpoch++
             syncVmapDirectory(path.parent)
+            return result
         } finally { Files.deleteIfExists(tmp) }
     }
+
+    /**
+     * One finished [writeChunks] call: [generation] is the file's current header generation (new when published),
+     * [liveFrameBytes] the sum of compressedSize over that generation's directory.
+     */
+    internal class VmapCommit(val result: VmapWriteResult, val generation: Long, val liveFrameBytes: Long)
 
     internal companion object {
         private val locks = Array(64) { ReentrantReadWriteLock() }

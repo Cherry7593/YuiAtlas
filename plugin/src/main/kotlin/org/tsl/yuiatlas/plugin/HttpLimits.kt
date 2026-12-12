@@ -29,7 +29,7 @@ data class HttpLimits(
     val wsMaxInboundPayload: Int = 4 * 1024,
     val wsPingIntervalMillis: Long = 30_000,
     val wsIdleTimeoutMillis: Long = 75_000,
-    /** close() 与 WebSocket 关闭握手的宽限时长 */
+    /** close() 等在途 HTTP 请求写完（有界 drain）与 WebSocket 关闭握手的宽限时长 */
     val closeGraceMillis: Long = 1_000,
     val backlog: Int = 128,
 ) {

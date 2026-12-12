@@ -24,6 +24,8 @@ internal class WebSocketSession(
     private val conn: HttpConnection,
     private val limits: HttpLimits,
     private val onSlowClient: (WebSocketSession) -> Unit = {},
+    /** 存活写线程计数（服务器级，关闭时有界等待归零）；启动前 +1，写线程退出时 -1 */
+    private val writerCount: AtomicInteger = AtomicInteger(),
 ) {
     private val queue = LinkedBlockingDeque<ByteArray>()
     private val queuedFrames = AtomicInteger()
@@ -87,10 +89,24 @@ internal class WebSocketSession(
     }
 
     fun startWriter() {
-        writer = Thread.ofVirtual().name("YuiAtlas-ws-writer").start { runWriter() }
+        writerCount.incrementAndGet()
+        try {
+            writer = Thread.ofVirtual().name("YuiAtlas-ws-writer").start { runWriter() }
+        } catch (t: Throwable) {
+            writerCount.decrementAndGet()
+            throw t
+        }
     }
 
     private fun runWriter() {
+        try {
+            writeLoop()
+        } finally {
+            writerCount.decrementAndGet()
+        }
+    }
+
+    private fun writeLoop() {
         val out = conn.output
         try {
             while (true) {

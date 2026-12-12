@@ -15,19 +15,18 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
-import java.nio.ByteOrder.LITTLE_ENDIAN
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
-import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -69,12 +68,24 @@ class AtlasHttpServer(
     private val state = AtomicInteger(NEW)
     private val workers = Thread.ofVirtual().name("YuiAtlas-http-", 0).factory()
 
+    /** 正在处理的 HTTP 请求数（已收到请求首字节、响应未结束；升级为 WebSocket 后不再计入） */
+    private val activeRequests = AtomicInteger()
+
+    /** 存活的连接工作线程数（含 WebSocket 读线程）；启动前 +1，[serve] 退出时 -1 */
+    private val liveWorkers = AtomicInteger()
+
+    /** 存活的 WebSocket 写线程数 */
+    private val wsWriters = AtomicInteger()
+
     /** 串行化 [start] 与 [close]：二者互斥，close 不会与半启动状态交错 */
     private val lifecycle = Any()
 
     @Volatile
     private var server: ServerSocket? = null
+    @Volatile
     private var acceptor: Thread? = null
+
+    @Volatile
     private var reaper: ScheduledExecutorService? = null
 
     /** 实际监听端口；port=0 时为系统分配值。未启动或绑定失败时为 -1 */
@@ -82,6 +93,21 @@ class AtlasHttpServer(
 
     /** 当前已握手且未结束的 WebSocket 数 */
     val wsCount: Int get() = sessions.size
+
+    /** 正在处理的 HTTP 请求数（不含已升级的 WebSocket 会话） */
+    internal val activeRequestCount: Int get() = activeRequests.get()
+
+    /** 存活的连接工作线程数 */
+    internal val workerCount: Int get() = liveWorkers.get()
+
+    /** 存活的 WebSocket 写线程数 */
+    internal val wsWriterCount: Int get() = wsWriters.get()
+
+    /** 写停滞巡检线程是否仍在运行 */
+    internal val reaperRunning: Boolean get() = reaper?.isTerminated == false
+
+    /** 内置静态资源从 classpath 实际读取的次数（实例级缓存命中与 304 不增加） */
+    internal val staticLoads: Long get() = statics.classpathLoads
 
     /**
      * 绑定并开始接收连接。bind 为空串或 "0.0.0.0" 时监听全部地址。
@@ -127,32 +153,49 @@ class AtlasHttpServer(
     }
 
     /**
-     * 停止监听，向 WebSocket 发 1001 关闭帧并等待至多 closeGraceMillis，随后强制断开全部连接。
-     * 幂等，可在任意线程调用；与 [start] 互斥执行，未启动时调用会使实例永久关闭。
+     * 有界 drain 关闭，幂等，可在任意线程调用；与 [start] 互斥执行，未启动时调用会使实例永久关闭。
+     * 1. 停止监听；向 WebSocket 发 1001 关闭帧；空闲（未在处理请求）的 keep-alive 连接立即断开。
+     * 2. 至多 closeGraceMillis 等在途 HTTP 请求写完（响应带 `Connection: close`）与 WebSocket 关闭握手结束；
+     *    期间巡检线程照常断开写停滞的连接。
+     * 3. 强制断开剩余连接、停巡检、以终态清空全部缓存（之后完成的构建不再回填），
+     *    再至多 max(closeGraceMillis, 100ms) 等连接线程、WebSocket 写线程、巡检与 accept 线程退出。
+     * 总耗时上界约 `closeGraceMillis + max(closeGraceMillis, 100ms)`；卡在业务回调里的线程不阻塞关闭。
      */
     override fun close() {
         synchronized(lifecycle) {
             val prev = state.getAndSet(CLOSED)
             if (prev != RUNNING) return
+            val tail = maxOf(limits.closeGraceMillis, 100L)
             try {
                 runCatching { server?.close() }
                 for (s in sessions) s.close(1001, "server shutting down")
-                val deadline = System.nanoTime() + limits.closeGraceMillis * 1_000_000
-                try {
-                    while (sessions.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                }
+                for (c in connections) if (!c.busy) c.abort()
+                awaitUntil(limits.closeGraceMillis) { activeRequests.get() == 0 && sessions.isEmpty() }
             } finally {
                 for (c in connections) c.abort()
                 reaper?.shutdownNow()
                 derived.clear()
-                try {
-                    acceptor?.join(Duration.ofMillis(maxOf(limits.closeGraceMillis, 100L)))
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
+                macroCache.clear()
+                statics.close()
+                awaitUntil(tail) {
+                    acceptor?.isAlive != true && !reaperRunning && liveWorkers.get() == 0 && wsWriters.get() == 0
                 }
             }
+        }
+    }
+
+    /** 轮询等待 [done] 至多 [millis]；中断时保留中断标志并立即返回 */
+    private fun awaitUntil(millis: Long, done: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + millis * 1_000_000
+        try {
+            while (!done()) {
+                if (System.nanoTime() - deadline >= 0) return false
+                Thread.sleep(5)
+            }
+            return true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return done()
         }
     }
 
@@ -189,9 +232,11 @@ class AtlasHttpServer(
                 release(conn)
                 break
             }
+            liveWorkers.incrementAndGet()
             try {
                 workers.newThread { serve(conn) }.start()
             } catch (t: Throwable) {
+                liveWorkers.decrementAndGet()
                 release(conn)
                 logger.log(Level.WARNING, "YuiAtlas HTTP worker start failed", t)
             }
@@ -228,30 +273,38 @@ class AtlasHttpServer(
             var served = 0
             while (state.get() == RUNNING) {
                 val idle = if (served == 0) limits.headerTimeoutMillis else limits.keepAliveTimeoutMillis
-                if (!conn.input.awaitByte(idle)) break
-                val deadline = System.nanoTime() + limits.headerTimeoutMillis * 1_000_000
-                val req = try {
-                    HttpRequest.parse(conn.input, limits, deadline) ?: break
-                } catch (e: HttpException) {
-                    val ex = Exchange(conn, null, keepAlive = false)
-                    sendError(ex, e.status)
-                    break
+                if (!conn.input.awaitByte(idle) || state.get() != RUNNING) break
+                // 从收到请求首字节起计入活动请求：关闭时只断开空闲连接，忙的等有界 drain
+                val active = ActiveRequest(activeRequests)
+                conn.busy = true
+                try {
+                    val deadline = System.nanoTime() + limits.headerTimeoutMillis * 1_000_000
+                    val req = try {
+                        HttpRequest.parse(conn.input, limits, deadline) ?: break
+                    } catch (e: HttpException) {
+                        val ex = Exchange(conn, null, keepAlive = false, active = active)
+                        sendError(ex, e.status)
+                        break
+                    }
+                    served++
+                    val keep = req.keepAlive && served < limits.maxRequestsPerConnection
+                    val ex = Exchange(conn, req, keep, active = active)
+                    val upgraded = try {
+                        dispatch(ex)
+                    } catch (e: IOException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        logger.log(Level.WARNING, "YuiAtlas HTTP handler failed for ${req.method} ${req.rawPath}", t)
+                        if (ex.committed) break
+                        ex.keepAlive = false
+                        sendError(ex, 500)
+                        false
+                    }
+                    if (upgraded || !ex.keepAlive || state.get() != RUNNING) break
+                } finally {
+                    active.release()
+                    conn.busy = false
                 }
-                served++
-                val keep = req.keepAlive && served < limits.maxRequestsPerConnection
-                val ex = Exchange(conn, req, keep)
-                val upgraded = try {
-                    dispatch(ex)
-                } catch (e: IOException) {
-                    throw e
-                } catch (t: Throwable) {
-                    logger.log(Level.WARNING, "YuiAtlas HTTP handler failed for ${req.method} ${req.rawPath}", t)
-                    if (ex.committed) break
-                    ex.keepAlive = false
-                    sendError(ex, 500)
-                    false
-                }
-                if (upgraded || !ex.keepAlive || state.get() != RUNNING) break
             }
         } catch (_: SocketTimeoutException) {
         } catch (_: EOFException) {
@@ -260,12 +313,31 @@ class AtlasHttpServer(
             logger.log(Level.WARNING, "YuiAtlas HTTP connection failed", t)
         } finally {
             release(conn)
+            liveWorkers.decrementAndGet()
+        }
+    }
+
+    /** 一个活动请求的计数凭证：创建时 +1，[release] 幂等 -1 */
+    private class ActiveRequest(private val counter: AtomicInteger) {
+        private val done = AtomicBoolean()
+
+        init {
+            counter.incrementAndGet()
+        }
+
+        fun release() {
+            if (done.compareAndSet(false, true)) counter.decrementAndGet()
         }
     }
 
     // ---------------------------------------------------------------- 路由
 
-    private class Exchange(val conn: HttpConnection, val req: HttpRequest?, var keepAlive: Boolean) {
+    private class Exchange(
+        val conn: HttpConnection,
+        val req: HttpRequest?,
+        var keepAlive: Boolean,
+        val active: ActiveRequest? = null,
+    ) {
         var committed = false
         var corsOrigin: String? = null
         val vary = LinkedHashSet<String>()
@@ -347,7 +419,17 @@ class AtlasHttpServer(
 
     private fun routeWorld(ex: Exchange, world: String, rest: List<String>) {
         if (rest.size != 1) return sendError(ex, 404)
-        when (rest[0]) {
+        try {
+            routeWorldResource(ex, world, rest[0])
+        } catch (_: ColdGateBusy) {
+            // 冷目录构建门限在提交响应头之前就会判定；保险起见已提交则断开连接
+            if (ex.committed) throw EOFException("cold index gate busy mid-response")
+            unavailable(ex, 1)
+        }
+    }
+
+    private fun routeWorldResource(ex: Exchange, world: String, resource: String) {
+        when (resource) {
             "markers" -> {
                 val body = api.markers(world)
                 if (body == null) sendError(ex, 404) else sendJson(ex, body, CACHE_REVALIDATE, etag = true)
@@ -494,6 +576,59 @@ class AtlasHttpServer(
     internal val derivedCacheBytes: Long get() = derived.weight
     internal val derivedCacheBudget: Long get() = CACHE_BUDGET
 
+    /**
+     * 小包 `/macro`（整包 ≤ [macroMemoryBytes]）的有界缓存：槽为 `(worldId, shardTag, lod, span, mx, mz)`，
+     * 以快照（分片）ETag 钉版本，同槽同 ETag 单飞构建。与 [derived] 分开，大量小包不会挤掉目录与坐标。
+     */
+    private val macroCache = HttpCache(MACRO_CACHE_BUDGET, MACRO_CACHE_ENTRIES)
+
+    /** 小包上限（含 YMCR 头）；更大的包按请求从快照流式输出、不缓存（测试可调） */
+    @Volatile internal var macroMemoryBytes: Long = MacroTiles.SMALL_RESPONSE
+
+    /** 小包缓存当前条目数与估算占用，供测试与诊断只读 */
+    internal val macroCacheEntries: Int get() = macroCache.size
+    internal val macroCacheBytes: Long get() = macroCache.weight
+
+    /** 仅供测试：小包真正构建（未命中缓存）时回调，参数为缓存槽 */
+    @Volatile internal var beforeMacroBuild: ((String) -> Unit)? = null
+
+    /**
+     * 冷目录/索引构建（列式帧目录、目录 gzip 副本、单快照 LOD0 坐标）的独立小并发门限，与 [largeAggregateGate] 互不占用。
+     * 只有单飞的构建者取许可，同键等待者不占；至多等 [coldIndexWaitMillis]，拿不到或服务器已关闭 → 503。
+     */
+    internal val coldIndexGate = Semaphore(COLD_INDEX_PERMITS)
+
+    /** 冷构建等待门限的上限（毫秒，测试可调） */
+    @Volatile internal var coldIndexWaitMillis: Long = COLD_INDEX_WAIT_MILLIS
+
+    /** 仅供测试：拿到冷构建许可后、开始读快照前回调，参数为缓存槽 */
+    @Volatile internal var beforeColdBuild: ((String) -> Unit)? = null
+
+    /** 冷构建门限等待超时或服务器关闭中 */
+    private class ColdGateBusy : RuntimeException(null, null, false, false)
+
+    /** 在 [coldIndexGate] 内执行一次冷构建；等待中每 50ms 复查服务器状态，关闭时立即放弃 */
+    private fun <T> coldBuild(slot: String, build: () -> T): T {
+        val deadline = System.nanoTime() + coldIndexWaitMillis * 1_000_000
+        try {
+            while (true) {
+                if (state.get() != RUNNING) throw ColdGateBusy()
+                val left = deadline - System.nanoTime()
+                if (left <= 0) throw ColdGateBusy()
+                if (coldIndexGate.tryAcquire(minOf(left, GATE_POLL_NANOS), TimeUnit.NANOSECONDS)) break
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ColdGateBusy()
+        }
+        try {
+            beforeColdBuild?.invoke(slot)
+            return build()
+        } finally {
+            coldIndexGate.release()
+        }
+    }
+
     /** 分片快照在钉住视图之后又换代：放弃本次聚合，换新视图重试 */
     private class StaleShard : RuntimeException(null, null, false, false)
 
@@ -562,9 +697,12 @@ class AtlasHttpServer(
     /** LOD0..4 列式目录（/macro 与 /frame 共用），按槽单飞构建、以快照 ETag 钉版本，计入缓存预算 */
     private fun frameIndex(s: VmapSnapshot, slot: String): MacroTiles.Index {
         val h = s.header
-        return derived.getOrBuild("idx\u0000$slot", s.etag, { _: MacroTiles.Index -> HttpShards.indexWeight(h.indexCount) }) {
-            val bytes = s.read(h.indexOffset, VMAP_ENTRY_SIZE * h.indexCount)
-            MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset)
+        val key = "idx\u0000$slot"
+        return derived.getOrBuild(key, s.etag, { _: MacroTiles.Index -> HttpShards.indexWeight(h.indexCount) }) {
+            coldBuild(key) {
+                val bytes = s.read(h.indexOffset, VMAP_ENTRY_SIZE * h.indexCount)
+                MacroTiles.Index.parse(bytes, h.indexCount, h.indexCrc32, h.paletteOffset)
+            }
         }
     }
 
@@ -604,8 +742,11 @@ class AtlasHttpServer(
             }
             return
         }
-        val body = derived.getOrBuild("igz\u0000$slot", s.etag, ::bytesWeight) {
-            HttpShards.encode(gzip = true, limits.chunkSize) { copySnapshot(s, h.indexOffset, size, it) }
+        val key = "igz\u0000$slot"
+        val body = derived.getOrBuild(key, s.etag, ::bytesWeight) {
+            coldBuild(key) {
+                HttpShards.encode(gzip = true, limits.chunkSize) { copySnapshot(s, h.indexOffset, size, it) }
+            }
         }
         send(ex, v.head(200).set("Content-Type", OCTET).set("Content-Encoding", "gzip"), body)
     }
@@ -616,8 +757,9 @@ class AtlasHttpServer(
      */
     private fun sendCoords(ex: Exchange, s: VmapSnapshot, slot: String, shard: Pair<Int, Int>?) {
         val v = validate(ex, listOf(s.etag), CACHE_REVALIDATE, identity = false) ?: return
-        val coords = derived.getOrBuild("crd\u0000$slot", s.etag, { c: HttpShards.Coords -> c.weight }) {
-            HttpShards.readLod0(s, shard, limits.chunkSize)
+        val key = "crd\u0000$slot"
+        val coords = derived.getOrBuild(key, s.etag, { c: HttpShards.Coords -> c.weight }) {
+            coldBuild(key) { HttpShards.readLod0(s, shard, limits.chunkSize) }
         }
         val head = v.head(200).set("Content-Type", OCTET)
         if (acceptsGzip(ex)) {
@@ -646,22 +788,38 @@ class AtlasHttpServer(
         ex.conn.output.flush()
     }
 
-    /** YMCR v1 大块聚合：帧字节从快照原样流式输出（零解压/重压），`identity`、不支持 Range；[s] 为 null 时是空包 */
-    private fun sendMacro(ex: Exchange, s: VmapSnapshot?, slot: String, tags: List<String>, q: MacroTiles.Query) {
+    /**
+     * YMCR v1 大块聚合：帧字节取自快照原样（零解压/重压），`identity`、不支持 Range；[s] 为 null 时是空包。
+     * 顺序：条件请求（304/412）在前、零读盘 → 小包缓存命中直接发 → 查列式目录。整包 ≤ [macroMemoryBytes] 时
+     * 在同一已钉住快照内编码整包并按 [cacheSlot] + 快照 ETag 单飞缓存；更大的包仍按块流式输出。
+     * 缓存以快照 ETag 钉代，换代/compact 后旧字节绝不会与新一代混用。
+     */
+    private fun sendMacro(ex: Exchange, s: VmapSnapshot?, slot: String, cacheSlot: String, tags: List<String>, q: MacroTiles.Query) {
         val v = validate(ex, tags, CACHE_VMAP, identity = true) ?: return
-        val records = if (s == null) emptyList() else frameIndex(s, slot).records(q)
+        val head = v.head(200).set("Content-Type", OCTET)
+        if (s == null) return send(ex, head, MacroTiles.header(q, 0))
+        macroCache.get<ByteArray>(cacheSlot, s.etag)?.let { return send(ex, head, it) }
+        val records = frameIndex(s, slot).records(q)
         val total = MacroTiles.responseSize(records)
         if (total > MacroTiles.MAX_RESPONSE) return sendError(ex, 413, v.head(413))
-        commit(ex, v.head(200).set("Content-Type", OCTET), total)
+        if (total <= macroMemoryBytes) {
+            if (ex.isHead) {
+                commit(ex, head, total)
+                return ex.conn.output.flush()
+            }
+            val body = macroCache.getOrBuild(cacheSlot, s.etag, ::bytesWeight) {
+                beforeMacroBuild?.invoke(cacheSlot)
+                MacroTiles.encode(q, records) { r -> s.read(r.offset, r.compressedSize) }
+            }
+            return send(ex, head, body)
+        }
+        commit(ex, head, total)
         val out = ex.conn.output
         if (!ex.isHead) {
             out.write(MacroTiles.header(q, records.size))
-            val header = ByteBuffer.allocate(MacroTiles.RECORD_HEADER_SIZE).order(LITTLE_ENDIAN)
             for (r in records) {
-                header.clear().put(r.localX.toByte()).put(r.localZ.toByte())
-                    .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32)
-                out.write(header.array())
-                copySnapshot(s!!, r.offset, r.compressedSize.toLong(), out)
+                out.write(MacroTiles.recordHeader(r))
+                copySnapshot(s, r.offset, r.compressedSize.toLong(), out)
             }
         }
         out.flush()
@@ -742,11 +900,15 @@ class AtlasHttpServer(
         val store = api.map(world) ?: return sendError(ex, 404)
         val q = MacroTiles.parse(ex.req!!.query) ?: return sendError(ex, 400)
         if (store is ShardedVmapStore) {
-            return serveInShard(ex, world, store, HttpShards.shardOf(q.minScX), HttpShards.shardOf(q.minScZ)) { s, slot, tags ->
-                sendMacro(ex, s, slot, tags, q)
+            val sx = HttpShards.shardOf(q.minScX)
+            val sz = HttpShards.shardOf(q.minScZ)
+            val cacheSlot = MacroTiles.cacheSlot(world, "$sx,$sz", q)
+            return serveInShard(ex, world, store, sx, sz) { s, slot, tags ->
+                sendMacro(ex, s, slot, cacheSlot, tags, q)
             }
         }
-        store.snapshot { s -> sendMacro(ex, s, world, listOf(s.etag), q) }
+        val cacheSlot = MacroTiles.cacheSlot(world, "-", q)
+        store.snapshot { s -> sendMacro(ex, s, world, cacheSlot, listOf(s.etag), q) }
     }
 
     /**
@@ -824,11 +986,12 @@ class AtlasHttpServer(
     private fun aggregate(out: OutputStream, store: ShardedVmapStore, world: String, view: WorldView) {
         HttpShards.writeAggregate(out, view.shards.values, limits.chunkSize, columnMemoryBytes, spoolDir) { meta ->
             beforeAggregateShard?.invoke(meta)
-            derived.get<HttpShards.Coords>("crd\u0000" + HttpShards.shardSlot(world, meta.x, meta.z), meta.etag)
-                ?: store.shardSnapshot(meta.x, meta.z) { s ->
+            val key = "crd\u0000" + HttpShards.shardSlot(world, meta.x, meta.z)
+            derived.get<HttpShards.Coords>(key, meta.etag) ?: coldBuild(key) {
+                store.shardSnapshot(meta.x, meta.z) { s ->
                     if (s.etag == meta.etag) HttpShards.readLod0(s, meta.x to meta.z, limits.chunkSize) else null
-                }
-                ?: throw StaleShard()
+                } ?: throw StaleShard()
+            }
         }
     }
 
@@ -872,16 +1035,31 @@ class AtlasHttpServer(
     /**
      * 内置资源：内容摘要强 ETag，支持单段 Range；文件名带构建 hash（`app-<hash>.js` 等，见
      * [HttpStaticFiles.isHashedAsset]）时 immutable 强缓存，其余（含 index.html）`no-cache`。
+     * 原文/gzip 取自实例级有界缓存，命中与 304 不重读 Jar。有 gzip 副本时 `Vary: Accept-Encoding`：
+     * 客户端接受 gzip 且不是 Range 请求（HEAD 忽略 Range）→ gzip 表示（独立 ETag、`Accept-Ranges: none`）；
+     * Range 请求一律按 identity 原文切片（If-Range 只认 identity ETag）。条件请求按所选表示的 ETag 判定。
      * 覆盖目录文件：mtime/长度不足以当强校验器，故不发 ETag/Last-Modified，`no-store`，`Accept-Ranges: none`，
      * 忽略 Range，按打开时的句柄与长度流式输出整份文件。
      */
     private fun serveStatic(ex: Exchange, segs: List<String>) {
         val c = statics.resolve(segs) ?: return sendError(ex, 404)
         val type = HttpStaticFiles.contentType(c.name)
-        if (c.bytes != null) {
-            val bytes = c.bytes
+        val asset = c.asset
+        if (asset != null) {
             val cache = if (HttpStaticFiles.isHashedAsset(c.name)) CACHE_IMMUTABLE else CACHE_REVALIDATE
-            serveRanged(ex, bytes.size.toLong(), c.etag, type, cache, null) { offset, n ->
+            val gz = asset.gzip
+            if (gz != null) {
+                ex.vary += "Accept-Encoding"
+                val ranged = !ex.isHead && ex.req!!.header("range") != null
+                if (!ranged && acceptsGzip(ex)) {
+                    serveRanged(ex, gz.size.toLong(), asset.gzipEtag, type, cache, null, ranges = false, contentEncoding = "gzip") { offset, n ->
+                        gz.copyOfRange(offset.toInt(), offset.toInt() + n)
+                    }
+                    return
+                }
+            }
+            val bytes = asset.bytes
+            serveRanged(ex, bytes.size.toLong(), asset.etag, type, cache, null) { offset, n ->
                 bytes.copyOfRange(offset.toInt(), offset.toInt() + n)
             }
             return
@@ -937,7 +1115,7 @@ class AtlasHttpServer(
             h.set("Accept-Ranges", if (ranges) "bytes" else "none")
             if (strictRange) h.set("X-YuiAtlas-If-Match", "v")
             if (lastModified != null) h.set("Last-Modified", lastModified)
-            if (contentEncoding != null) h.set("Content-Encoding", contentEncoding)
+            if (contentEncoding != null && (status < 400 || contentEncoding == "identity")) h.set("Content-Encoding", contentEncoding)
         }
 
         req.header("if-match")?.let { im ->
@@ -1022,10 +1200,14 @@ class AtlasHttpServer(
             ex.committed = true
             ex.conn.output.write(handshake.encode())
             ex.conn.output.flush()
-            val session = WebSocketSession(ex.conn, limits) {
-                logger.fine("YuiAtlas WebSocket dropped: slow client ${ex.conn.socket.remoteSocketAddress}")
-            }
+            val session = WebSocketSession(
+                ex.conn, limits,
+                onSlowClient = { logger.fine("YuiAtlas WebSocket dropped: slow client ${ex.conn.socket.remoteSocketAddress}") },
+                writerCount = wsWriters,
+            )
             sessions += session
+            // 已升级：会话由 sessions/写线程计数跟踪，不再算作活动 HTTP 请求
+            ex.active?.release()
             try {
                 if (state.get() != RUNNING) {
                     session.close(1001, "server shutting down")
@@ -1101,6 +1283,13 @@ class AtlasHttpServer(
         const val AGGREGATE_MEMORY_BYTES = 1L * 1024 * 1024
         /** 分片快照与世界视图不同代时的最大重取次数，超出回 503 */
         const val SHARD_ATTEMPTS = 3
+        /** 小包 /macro 缓存的估算堆上限与条目上限（与 [CACHE_BUDGET] 合计仍 < 64 MB） */
+        const val MACRO_CACHE_BUDGET = 12L * 1024 * 1024
+        const val MACRO_CACHE_ENTRIES = 512
+        /** 冷目录/索引构建的并发许可数与最长等待 */
+        const val COLD_INDEX_PERMITS = 2
+        const val COLD_INDEX_WAIT_MILLIS = 5_000L
+        const val GATE_POLL_NANOS = 50_000_000L
         const val CACHE_NONE = "no-store"
         const val CACHE_REVALIDATE = "no-cache"
         const val CACHE_IMMUTABLE = "public, max-age=31536000, immutable"

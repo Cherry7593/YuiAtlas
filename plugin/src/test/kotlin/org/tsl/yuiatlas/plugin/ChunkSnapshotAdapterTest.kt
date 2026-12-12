@@ -85,7 +85,7 @@ class ChunkSnapshotAdapterTest {
         // Long timeout: before the fix the common-pool delay scheduler kept the uncompleted snapshot (and
         // through its callback the adapter, i.e. the plugin class loader) reachable for this long.
         val (adapterRef, future) = captureThenClose()
-        regionTasks.clear() // the server drops queued region tasks of a disabled plugin
+        assertEquals(1, regionTasks.size) // even a stalled task must not retain the adapter
         assertIs<CaptureClosedException>(assertFailsWith<CompletionException> { future.join() }.cause)
         assertTrue(awaitCollected(adapterRef), "closed adapter is still strongly reachable")
     }
@@ -106,6 +106,15 @@ class ChunkSnapshotAdapterTest {
             Thread.sleep(20)
         }
         return false
+    }
+
+    @Test
+    fun `scheduler rejection is a failed capture not an unloaded chunk`() {
+        val bad = fake<Plugin> { name, _ -> if (name == "isEnabled") true else error("scheduler unavailable") }
+        ChunkSnapshotAdapter(bad, 1, { world }).use { a ->
+            val failure = assertFailsWith<CompletionException> { a.capture("world", 0, 0).join() }
+            assertEquals("scheduler unavailable", failure.cause?.message)
+        }
     }
 
     @Test

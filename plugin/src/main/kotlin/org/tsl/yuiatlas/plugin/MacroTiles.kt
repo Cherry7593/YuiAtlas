@@ -22,6 +22,8 @@ internal object MacroTiles {
     const val RECORD_HEADER_SIZE = 14
     /** 单次聚合响应上限（含头）；超出返回 413 */
     const val MAX_RESPONSE = 16L * 1024 * 1024
+    /** 整包（含头）≤ 该字节数的小包在内存编码并入有界缓存，更大的继续从快照流式输出 */
+    const val SMALL_RESPONSE = 128L * 1024
     /** 与 VMAP v1 单帧上限一致 */
     private const val MAX_FRAME = 64 * 1024 * 1024
     private const val VMAP_HEADER = 128L
@@ -154,6 +156,38 @@ internal object MacroTiles {
                 return Index(levels)
             }
         }
+    }
+
+    /**
+     * 小包缓存槽：`(worldId, shardTag, lod, span, mx, mz)`；另由缓存以快照（分片）ETag 钉版本，
+     * 换代/compact 后 ETag 必变，旧字节绝不会被当作新一代发出。[shardTag] 旧单文件世界为 `-`，分片世界为 `sx,sz`。
+     */
+    fun cacheSlot(world: String, shardTag: String, q: Query): String =
+        "mac\u0000$world\u0000$shardTag\u0000${q.lod}\u0000${q.span}\u0000${q.mx}\u0000${q.mz}"
+
+    /** 一条记录的 14 字节头：`u8 localScX, u8 localScZ, u32 compressedSize, u32 uncompressedSize, u32 crc32` */
+    fun recordHeader(r: Record): ByteArray =
+        ByteBuffer.allocate(RECORD_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+            .put(r.localX.toByte()).put(r.localZ.toByte())
+            .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32).array()
+
+    /**
+     * 在内存编码整包（与流式输出逐字节相同的 YMCR v1）。[read] 必须来自同一个已钉住的快照，
+     * 并恰好返回 `compressedSize` 字节，否则抛 [java.io.EOFException]。
+     */
+    fun encode(q: Query, records: List<Record>, read: (Record) -> ByteArray): ByteArray {
+        val total = responseSize(records)
+        require(total <= Int.MAX_VALUE) { "macro packet too large to buffer" }
+        val buf = ByteBuffer.allocate(total.toInt())
+        buf.put(header(q, records.size))
+        for (r in records) {
+            buf.put(recordHeader(r))
+            val bytes = read(r)
+            if (bytes.size != r.compressedSize) throw java.io.EOFException("short macro frame read")
+            buf.put(bytes)
+        }
+        check(!buf.hasRemaining()) { "macro packet length mismatch" }
+        return buf.array()
     }
 
     /** 整个响应的字节数（头 + 全部记录） */

@@ -7,6 +7,7 @@ import org.tsl.yuiatlas.core.vmap.ShardMeta
 import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
 import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
 import org.tsl.yuiatlas.core.vmap.VMAP_HEADER_SIZE
+import org.tsl.yuiatlas.core.vmap.VmapWriteResult
 import org.tsl.yuiatlas.core.vmap.WorldView
 import java.nio.file.NoSuchFileException
 import java.util.concurrent.Callable
@@ -26,6 +27,9 @@ import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
+internal fun compactionOrder(view: WorldView, shards: List<Pair<Int, Int>>) =
+    shards.sortedByDescending { view.shards[it]?.deadBytes ?: 0L }
+
 /**
  * Background map pipeline: full `.mca` scans, the live dirty-superchunk queue, periodic flushes into each
  * world's [AtlasWorld.store], automatic compaction and shutdown. Pure JVM, no Bukkit types; it never
@@ -35,7 +39,7 @@ import kotlin.concurrent.withLock
  * the 6×6 chunk ring (4×4 + 1-chunk halo). Each ring chunk is requested through [capture] with absolute
  * chunk coordinates; the Paper layer snapshots loaded chunks on their owning region thread and completes
  * the future with a converted [ChunkData] (conversion off the region thread), or `null` when the chunk is
- * not loaded. `null`, failures and timeouts fall back to reading the chunk from the `.mca` file on a worker.
+ * not loaded. Only `null` permits disk fallback. Failed or timed-out captures defer all dependent keys.
  *
  * Damaged input never replaces a good render: a live superchunk whose `.mca` fallback hits an unreadable
  * chunk (corrupt entry, truncated region; slot corrections do not count) is not written, and a scan skips
@@ -108,6 +112,8 @@ class MapPipeline(
     private val closing = AtomicBoolean()
     /** Close barrier for store transactions (shared: one transaction; exclusive: [close] waiting them out). */
     private val storeGate = ReentrantReadWriteLock()
+    private val transactions = ConcurrentHashMap<Thread, String>()
+    private val pendingCaptures = ConcurrentHashMap.newKeySet<CompletableFuture<ChunkData?>>()
     @Volatile private var ticker: ScheduledFuture<*>? = null
 
     val queueSize: Int get() = queue.size
@@ -168,7 +174,8 @@ class MapPipeline(
      * waiting (the flag is restored); running tasks still finish in the background.
      */
     override fun close() {
-        if (!closing.compareAndSet(false, true)) return
+        if (!closing.compareAndSet(false, true)) return awaitStoreIdle()
+        pendingCaptures.forEach { it.cancel(false) }
         ticker?.cancel(false)
         maintenance.shutdown()
         scanners.shutdown()
@@ -195,22 +202,31 @@ class MapPipeline(
      */
     private fun awaitStoreIdle() {
         val gate = storeGate.writeLock()
-        try {
-            while (!gate.tryLock(15, TimeUnit.SECONDS)) warn("YuiAtlas map: waiting for a running store write before releasing the map files")
-        } catch (_: InterruptedException) {
-            gate.lock()
-            Thread.currentThread().interrupt()
+        val start = System.nanoTime()
+        var interrupted = false
+        while (true) {
+            try {
+                if (gate.tryLock(15, TimeUnit.SECONDS)) break
+            } catch (_: InterruptedException) {
+                interrupted = true // never abandon the barrier, even on repeated interrupts
+            }
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            runCatching { warn("YuiAtlas map: waiting ${elapsed}ms for store writes: ${transactions.values.joinToString()}") }
         }
         gate.unlock()
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     /** Runs [block] as one store transaction inside the close barrier; `null` (nothing started) once closing. */
-    private inline fun <T> storeOp(block: () -> T): T? {
+    private inline fun <T> storeOp(stage: String, block: () -> T): T? {
         val gate = storeGate.readLock()
         gate.lock()
         try {
-            return if (closing.get()) null else block()
+            if (closing.get()) return null
+            transactions[Thread.currentThread()] = stage
+            return block()
         } finally {
+            transactions.remove(Thread.currentThread())
             gate.unlock()
         }
     }
@@ -269,21 +285,22 @@ class MapPipeline(
                 s.lastFlushAt = System.currentTimeMillis()
                 val data = byWorld[world] ?: continue
                 // Commit the whole flush cycle in one putAll per world to avoid appending the directory repeatedly.
-                val ok = s.writeLock.withLock {
-                    if (write(s, data, "live")) {
+                val result = s.writeLock.withLock {
+                    write(s, data, "live")?.also {
+                        // Even an identical capture proves that the current render is fresher than disk.
                         val at = System.currentTimeMillis()
                         for (d in data) s.recentLive[pack(d.scX, d.scZ)] = at
-                        true
-                    } else false
+                    }
                 }
-                if (!ok) {
+                if (result == null) {
                     if (!closing.get()) s.liveFailures.incrementAndGet() // during shutdown the write was never started
                     for (d in data) deferred += DirtySuperChunkQueue.Key(world, d.scX, d.scZ) // next flush, or reported at close
                     continue
                 }
-                s.liveUpdated.addAndGet(data.size.toLong())
-                notifyUpdated(world, data)
-                if (!s.scanning.get()) autoCompact(s, shardsOf(data)) // a running scan compacts once when it ends
+                if (!result.published && result.changed.isEmpty()) continue
+                s.liveUpdated.addAndGet(result.changed.size.toLong())
+                notifyUpdated(world, result.changed)
+                if (result.changed.isNotEmpty() && !s.scanning.get()) autoCompact(s, shardsOf(result.changed))
             }
         } finally {
             if (deferred.isNotEmpty()) queue.addAll(deferred)
@@ -297,18 +314,22 @@ class MapPipeline(
         byWorld: MutableMap<String, MutableList<SuperChunkData>>,
         flushedWorlds: MutableSet<String>,
     ) {
-        val jobs = keys.map { it to renderLive(it, captureTimeout) }
+        // Only the maintenance thread populates this map. Drop it after this batch, never across ticks.
+        val shared = HashMap<Triple<String, Int, Int>, CompletableFuture<ChunkData?>>()
+        val jobs = keys.map { key ->
+            key to renderLive(key) { cx, cz ->
+                shared.getOrPut(Triple(key.world, cx, cz)) { captureSafely(key.world, cx, cz, captureTimeout) }
+            }
+        }
         for ((key, job) in jobs) {
             val s = states.getValue(key.world)
             val data = try {
                 job.join()
             } catch (e: Exception) {
                 s.liveFailures.incrementAndGet()
-                // Unreadable input is usually a region file being rewritten: keep the old render, retry next flush.
-                val retry = rootCause(e) is UnreadableInputException
-                if (retry) deferred += key
-                val what = if (retry) "skipped (previous render kept, retrying next flush)" else "failed"
-                warn("YuiAtlas map: live render of ${key.world} superchunk (${key.scX},${key.scZ}) $what: ${rootMessage(e)}")
+                deferred += key
+                if (!closing.get()) warn("YuiAtlas map: live render of ${key.world} superchunk (${key.scX},${key.scZ}) " +
+                    "skipped (previous render kept, retrying next flush): ${rootMessage(e)}")
                 null
             }
             flushedWorlds += key.world
@@ -316,11 +337,12 @@ class MapPipeline(
         }
     }
 
-    private fun renderLive(key: DirtySuperChunkQueue.Key, captureTimeout: Long): CompletableFuture<SuperChunkData?> {
+    private fun renderLive(key: DirtySuperChunkQueue.Key, captureAt: (Int, Int) -> CompletableFuture<ChunkData?>): CompletableFuture<SuperChunkData?> {
         val s = states.getValue(key.world)
         val ring = WorldRegionScanner.ring(key.scX, key.scZ)
-        val captures = ring.map { (cx, cz) -> captureSafely(key.world, cx, cz, captureTimeout) }
+        val captures = ring.map { (cx, cz) -> captureAt(cx, cz) }
         return CompletableFuture.allOf(*captures.toTypedArray()).thenApplyAsync({
+            if (closing.get()) return@thenApplyAsync null
             val live = HashMap<Pair<Int, Int>, ChunkData>(64)
             for (i in ring.indices) captures[i].getNow(null)?.let { live[ring[i]] = it }
             val errors = ArrayList<String>()
@@ -334,16 +356,18 @@ class MapPipeline(
         }, workers)
     }
 
-    /** Never fails: exceptions, failed futures and timeouts all become `null` (= read the `.mca`). */
+    /** Timeout / cancellation only affects our dependent copy, never a provider-owned future. */
     private fun captureSafely(world: String, cx: Int, cz: Int, timeout: Long): CompletableFuture<ChunkData?> {
-        val future: CompletableFuture<ChunkData?>? = try {
-            capture(world, cx, cz)
+        if (closing.get()) return CompletableFuture.failedFuture(CaptureClosedException())
+        val stage = try {
+            capture(world, cx, cz).copy().orTimeout(timeout, TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
-            null
+            return CompletableFuture.failedFuture(e)
         }
-        if (future == null) return CompletableFuture.completedFuture(null)
-        // exceptionally() returns a new stage, so the timeout never completes the caller's future.
-        return future.exceptionally { null }.completeOnTimeout(null, timeout, TimeUnit.MILLISECONDS)
+        pendingCaptures += stage
+        stage.whenComplete { _, _ -> pendingCaptures.remove(stage) }
+        if (closing.get()) stage.cancel(false)
+        return stage
     }
 
     // ---- full scan --------------------------------------------------------------------------------
@@ -378,9 +402,10 @@ class MapPipeline(
                     val protectSince = System.currentTimeMillis() - liveProtectMillis
                     val fresh = superChunks.filter { d -> (s.recentLive[pack(d.scX, d.scZ)] ?: Long.MIN_VALUE) < protectSince }
                     s.scanSkipped.addAndGet((superChunks.size - fresh.size).toLong())
-                    if (fresh.isEmpty()) return@withLock fresh
-                    check(write(s, fresh, "scan", sourceStates)) { "store write failed" }
-                    fresh
+                    if (fresh.isEmpty()) return true
+                    val result = checkNotNull(write(s, fresh, "scan", sourceStates)) { "store write failed" }
+                    s.scanned.addAndGet(fresh.size.toLong())
+                    result
                 }
             } catch (e: Exception) {
                 if (closing.get()) return false // the write was never started
@@ -390,9 +415,7 @@ class MapPipeline(
                 warn("YuiAtlas map: $world batch of $regions regions not written, previous render kept: ${rootMessage(e)}")
                 return true
             } ?: return false
-            if (written.isEmpty()) return true
-            s.scanned.addAndGet(written.size.toLong())
-            notifyUpdated(world, written)
+            if (written.published || written.changed.isNotEmpty()) notifyUpdated(world, written.changed)
             return true
         }
 
@@ -476,35 +499,38 @@ class MapPipeline(
     // ---- store ------------------------------------------------------------------------------------
 
     /**
-     * `false` when the write failed or was never started (closing). A sharded `putAll` is atomic per shard only: when a
+     * `null` when the write failed or was never started (closing). A sharded `putAll` is atomic per shard only: when a
      * failed write still published something (earlier shards or palette growth), an `updated` without superchunks makes
      * the runtime re-inspect and diff shard etags, so meta and WS clients catch up without the unwritten superchunks
      * being reported as rendered (they stay queued / keep their previous render).
      */
-    private fun write(s: WorldState, data: List<SuperChunkData>, source: String, sourceStates: Set<String> = emptySet()): Boolean {
-        if (data.isEmpty()) return true
+    private fun write(s: WorldState, data: List<SuperChunkData>, source: String, sourceStates: Set<String> = emptySet()): VmapWriteResult? {
         val sharded = s.world.store as? ShardedVmapStore
         val before = sharded?.view()?.etag
-        val ok = storeOp {
+        val result = storeOp("$source ${s.world.id} (${data.size} superchunks)") {
             try {
-                s.world.store.putAll(data, java.time.Instant.now().epochSecond, sourceStates)
-                true
+                val now = java.time.Instant.now().epochSecond
+                if (sharded == null) s.world.store.putAllChanges(data, now, sourceStates)
+                else sharded.putAllChanges(data, now, sourceStates) {
+                    if (closing.get()) throw java.util.concurrent.CancellationException("pipeline closing between commits")
+                }
             } catch (e: Exception) {
                 warn("YuiAtlas map: $source write of ${data.size} superchunks to ${s.world.id} failed: ${rootMessage(e)}")
-                false
+                null
             }
-        } ?: return false
-        if (!ok && sharded != null && sharded.view().etag != before) notifyUpdated(s.world.id, emptyList())
-        return ok
+        }
+        if (result == null && sharded != null && sharded.view().etag != before) notifyUpdated(s.world.id, emptyList())
+        return result
     }
 
-    private fun notifyUpdated(world: String, data: List<SuperChunkData>) =
-        guarded("update callback") { updated(world, data.map { it.scX to it.scZ }) }
+    private fun notifyUpdated(world: String, coords: Collection<Pair<Int, Int>>) {
+        if (!closing.get()) guarded("update callback") { updated(world, coords.toList()) }
+    }
 
-    private fun shardsOf(data: List<SuperChunkData>): Set<Pair<Int, Int>> =
-        data.mapTo(HashSet()) { ShardedVmapStore.shardOf(it.scX) to ShardedVmapStore.shardOf(it.scZ) }
+    private fun shardsOf(coords: Set<Pair<Int, Int>>): Set<Pair<Int, Int>> =
+        coords.mapTo(HashSet()) { ShardedVmapStore.shardOf(it.first) to ShardedVmapStore.shardOf(it.second) }
 
-    private fun wastedShare(m: ShardMeta): Double = if (m.fileSize > 0) (m.fileSize - m.liveBytes).toDouble() / m.fileSize else 0.0
+    private fun wastedShare(m: ShardMeta): Double = if (m.fileSize > 0) m.deadBytes.toDouble() / m.fileSize else 0.0
 
     /**
      * Measures the store after every write (from the cheap [WorldView], never a world-level virtual snapshot)
@@ -577,7 +603,7 @@ class MapPipeline(
         if (!s.compacting.compareAndSet(false, true)) return false
         try {
             if (measureLegacy(s) == null) return false
-            storeOp { store.compact() } ?: return false
+            storeOp("compact ${s.world.id}") { store.compact() } ?: return false
             s.compactions.incrementAndGet()
             s.lastCompactAt = System.currentTimeMillis()
             measureLegacy(s)
@@ -599,9 +625,9 @@ class MapPipeline(
         if (closing.get() || !s.compacting.compareAndSet(false, true)) return false
         var done = 0
         try {
-            for ((sx, sz) in shards) {
+            for ((sx, sz) in compactionOrder(store.view(), shards)) {
                 try {
-                    if (storeOp { store.compactShard(sx, sz) } ?: break) {
+                    if (storeOp("compact ${s.world.id} ($sx,$sz)") { store.compactShard(sx, sz) } ?: break) {
                         s.shardCompactAt[pack(sx, sz)] = System.currentTimeMillis()
                         done++
                     }
