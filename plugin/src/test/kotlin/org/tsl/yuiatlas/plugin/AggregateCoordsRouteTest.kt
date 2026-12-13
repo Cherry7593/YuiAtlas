@@ -59,10 +59,10 @@ class AggregateCoordsRouteTest {
     private fun serve(store: WorldMapStore, large: Boolean): Pair<AtlasHttpServer, Probe> {
         val s = AtlasHttpServer("127.0.0.1", 0, emptyList(), "", null, Api(store), loader = AtlasHttpServer::class.java.classLoader)
         if (large) {
-            s.aggregateMemoryBytes = 0
-            s.columnMemoryBytes = 0
+            s.worlds.aggregateMemoryBytes = 0
+            s.worlds.columnMemoryBytes = 0
         }
-        s.spoolDir = spool
+        s.worlds.spoolDir = spool
         servers += s
         s.start()
         return s to Probe(s.localPort)
@@ -120,7 +120,7 @@ class AggregateCoordsRouteTest {
         val (_, small) = serve(store, large = false)
         val (big, p) = serve(store, large = true)
         val maxFiles = AtomicInteger()
-        big.beforeAggregateShard = { maxFiles.accumulateAndGet(spooled(), ::maxOf) }
+        big.worlds.beforeAggregateShard = { maxFiles.accumulateAndGet(spooled(), ::maxOf) }
 
         val ref = ok(small.exchange("GET", coordsUrl), "memory identity")
         val refGz = ok(small.exchange("GET", coordsUrl, gz), "memory gzip")
@@ -150,7 +150,7 @@ class AggregateCoordsRouteTest {
         val tag = plain.header("etag")
         assertEquals(304, p.exchange("GET", coordsUrl, mapOf("If-None-Match" to tag)).statusCode())
         assertEquals(412, p.exchange("GET", coordsUrl, mapOf("If-Match" to "\"stale\"")).statusCode())
-        assertEquals(0, big.derivedCacheEntries, "large aggregates are never cached")
+        assertEquals(0, big.worlds.derivedCacheEntries, "large aggregates are never cached")
         assertEquals(0, spooled())
     }
 
@@ -161,7 +161,7 @@ class AggregateCoordsRouteTest {
             val before = worldTag(p)
             val added = sc(SHARD_SPAN + 1, 2)
             val fired = AtomicBoolean()
-            server.beforeAggregateShard = { if (fired.compareAndSet(false, true)) store.putAll(listOf(added), 2L) }
+            server.worlds.beforeAggregateShard = { if (fired.compareAndSet(false, true)) store.putAll(listOf(added), 2L) }
 
             val r = ok(p.exchange("GET", coordsUrl), "large=$large")
             val after = worldTag(p)
@@ -172,7 +172,7 @@ class AggregateCoordsRouteTest {
             assertEquals(0, spooled(), "large=$large")
 
             // 请求之间换代：旧缓存不会被当成新代
-            server.beforeAggregateShard = null
+            server.worlds.beforeAggregateShard = null
             val later = sc(-SHARD_SPAN * 4, 9)
             store.putAll(listOf(later), 3L)
             val r2 = ok(p.exchange("GET", coordsUrl, gz), "after update large=$large")
@@ -186,13 +186,13 @@ class AggregateCoordsRouteTest {
         val store = newStore()
         val (server, p) = serve(store, large = true)
         val n = AtomicInteger()
-        server.beforeAggregateShard = { store.putAll(listOf(sc(SHARD_SPAN + 1 + n.getAndIncrement() % 60, 4)), 2L) }
+        server.worlds.beforeAggregateShard = { store.putAll(listOf(sc(SHARD_SPAN + 1 + n.getAndIncrement() % 60, 4)), 2L) }
         val r = p.exchange("GET", coordsUrl)
         assertEquals(503, r.statusCode())
         assertEquals("1", r.header("retry-after"))
         assertTrue("no-store" in r.header("cache-control"))
         assertEquals(0, spooled())
-        assertEquals(1, server.largeAggregateGate.availablePermits())
+        assertEquals(1, server.worlds.largeAggregateGate.availablePermits())
     }
 
     @Test fun `busy gate rejects only large aggregates that need building`() {
@@ -200,8 +200,8 @@ class AggregateCoordsRouteTest {
         val (server, p) = serve(store, large = true)
         val (smallServer, small) = serve(store, large = false)
         val length = ok(small.exchange("GET", coordsUrl), "small").body().size
-        server.largeAggregateGate.acquire()
-        smallServer.largeAggregateGate.acquire()
+        server.worlds.largeAggregateGate.acquire()
+        smallServer.worlds.largeAggregateGate.acquire()
         try {
             for (h in listOf(emptyMap<String, String>(), gz)) {
                 val busy = p.exchange("GET", coordsUrl, h)
@@ -215,8 +215,8 @@ class AggregateCoordsRouteTest {
             ok(p.exchange("GET", "$coordsUrl?sx=0&sz=0"), "per-shard coords are not gated")
             ok(small.exchange("GET", coordsUrl), "small aggregates are not gated")
         } finally {
-            server.largeAggregateGate.release()
-            smallServer.largeAggregateGate.release()
+            server.worlds.largeAggregateGate.release()
+            smallServer.worlds.largeAggregateGate.release()
         }
         assertEquals(length, ok(p.exchange("GET", coordsUrl), "after release").body().size)
         assertEquals(0, spooled())
@@ -226,13 +226,13 @@ class AggregateCoordsRouteTest {
         val store = newStore()
         val (server, p) = serve(store, large = true)
         val failed = AtomicBoolean()
-        server.beforeAggregateShard = {
+        server.worlds.beforeAggregateShard = {
             assertTrue(spooled() >= 1, "building on disk")
             if (failed.compareAndSet(false, true)) throw IllegalStateException("disk exploded")
         }
         assertEquals(500, p.exchange("GET", coordsUrl, gz).statusCode())
         assertEquals(0, spooled())
-        assertEquals(1, server.largeAggregateGate.availablePermits())
+        assertEquals(1, server.worlds.largeAggregateGate.availablePermits())
         assertEquals(sorted(initial), ycr1(gunzip(ok(p.exchange("GET", coordsUrl, gz), "retry").body())))
         assertEquals(0, spooled())
     }
@@ -242,7 +242,7 @@ class AggregateCoordsRouteTest {
         val (server, p) = serve(store, large = true)
         val entered = CountDownLatch(1)
         val go = CountDownLatch(1)
-        server.beforeAggregateShard = {
+        server.worlds.beforeAggregateShard = {
             entered.countDown()
             go.await(10, TimeUnit.SECONDS)
         }
@@ -255,8 +255,8 @@ class AggregateCoordsRouteTest {
         go.countDown()
         awaitNoSpool()
         val deadline = System.nanoTime() + 5_000_000_000
-        while (server.largeAggregateGate.availablePermits() != 1 && System.nanoTime() < deadline) Thread.sleep(10)
-        assertEquals(1, server.largeAggregateGate.availablePermits())
+        while (server.worlds.largeAggregateGate.availablePermits() != 1 && System.nanoTime() < deadline) Thread.sleep(10)
+        assertEquals(1, server.worlds.largeAggregateGate.availablePermits())
         runCatching { pending.get(10, TimeUnit.SECONDS) }.getOrNull()?.let { assertNotEquals(200, it.statusCode()) }
     }
 }

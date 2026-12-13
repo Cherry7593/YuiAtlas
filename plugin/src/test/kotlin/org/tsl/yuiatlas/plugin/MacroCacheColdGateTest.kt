@@ -98,14 +98,14 @@ class MacroCacheColdGateTest {
     @Test fun `cached small packets are byte-identical to the streamed encoding`() {
         val (server, p) = serve(filledStore())
         val builds = AtomicInteger()
-        server.beforeMacroBuild = { builds.incrementAndGet() }
+        server.worlds.beforeMacroBuild = { builds.incrementAndGet() }
 
-        server.macroMemoryBytes = 0 // 先全部走流式
+        server.worlds.macroMemoryBytes = 0 // 先全部走流式
         val streamed = shapes.associateWith { (lod, span) -> macro(p, lod, 0, 0, span) }
-        assertEquals(0, server.macroCacheEntries)
+        assertEquals(0, server.worlds.macroCacheEntries)
         assertEquals(0, builds.get())
 
-        server.macroMemoryBytes = MacroTiles.SMALL_RESPONSE
+        server.worlds.macroMemoryBytes = MacroTiles.SMALL_RESPONSE
         for ((shape, s) in streamed) {
             val (lod, span) = shape
             assertTrue(s.body().size <= MacroTiles.SMALL_RESPONSE, "fixture packet must be small: ${s.body().size}")
@@ -124,20 +124,20 @@ class MacroCacheColdGateTest {
             assertEquals(0, head.body().size)
         }
         assertEquals(shapes.size, builds.get(), "one build per (lod, span, mx, mz) slot, then cache hits")
-        assertEquals(shapes.size, server.macroCacheEntries)
-        assertTrue(server.macroCacheBytes >= streamed.values.sumOf { it.body().size.toLong() })
+        assertEquals(shapes.size, server.worlds.macroCacheEntries)
+        assertTrue(server.worlds.macroCacheBytes >= streamed.values.sumOf { it.body().size.toLong() })
 
         // 不同世界 id 与不同 mx/mz 是不同的槽
         assertContentEquals(streamed.getValue(2 to 8).body(), macro(p, 2, 0, 0, 8, world = "w1").body())
         assertEquals(18, macro(p, 2, 5, 5, 8).body().size)
-        assertEquals(shapes.size + 2, server.macroCacheEntries)
+        assertEquals(shapes.size + 2, server.worlds.macroCacheEntries)
     }
 
     @Test fun `concurrent misses on one macro slot build once`() {
         val (server, p) = serve(filledStore())
         assertEquals(200, macro(p, 2, 0, 0, 8).statusCode()) // 预热同一世界的目录，只量化小包构建
         val builds = AtomicInteger()
-        server.beforeMacroBuild = {
+        server.worlds.beforeMacroBuild = {
             builds.incrementAndGet()
             Thread.sleep(150)
         }
@@ -165,8 +165,8 @@ class MacroCacheColdGateTest {
         val (server, p) = serve(filledStore(8))
         val coldBuilds = AtomicInteger()
         val packetBuilds = AtomicInteger()
-        server.beforeColdBuild = { coldBuilds.incrementAndGet() }
-        server.beforeMacroBuild = { packetBuilds.incrementAndGet() }
+        server.worlds.beforeColdBuild = { coldBuilds.incrementAndGet() }
+        server.worlds.beforeMacroBuild = { packetBuilds.incrementAndGet() }
         val etag = p.exchange("HEAD", "/api/v1/worlds/world/map.vmap").header("etag")
 
         repeat(5) {
@@ -178,8 +178,8 @@ class MacroCacheColdGateTest {
         }
         assertEquals(0, coldBuilds.get(), "304/412 never read the directory")
         assertEquals(0, packetBuilds.get())
-        assertEquals(0, server.macroCacheEntries)
-        assertEquals(0, server.derivedCacheEntries)
+        assertEquals(0, server.worlds.macroCacheEntries)
+        assertEquals(0, server.worlds.derivedCacheEntries)
 
         assertEquals(200, macro(p, 2, 0, 0, 8).statusCode())
         assertEquals(1, coldBuilds.get())
@@ -191,11 +191,11 @@ class MacroCacheColdGateTest {
     @Test fun `large packets keep streaming and are never cached`() {
         val (server, p) = serve(filledStore())
         val builds = AtomicInteger()
-        server.beforeMacroBuild = { builds.incrementAndGet() }
+        server.worlds.beforeMacroBuild = { builds.incrementAndGet() }
         val small = macro(p, 2, 0, 0, 16).body()
-        assertEquals(1, server.macroCacheEntries)
+        assertEquals(1, server.worlds.macroCacheEntries)
 
-        server.macroMemoryBytes = 64 // 让同样的数据越过小包上限
+        server.worlds.macroMemoryBytes = 64 // 让同样的数据越过小包上限
         repeat(3) {
             val r = macro(p, 3, 0, 0, 16)
             assertEquals(200, r.statusCode())
@@ -207,7 +207,7 @@ class MacroCacheColdGateTest {
         assertEquals(200, head.statusCode())
         assertTrue(head.header("content-length").toLong() > 64)
         assertEquals(1, builds.get(), "only the earlier small packet was built into memory")
-        assertEquals(1, server.macroCacheEntries)
+        assertEquals(1, server.worlds.macroCacheEntries)
     }
 
     @Test fun `publication and compaction never mix generations in the cached packet`() {
@@ -216,7 +216,7 @@ class MacroCacheColdGateTest {
         val before = macro(p, 2, 0, 0, 8)
         assertEquals(4, checkYmcr(before.body(), 2, 8, 0, 0))
         assertContentEquals(before.body(), macro(p, 2, 0, 0, 8).body())
-        assertEquals(1, server.macroCacheEntries)
+        assertEquals(1, server.worlds.macroCacheEntries)
 
         // 换代：新增超区块 (2, 2) 并改写 (0, 0)
         val folder = temp.resolve("next-src")
@@ -227,7 +227,7 @@ class MacroCacheColdGateTest {
         assertNotEquals(before.header("etag"), published.header("etag"))
         assertEquals(5, checkYmcr(published.body(), 2, 8, 0, 0))
         assertEquals(412, macro(p, 2, 0, 0, 8, mapOf("If-Match" to before.header("etag"))).statusCode())
-        assertEquals(1, server.macroCacheEntries, "the new generation replaces the slot")
+        assertEquals(1, server.worlds.macroCacheEntries, "the new generation replaces the slot")
 
         // compact：帧偏移全部改变、ETag 必变；缓存不能拿旧偏移/旧字节应答
         store.compact()
@@ -235,9 +235,9 @@ class MacroCacheColdGateTest {
         assertNotEquals(published.header("etag"), compacted.header("etag"))
         assertEquals(5, checkYmcr(compacted.body(), 2, 8, 0, 0))
         val (cold, probe) = serve(store)
-        cold.macroMemoryBytes = 0
+        cold.worlds.macroMemoryBytes = 0
         val streamed = macro(probe, 2, 0, 0, 8)
-        assertEquals(0, cold.macroCacheEntries)
+        assertEquals(0, cold.worlds.macroCacheEntries)
         assertEquals(compacted.header("etag"), streamed.header("etag"))
         assertContentEquals(streamed.body(), compacted.body(), "cached packet equals a fresh read of the same snapshot")
         assertEquals(304, macro(p, 2, 0, 0, 8, mapOf("If-None-Match" to compacted.header("etag"))).statusCode())
@@ -250,12 +250,12 @@ class MacroCacheColdGateTest {
 
     @Test fun `cold index builds are bounded by an independent small gate`() {
         val (server, p) = serve(filledStore(8))
-        val permits = server.coldIndexGate.availablePermits()
+        val permits = server.worlds.coldIndexGate.availablePermits()
         assertTrue(permits in 1..4, "small gate: $permits")
         val active = AtomicInteger()
         val peak = AtomicInteger()
         val builds = AtomicInteger()
-        server.beforeColdBuild = {
+        server.worlds.beforeColdBuild = {
             builds.incrementAndGet()
             val now = active.incrementAndGet()
             peak.accumulateAndGet(now) { a, b -> maxOf(a, b) }
@@ -278,14 +278,14 @@ class MacroCacheColdGateTest {
         }
         assertEquals(n, builds.get(), "one directory per world slot")
         assertTrue(peak.get() in 1..permits, "peak concurrent cold builds ${peak.get()} > $permits")
-        assertEquals(permits, server.coldIndexGate.availablePermits(), "all permits returned")
-        assertEquals(1, server.largeAggregateGate.availablePermits(), "independent of the large aggregate gate")
+        assertEquals(permits, server.worlds.coldIndexGate.availablePermits(), "all permits returned")
+        assertEquals(1, server.worlds.largeAggregateGate.availablePermits(), "independent of the large aggregate gate")
     }
 
     @Test fun `same-slot cold misses share one gated build`() {
         val (server, p) = serve(filledStore(8))
         val builds = AtomicInteger()
-        server.beforeColdBuild = {
+        server.worlds.beforeColdBuild = {
             builds.incrementAndGet()
             Thread.sleep(150)
         }
@@ -308,16 +308,16 @@ class MacroCacheColdGateTest {
 
     @Test fun `a saturated gate answers 503 after a bounded wait and recovers`() {
         val (server, p) = serve(filledStore(8))
-        val permits = server.coldIndexGate.availablePermits()
-        server.coldIndexWaitMillis = 150
+        val permits = server.worlds.coldIndexGate.availablePermits()
+        server.worlds.coldIndexWaitMillis = 150
         val release = CountDownLatch(1)
-        server.beforeColdBuild = { slot -> if ("blocked" in slot) release.await(20, TimeUnit.SECONDS) }
+        server.worlds.beforeColdBuild = { slot -> if ("blocked" in slot) release.await(20, TimeUnit.SECONDS) }
         val pool = Executors.newFixedThreadPool(permits)
         try {
             val held: List<Future<Int>> = (0 until permits).map { i -> pool.submit<Int> { frame(p, "wblocked$i").statusCode() } }
             val deadline = System.nanoTime() + 10_000_000_000L
-            while (server.coldIndexGate.availablePermits() > 0 && System.nanoTime() < deadline) Thread.sleep(5)
-            assertEquals(0, server.coldIndexGate.availablePermits())
+            while (server.worlds.coldIndexGate.availablePermits() > 0 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(0, server.worlds.coldIndexGate.availablePermits())
 
             val started = System.nanoTime()
             val busy = frame(p, "w7")
@@ -333,7 +333,7 @@ class MacroCacheColdGateTest {
             release.countDown()
             held.forEach { assertEquals(200, it.get(20, TimeUnit.SECONDS)) }
             assertEquals(200, frame(p, "w7").statusCode(), "failed builds are not cached; the retry succeeds")
-            assertEquals(permits, server.coldIndexGate.availablePermits())
+            assertEquals(permits, server.worlds.coldIndexGate.availablePermits())
         } finally {
             release.countDown()
             pool.shutdownNow()

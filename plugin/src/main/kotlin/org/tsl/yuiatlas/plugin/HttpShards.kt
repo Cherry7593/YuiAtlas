@@ -31,8 +31,6 @@ internal object HttpShards {
     val SHARD_MIN: Int = Math.floorDiv(Int.MIN_VALUE, SHARD_SPAN)
     val SHARD_MAX: Int = Math.floorDiv(Int.MAX_VALUE, SHARD_SPAN)
 
-    /** 规范十进制 i32：无 `+`、无前导零、无 `-0` */
-    private val INT = Regex("0|-?[1-9][0-9]{0,9}")
     private val GSON = Gson()
 
     init {
@@ -42,7 +40,7 @@ internal object HttpShards {
 
     /** query 里的分片坐标；非规范十进制或超出 i32 超区块可达范围时 null（→ 400） */
     fun parseShard(raw: String): Int? =
-        raw.takeIf(INT::matches)?.toLongOrNull()?.takeIf { it in SHARD_MIN..SHARD_MAX }?.toInt()
+        raw.queryInt()?.takeIf { it in SHARD_MIN..SHARD_MAX }
 
     fun shardOf(sc: Int): Int = Math.floorDiv(sc, SHARD_SPAN)
     fun shardOf(sc: Long): Int = Math.floorDiv(sc, SHARD_SPAN.toLong()).toInt()

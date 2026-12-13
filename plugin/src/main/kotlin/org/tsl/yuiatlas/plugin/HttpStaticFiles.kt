@@ -44,9 +44,8 @@ internal class HttpStaticFiles(
      * 另有 [gzip] 副本与独立强 ETag [gzipEtag]（不同字节不共用校验器）。
      */
     class Asset(val bytes: ByteArray, val gzip: ByteArray?) {
-        private val digest = HttpEncoding.digestTag(bytes)
-        val etag: String = "\"" + digest + "\""
-        val gzipEtag: String? = gzip?.let { "\"" + HttpEncoding.digestTag(it) + "\"" }
+        val etag: String = HttpEncoding.etag(bytes)
+        val gzipEtag: String? = gzip?.let { HttpEncoding.etag(it) }
         val weight: Long get() = bytes.size.toLong() + (gzip?.size ?: 0) + 256L
     }
 
@@ -71,9 +70,7 @@ internal class HttpStaticFiles(
             else -> return null
         }
         if (!rel.all(::safeSegment)) return null
-        if (rel.size == 1 || rel.last().indexOf('.') < 0) {
-            if (rel != listOf("index.html")) return null
-        }
+        if ('.' !in rel.last()) return null
         fromOverride(rel)?.let { return Content(rel.last(), null, it) }
         return classpathAsset(rel)?.let { Content(rel.last(), it, null) }
     }
@@ -88,7 +85,7 @@ internal class HttpStaticFiles(
         val key = rel.joinToString("/")
         return try {
             cache.getOrBuild(key, JAR_TAG, Asset::weight) {
-                val bytes = fromClasspath(rel) ?: throw Missing()
+                val bytes = fromClasspath(key) ?: throw Missing()
                 Asset(bytes, gzipCopy(rel.last(), bytes))
             }
         } catch (_: Missing) {
@@ -113,8 +110,8 @@ internal class HttpStaticFiles(
         }
     }
 
-    private fun fromClasspath(rel: List<String>): ByteArray? {
-        val name = "web/" + rel.joinToString("/")
+    private fun fromClasspath(key: String): ByteArray? {
+        val name = "web/$key"
         return try {
             val url = loader.getResource(name) ?: return null
             if (url.protocol == "file" && Files.isDirectory(Path.of(url.toURI()))) return null
@@ -157,8 +154,8 @@ internal class HttpStaticFiles(
             "js" to "text/javascript; charset=utf-8",
             "mjs" to "text/javascript; charset=utf-8",
             "css" to "text/css; charset=utf-8",
-            "json" to "application/json; charset=utf-8",
-            "map" to "application/json; charset=utf-8",
+            "json" to JSON,
+            "map" to JSON,
             "txt" to "text/plain; charset=utf-8",
             "wasm" to "application/wasm",
             "png" to "image/png",

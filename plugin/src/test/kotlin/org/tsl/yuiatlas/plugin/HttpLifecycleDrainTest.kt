@@ -101,7 +101,7 @@ class HttpLifecycleDrainTest {
         assertEquals(0, s.workerCount)
         assertEquals(0, s.wsWriterCount)
         assertFalse(s.reaperRunning)
-        assertEquals(0, s.derivedCacheEntries)
+        assertEquals(0, s.worlds.derivedCacheEntries)
     }
 
     @Test
@@ -184,6 +184,32 @@ class HttpLifecycleDrainTest {
         } finally {
             sockets.forEach { it.close() }
         }
+    }
+
+    @Test
+    fun `forced shutdown releases a session even when its initial snapshot is stalled`() {
+        val entered = CountDownLatch(1)
+        val api = object : AtlasApi by SlowApi(releaseAll, null) {
+            override fun snapshot(): String {
+                entered.countDown()
+                releaseAll.await(15, TimeUnit.SECONDS)
+                return "{}"
+            }
+        }
+        val s = server(api, graceMillis = 100)
+        openWebSocket(s.localPort).use { sock ->
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(1, s.wsCount)
+            s.broadcast("queued")
+            s.close()
+            assertEquals(0, s.wsCount)
+            assertEquals(0, s.wsWriterCount)
+            assertConnectionClosed(sock.getInputStream())
+        }
+        releaseAll.countDown()
+        awaitZero("workers") { s.workerCount }
+        assertEquals(0, s.activeRequestCount)
+        assertEquals(0, s.wsWriterCount)
     }
 
     @Test

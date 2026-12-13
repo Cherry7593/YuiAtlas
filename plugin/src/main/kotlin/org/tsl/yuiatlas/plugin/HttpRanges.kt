@@ -83,13 +83,4 @@ internal object EntityTags {
         val cur = opaque(current)
         return parseList(header).any { opaque(it) == cur }
     }
-
-    /** If-Range：ETag 形式需强匹配；日期形式需与 Last-Modified 精确一致 */
-    fun ifRange(header: String, current: String, lastModifiedMillis: Long?): Boolean {
-        val v = header.trim()
-        if (v.startsWith("\"")) return !current.startsWith("W/") && v == current
-        if (v.startsWith("W/")) return false
-        val date = HttpDates.parse(v) ?: return false
-        return lastModifiedMillis != null && date / 1000 == lastModifiedMillis / 1000
-    }
 }

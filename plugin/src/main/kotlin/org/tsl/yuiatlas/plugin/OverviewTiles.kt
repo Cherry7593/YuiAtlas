@@ -38,16 +38,11 @@ object OverviewTiles {
         override fun toString() = "$level/$x/$z"
     }
 
-    private val INT = Regex("0|-?[1-9][0-9]{0,9}")
-
-    private fun Map<String, String>.int(name: String): Int? =
-        this[name]?.takeIf(INT::matches)?.toLongOrNull()?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
-
     /** 严格解析；`level` 0..7，`x`/`z` 为规范 i32 且瓦片的超区块范围不越出 i32；否则 null（→ 400） */
     fun parse(query: Map<String, String>): Tile? {
-        val level = query.int("level")?.takeIf { it in 0..MAX_LEVEL } ?: return null
-        val x = query.int("x") ?: return null
-        val z = query.int("z") ?: return null
+        val level = query["level"]?.queryInt()?.takeIf { it in 0..MAX_LEVEL } ?: return null
+        val x = query["x"]?.queryInt() ?: return null
+        val z = query["z"]?.queryInt() ?: return null
         val side = BASE_SPAN.toLong() shl level
         val ok = { v: Int -> v.toLong() * side >= Int.MIN_VALUE && (v.toLong() + 1) * side - 1 <= Int.MAX_VALUE }
         return Tile(level, x, z).takeIf { ok(x) && ok(z) }

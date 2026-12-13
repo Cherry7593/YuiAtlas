@@ -179,12 +179,19 @@ class StaticAssetCacheTest {
         assertEquals("none", first.header("accept-ranges"))
         assertContentEquals(v1, first.body())
 
-        val v2 = "console.log('override v2 edited');\n".repeat(80).toByteArray(UTF_8)
+        // More than two full buffers and a short tail: reused bytes must not bleed into the next response.
+        val v2 = ByteArray(2 * HttpLimits().chunkSize + 73) { (it * 31 + it / 257).toByte() }
         Files.write(file, v2)
         val second = p.exchange("GET", js, gz)
         assertContentEquals(v2, second.body())
         assertEquals(v2.size.toString(), second.header("content-length"))
         assertEquals(0L, server.staticLoads, "the jar is never consulted while the override exists")
+
+        Files.write(file, ByteArray(0))
+        val empty = p.exchange("GET", js)
+        assertEquals(200, empty.statusCode())
+        assertEquals("0", empty.header("content-length"))
+        assertEquals(0, empty.body().size)
 
         Files.delete(file)
         val fallback = p.exchange("GET", js, gz)

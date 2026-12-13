@@ -9,6 +9,12 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets.UTF_8
 
+private val QUERY_INT = Regex("0|-?[1-9][0-9]{0,9}")
+
+/** ASCII 十进制 i32；旧版 /frame、/macro 还接受 -0，分片与概览坐标要求规范表示。 */
+internal fun String.queryInt(allowNegativeZero: Boolean = false): Int? =
+    if (allowNegativeZero && this == "-0") 0 else takeIf(QUERY_INT::matches)?.toIntOrNull()
+
 /** 请求阶段的协议错误：回复对应状态码后关闭连接 */
 internal class HttpException(val status: Int, message: String) : Exception(message)
 
@@ -84,13 +90,12 @@ internal class HttpInput(private val socket: Socket, size: Int = 8 * 1024) {
  * 已解析的请求头。头名统一小写，重复头按 ", " 合并。
  * [segments] 为逐段百分号解码后的路径段；编码非法或含控制字符时为 null。
  */
-internal class HttpRequest(
+internal class HttpRequest private constructor(
     val method: String,
-    val target: String,
-    val version: String,
-    val headers: Map<String, String>,
+    private val version: String,
+    private val headers: Map<String, String>,
     val rawPath: String,
-    val rawQuery: String?,
+    rawQuery: String?,
 ) {
     val query: Map<String, String> by lazy { parseQuery(rawQuery) }
 
@@ -175,7 +180,7 @@ internal class HttpRequest(
             }
 
             val (rawPath, rawQuery) = splitTarget(method, target)
-            return HttpRequest(method, target, version, headers, rawPath, rawQuery)
+            return HttpRequest(method, version, headers, rawPath, rawQuery)
         }
 
         private fun splitTarget(method: String, target: String): Pair<String, String?> {

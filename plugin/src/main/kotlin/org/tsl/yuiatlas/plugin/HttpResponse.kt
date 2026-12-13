@@ -5,7 +5,6 @@ import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneOffset
-import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.HexFormat
 import java.util.Locale
@@ -20,8 +19,6 @@ internal class HttpResponseHead(val status: Int) {
         fields += name to value
         return this
     }
-
-    fun get(name: String): String? = fields.firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
 
     fun encode(): ByteArray {
         val sb = StringBuilder(256)
@@ -45,7 +42,6 @@ internal object HttpStatus {
         200 -> "OK"
         204 -> "No Content"
         206 -> "Partial Content"
-        301 -> "Moved Permanently"
         304 -> "Not Modified"
         400 -> "Bad Request"
         401 -> "Unauthorized"
@@ -73,16 +69,7 @@ internal object HttpDates {
     private val FORMAT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
 
-    fun format(epochMillis: Long): String = FORMAT.format(Instant.ofEpochMilli(epochMillis))
-
-    fun now(): String = format(System.currentTimeMillis())
-
-    /** 解析 IMF-fixdate / RFC 1123；失败返回 null（按规范忽略该条件头） */
-    fun parse(value: String): Long? = try {
-        ZonedDateTime.parse(value.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-    } catch (_: Exception) {
-        null
-    }
+    fun now(): String = FORMAT.format(Instant.now())
 }
 
 internal object HttpEncoding {
@@ -110,7 +97,15 @@ internal object HttpEncoding {
         return out.toByteArray()
     }
 
+    fun etag(bytes: ByteArray, contentType: String? = null): String = "\"${digestTag(bytes, contentType)}\""
+
     /** 内容摘要强 ETag，不含引号：sha256 前 32 位十六进制 */
-    fun digestTag(bytes: ByteArray): String =
-        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)).substring(0, 32)
+    fun digestTag(bytes: ByteArray, contentType: String? = null): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        if (contentType != null) {
+            digest.update(contentType.toByteArray(Charsets.UTF_8))
+            digest.update(0.toByte())
+        }
+        return HexFormat.of().formatHex(digest.digest(bytes), 0, 16)
+    }
 }

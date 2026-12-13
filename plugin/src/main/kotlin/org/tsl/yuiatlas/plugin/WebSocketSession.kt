@@ -5,7 +5,6 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.concurrent.LinkedBlockingDeque
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -30,8 +29,6 @@ internal class WebSocketSession(
     private val queue = LinkedBlockingDeque<ByteArray>()
     private val queuedFrames = AtomicInteger()
     private val queuedBytes = AtomicLong()
-    private val closing = AtomicBoolean()
-    private val finished = AtomicBoolean()
 
     @Volatile
     private var open = true
@@ -44,21 +41,16 @@ internal class WebSocketSession(
 
     private var writer: Thread? = null
 
-    val isOpen: Boolean get() = open && !closing.get()
+    private val closing: Boolean get() = closeFrame != null
 
     /** 非阻塞入队一个已编码帧；会话已关闭或因超限断开时返回 false */
-    fun send(frame: ByteArray): Boolean {
-        if (!open || closing.get()) return false
-        return enqueue(frame, first = false, force = false)
-    }
+    fun send(frame: ByteArray): Boolean = enqueue(frame, first = false)
 
     /** 插到队首，用于握手后的首帧快照，保证其先于此前排队的广播发出 */
-    fun sendFirst(frame: ByteArray): Boolean {
-        if (!open || closing.get()) return false
-        return enqueue(frame, first = true, force = false)
-    }
+    fun sendFirst(frame: ByteArray): Boolean = enqueue(frame, first = true)
 
-    private fun enqueue(frame: ByteArray, first: Boolean, force: Boolean): Boolean {
+    private fun enqueue(frame: ByteArray, first: Boolean, force: Boolean = false): Boolean {
+        if (!open || (!force && closing)) return false
         val frames = queuedFrames.incrementAndGet()
         val bytes = queuedBytes.addAndGet(frame.size.toLong())
         if (!force && (frames > limits.wsMaxQueuedFrames || bytes > limits.wsMaxQueuedBytes)) {
@@ -73,22 +65,26 @@ internal class WebSocketSession(
     }
 
     /** 发起关闭握手；code 为 null 时发送空载荷关闭帧。可重复调用，只生效一次 */
+    @Synchronized
     fun close(code: Int?, reason: String) {
-        if (!closing.compareAndSet(false, true)) return
+        if (!open || closing) return
         closeDeadline = System.nanoTime() + maxOf(limits.closeGraceMillis, 100L) * 1_000_000
         val frame = WebSocketCodec.encode(WebSocketCodec.OP_CLOSE, WebSocketCodec.closePayload(code, reason))
+        // Publish the frame and deadline together; readers must never see closing with a zero deadline.
         closeFrame = frame
-        if (open) enqueue(frame, first = false, force = true)
+        enqueue(frame, first = false, force = true)
     }
 
     /** 立即断开，不做关闭握手 */
     fun abort() {
         open = false
+        queue.clear()
         queue.offerLast(WAKE)
         conn.abort()
     }
 
     fun startWriter() {
+        if (!open) return
         writerCount.incrementAndGet()
         try {
             writer = Thread.ofVirtual().name("YuiAtlas-ws-writer").start { runWriter() }
@@ -143,12 +139,12 @@ internal class WebSocketSession(
         var textBuffer: ByteArrayOutputStream? = null
         try {
             while (open) {
-                val waitMillis = if (closing.get()) (closeDeadline - System.nanoTime()) / 1_000_000 else limits.wsPingIntervalMillis
+                val waitMillis = if (closing) (closeDeadline - System.nanoTime()) / 1_000_000 else limits.wsPingIntervalMillis
                 if (waitMillis <= 0) break
                 val ready = try {
                     conn.input.awaitByte(waitMillis)
                 } catch (_: SocketTimeoutException) {
-                    if (closing.get()) break
+                    if (closing) break
                     if ((System.nanoTime() - lastSeen) / 1_000_000 >= limits.wsIdleTimeoutMillis) {
                         close(1001, "idle timeout")
                     } else {
@@ -212,20 +208,14 @@ internal class WebSocketSession(
     }
 
     private fun finish() {
-        if (!finished.compareAndSet(false, true)) return
-        val pendingClose = closeFrame != null && open
-        if (pendingClose) {
-            queue.offerLast(WAKE)
+        if (closing && open) {
             try {
                 writer?.join(Duration.ofMillis(maxOf(limits.closeGraceMillis, 100L)))
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
         }
-        open = false
-        queue.clear()
-        queue.offerLast(WAKE)
-        conn.abort()
+        abort()
     }
 
     private companion object {

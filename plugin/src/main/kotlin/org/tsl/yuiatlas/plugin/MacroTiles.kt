@@ -41,10 +41,7 @@ internal object MacroTiles {
         val minScZ: Long get() = mz.toLong() * span
     }
 
-    private val INT = Regex("-?(0|[1-9][0-9]{0,9})")
-
-    private fun Map<String, String>.int(name: String): Int? = this[name]?.takeIf(INT::matches)?.toLongOrNull()
-        ?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
+    private fun Map<String, String>.int(name: String): Int? = this[name]?.queryInt(allowNegativeZero = true)
 
     /** `/frame` 严格解析：`lod` 0..4，`x`/`z` 为 i32 十进制；否则 null（→ 400） */
     fun parseFrame(query: Map<String, String>): FrameQuery? {

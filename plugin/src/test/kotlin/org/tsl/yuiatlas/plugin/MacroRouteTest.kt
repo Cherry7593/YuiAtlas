@@ -135,6 +135,14 @@ class MacroRouteTest {
         }
     }
 
+    @Test fun `negative zero remains a legacy frame and macro spelling only`() {
+        val query = mapOf("lod" to "1", "x" to "-0", "z" to "0", "level" to "1")
+        assertEquals(MacroTiles.FrameQuery(1, 0, 0), MacroTiles.parseFrame(query))
+        assertEquals(MacroTiles.Query(1, 0, 0, 8), MacroTiles.parse(query + mapOf("mx" to "-0", "mz" to "0", "span" to "8")))
+        assertEquals(null, HttpShards.parseShard("-0"))
+        assertEquals(null, OverviewTiles.parse(query))
+    }
+
     @Test fun `an area without superchunks is a valid 18-byte empty packet`() {
         val p = serve(filledStore(8))
         for ((mx, mz, span) in listOf(Triple(1, 0, 8), Triple(-1, -1, 16), Triple(Int.MAX_VALUE, Int.MIN_VALUE, 16))) {

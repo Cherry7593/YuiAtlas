@@ -33,7 +33,7 @@ interface YuiAtlasApi {
     /** 删除所有世界中 owner 等于 [owner] 的标记图层 */
     fun clearMarkerSetsByOwner(owner: String)
 
-    /** 注册（或替换）网页扩展静态资源，经 `/api/v1/ext/{namespace}/{path}` 对外提供；单个最大 4 MiB，全部合计最大 64 MiB */
+    /** 注册（或替换）网页扩展静态资源，经 `/api/v1/ext/{namespace}/{path}` 对外提供；单个最大 32 MiB，全部合计最大 256 MiB */
     fun registerWebAsset(namespace: String, path: String, contentType: String, bytes: ByteArray)
 
     /** 让地图页自动加载一个已注册的 JavaScript 资源（必须先 [registerWebAsset]，类型为 `text/javascript`） */

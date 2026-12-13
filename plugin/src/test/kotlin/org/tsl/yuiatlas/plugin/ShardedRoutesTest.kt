@@ -496,13 +496,13 @@ class ShardedRoutesTest {
             val f = ok(get(p, Routes.frame(0, x, 0)), "frame shard $i")
             assertContentEquals(storedFrame(store, 0, x, 0), frameBody(f.body()).bytes, "frame shard $i")
             assertEquals(listOf(x to 0), ycr1(ok(get(p, Routes.coords(i, 0)), "coords shard $i").body()))
-            assertTrue(server.derivedCacheEntries <= 64, "entries ${server.derivedCacheEntries} after shard $i")
-            assertTrue(server.derivedCacheBytes <= server.derivedCacheBudget, "bytes ${server.derivedCacheBytes} after shard $i")
+            assertTrue(server.worlds.derivedCacheEntries <= 64, "entries ${server.worlds.derivedCacheEntries} after shard $i")
+            assertTrue(server.worlds.derivedCacheBytes <= server.worlds.derivedCacheBudget, "bytes ${server.worlds.derivedCacheBytes} after shard $i")
         }
         // 72 个分片各建过帧目录与坐标（>64 个不同槽），仍 ≤64 条即证明真实淘汰；被淘汰的分片 0 按需重建且正确
         assertContentEquals(storedFrame(store, 0, 0, 0), frameBody(ok(get(p, Routes.frame(0, 0, 0)), "frame shard 0 again").body()).bytes)
         assertEquals(listOf(0 to 0), ycr1(ok(get(p, Routes.coords(0, 0)), "coords shard 0 again").body()))
-        assertTrue(server.derivedCacheEntries > 0 && server.derivedCacheEntries <= 64, "entries ${server.derivedCacheEntries}")
-        assertTrue(server.derivedCacheBytes <= server.derivedCacheBudget)
+        assertTrue(server.worlds.derivedCacheEntries > 0 && server.worlds.derivedCacheEntries <= 64, "entries ${server.worlds.derivedCacheEntries}")
+        assertTrue(server.worlds.derivedCacheBytes <= server.worlds.derivedCacheBudget)
     }
 }

@@ -153,7 +153,7 @@ class OverviewRouteTest {
         val threads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         service.beforeJob = { thread, _ -> threads += thread; gate.await(10, TimeUnit.SECONDS) }
         val (server, probe, _) = serve(st, service)
-        server.overviewWaitMillis = 100
+        server.worlds.overviewWaitMillis = 100
         val tiles = listOf(0 to 0, 1 to 0, 0 to 1, 1 to 1).map { (x, z) -> path(0, x, z) } + listOf(path(1, 0, 0), path(2, 0, 0))
         val pool = Executors.newFixedThreadPool(tiles.size)
         val started = System.nanoTime()
@@ -229,7 +229,7 @@ class OverviewRouteTest {
         // every build sleeps just under the wait budget, then the shard changes under it (→ stale, retried)
         service.beforeJob = { _, _ -> Thread.sleep(280); synchronized(this) { st.putAll(listOf(sc(1, 0, height++)), 2) } }
         val (server, probe, _) = serve(st, service)
-        server.overviewWaitMillis = 300
+        server.worlds.overviewWaitMillis = 300
         val t0 = System.nanoTime()
         assertEquals(503, probe.exchange("GET", path(0, 0, 0)).statusCode())
         val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
