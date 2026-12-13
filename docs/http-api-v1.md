@@ -103,6 +103,7 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 {
   "version": "0.1.0",
   "serverName": "示例服",
+  "avatarUrl": "https://minotar.net/helm/{uuid}/64",
   "resourcesHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "onlinePlayers": 1,
   "timeMs": 1710000000000,
@@ -122,6 +123,7 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 }
 ```
 
+- `avatarUrl`（可选）：`live.avatar-url` 指定的 HTTP(S) 头像图片模板。浏览器直接加载，替换 `{uuid}`（无连字符 32 位）、`{uuid-dashed}`（带连字符）和 `{name}`（URL 编码的玩家名）。缺失或为空时显示彩色首字母，旧客户端可忽略。
 - `dimension`：`overworld` | `nether` | `end`。
 - `spawn`：三个 JSON number，世界坐标。
 - `etag`：该世界当前 VMAP 快照的强 ETag **字符串值（含引号）**，与 `map.vmap` 响应头 `ETag` 相同。

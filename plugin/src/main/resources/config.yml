@@ -33,6 +33,9 @@ resources:
   resource-packs: []
 
 live:
+  # 玩家头像图片地址模板，留空显示彩色首字母。支持 {uuid}（无连字符 32 位）、{uuid-dashed}（带连字符）、{name}（玩家名）。
+  # 示例：https://minotar.net/helm/{uuid}/64。浏览器会直接请求该地址，模板公开，请勿包含密钥。
+  avatar-url: ''
   # 网页上玩家位置的刷新间隔，单位毫秒
   player-update-interval-ms: 1000
   # 不显示旁观模式的玩家

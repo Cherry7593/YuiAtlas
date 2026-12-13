@@ -32,6 +32,7 @@ data class LiveSettings(
     val playerUpdateIntervalMs: Long,
     val hideSpectators: Boolean,
     val hideVanished: Boolean,
+    val avatarUrl: String = "",
 ) {
     /** Update interval in server ticks (50 ms each), rounded up, at least 1. */
     val intervalTicks: Long get() = ((playerUpdateIntervalMs + 49) / 50).coerceAtLeast(1)
@@ -81,6 +82,7 @@ data class AtlasConfig(
         const val DEFAULT_PLAYER_UPDATE_INTERVAL_MS = 1000L
         const val MAX_THREADS = 64
         private const val DEFAULTS_KEY = "default"
+        private val AVATAR_URL = Regex("https?://[^\\s/?#]+\\S*", RegexOption.IGNORE_CASE)
         private val PUBLIC_URL = Regex("https?://[^\\s/?#]+(/[^\\s?#]*)?", RegexOption.IGNORE_CASE)
 
         /**
@@ -141,6 +143,10 @@ data class AtlasConfig(
                 ),
                 hideSpectators = r.bool(root, "live.hide-spectators", true),
                 hideVanished = r.bool(root, "live.hide-vanished", true),
+                avatarUrl = r.string(root, "live.avatar-url", "").let { url ->
+                    if (url.isEmpty() || AVATAR_URL.matches(url)) url
+                    else "".also { warn("配置 live.avatar-url 无效，需以 http:// 或 https:// 开头，已改为未配置") }
+                },
             )
 
             val worldsSection = root.getConfigurationSection("worlds")

@@ -55,7 +55,7 @@ class AtlasConfigTest {
         )
         assertEquals(setOf("vanilla-jar", "resource-packs"), root.getConfigurationSection("resources")!!.getKeys(false))
         assertEquals(
-            setOf("player-update-interval-ms", "hide-spectators", "hide-vanished"),
+            setOf("avatar-url", "player-update-interval-ms", "hide-spectators", "hide-vanished"),
             root.getConfigurationSection("live")!!.getKeys(false),
         )
     }
@@ -69,6 +69,20 @@ class AtlasConfigTest {
         assertEquals(ResourceSettings(null, emptyList()), cfg.resources)
         assertEquals(LiveSettings(1000L, true, true), cfg.live)
         assertEquals(WorldSettings(), cfg.world("world"))
+    }
+
+    @Test
+    fun `avatar templates require HTTP or HTTPS`() {
+        for (url in listOf("", "http://localhost:8080/{uuid}", "HTTPS://example.org/{uuid-dashed}?name={name}")) {
+            val (cfg, warnings) = parse("live:\n  avatar-url: ' $url '")
+            assertEquals(url, cfg.live.avatarUrl)
+            assertTrue(warnings.isEmpty())
+        }
+        for (url in listOf("//host/{uuid}", "data:image/png,abc", "ftp://host", "https://", "https://bad host")) {
+            val (cfg, warnings) = parse("live:\n  avatar-url: '$url'")
+            assertEquals("", cfg.live.avatarUrl)
+            assertTrue(warnings.single().contains("live.avatar-url"))
+        }
     }
 
     @Test

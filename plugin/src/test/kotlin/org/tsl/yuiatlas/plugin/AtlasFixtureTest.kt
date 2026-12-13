@@ -82,6 +82,7 @@ class AtlasFixtureTest {
             data = temp,
             version = "fixture",
             serverName = "Fixture",
+            avatarUrl = "https://example.org/{uuid}",
             worlds = mapOf(worldId to world),
             threads = 2,
             flushSeconds = 3600,
@@ -146,6 +147,7 @@ class AtlasFixtureTest {
         val metaJson = JsonParser.parseString(meta.text()).asJsonObject
         val bakedHash = http.exchange("GET", "/api/v1/resources/baked.json", mapOf("Accept-Encoding" to "identity"))
             .header("etag").trim('"')
+        assertEquals("https://example.org/{uuid}", metaJson.get("avatarUrl").asString)
         assertEquals(bakedHash, metaJson.get("resourcesHash").asString)
         assertTrue(meta.text().contains(worldId), "meta should list $worldId: ${meta.text().take(300)}")
     }
