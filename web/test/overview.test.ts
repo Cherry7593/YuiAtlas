@@ -3,6 +3,8 @@ import { emptyMesh, type MeshResult } from '../src/mesh/vertex';
 import { overviewEtag, sha256Hex, tileBlocks, tileShards, type OverviewMember } from '../src/net/overview';
 import type { ShardView } from '../src/net/shards';
 import { HttpError } from '../src/net/api';
+import { MapUpdates } from '../src/net/mapUpdates';
+import { WorldView } from '../src/stream/worldView';
 import { CancelledError, VmapClient, type ClientState, type FrameData, type MacroData, type OverviewTileBody, type SnapshotChange } from '../src/net/vmapClient';
 import { Camera, MAX_DISTANCE } from '../src/render/camera';
 import { initRenderer, type Renderer } from '../src/render/renderer';
@@ -79,6 +81,19 @@ async function settle(l: OverviewLayer, c: Camera, t0 = 0, frames = 20): Promise
   }
   return t;
 }
+
+it('closes decoded bitmaps even when the GPU refuses an upload', async () => {
+  let closed = 0;
+  const target = new Target();
+  target.putOverview = () => { throw new Error('GPU allocation failed'); };
+  const { layer: l } = layer(undefined, target, { decode: async () => ({ close() { closed++; } }), concurrency: 1 });
+  l.updateCamera(camera(60_000), W, H, 64, 0);
+  await flush(); await flush();
+  expect(closed).toBe(1);
+  expect(l.gpuBytes).toBe(0);
+  expect(l.shown).toEqual([]);
+  l.dispose();
+});
 
 describe('composite tile version', () => {
   it('matches the server (SHA-256 over resourcesHash, tile and member shard ETags)', () => {
@@ -288,6 +303,27 @@ describe('OverviewLayer: versions, backoff and draw bound', () => {
 });
 
 describe('WorldStream pause (2D only)', () => {
+  it('resumes terrain and restores the legacy ceiling after a high opening view discovers a 404', async () => {
+    const big = new BigWorld();
+    const client = big as unknown as VmapClient;
+    const c = camera(MAX_DISTANCE);
+    const { source, layer: overview } = layer();
+    source.answer = '404';
+    const stream = new WorldStream(client, pool, renderer, () => {});
+    const updates = new MapUpdates('w', client, () => {}, () => {});
+    const view = new WorldView(client, stream, overview, updates, c, () => ({}));
+    view.update(0, W, H, 'overworld');
+    expect(view.alpha).toBe(0);
+    expect(c.maxDistance).toBe(100_000);
+    expect(big.macroRequests).toBe(0);
+    await flush();
+    expect(view.update(120, W, H, 'overworld')).toBeUndefined();
+    expect(c.maxDistance).toBe(6000);
+    expect(view.alpha).toBe(1);
+    expect(big.macroRequests).toBeGreaterThan(0);
+    view.dispose();
+  });
+
   it('cancels running 3D work and starts nothing new, also when cancelled tasks settle', async () => {
     const client = new BigWorld();
     client.hold = true;
@@ -386,6 +422,8 @@ describe('renderer: 2D under 3D', () => {
 type Coord = [number, number];
 /** Lazy sharded client double: every shard of the 100k world is full; `/coords` loads, macro and frame requests are counted and answered at once. */
 class BigWorld {
+  setFirstView() {}
+  dispose() {}
   readonly sharded = true;
   dimension = 0;
   state: ClientState = 'ready';

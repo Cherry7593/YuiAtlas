@@ -21,7 +21,7 @@ import { HttpError } from '../net/api';
 import { OVERVIEW_MAX_LEVEL, OVERVIEW_PX, overviewEtag, tileBlocks, type OverviewMember } from '../net/overview';
 import type { OverviewTileBody } from '../net/vmapClient';
 import type { Camera } from '../render/camera';
-import { boxVisible, frustumPlanes, mat4, multiply, perspective, viewRotation } from '../render/math';
+import { boxVisible, frustumPlanes, mat4, multiply, perspective, smoothstep, viewRotation } from '../render/math';
 
 /** Above this camera height only the 2D map is drawn (3D paused). */
 export const OVERVIEW_ONLY_HEIGHT = 3000;
@@ -32,11 +32,11 @@ export const OVERVIEW_MAX_TILES = 40;
 /** Concurrent tile requests. */
 export const OVERVIEW_CONCURRENCY = 6;
 /** GPU bytes of one resident tile texture (RGBA8 plus its mip chain). */
-export const OVERVIEW_TILE_BYTES = Math.ceil(OVERVIEW_PX * OVERVIEW_PX * 4 * 4 / 3);
+const OVERVIEW_TILE_BYTES = Math.ceil(OVERVIEW_PX * OVERVIEW_PX * 4 * 4 / 3);
 /** Default texture budget (光影); presets scale it (see `STREAM_QUALITY_PRESETS`). */
 export const OVERVIEW_BUDGET_BYTES = 96 * 1024 * 1024;
 /** A tile whose shards changed is refetched at most this often. */
-export const OVERVIEW_REFRESH_MS = 20_000;
+const OVERVIEW_REFRESH_MS = 20_000;
 /** Shortest time between two plans (loads finishing re-run the display selection at once). */
 export const OVERVIEW_PLAN_MS = 100;
 /** Ground plane height per dimension (the 2D map is drawn flat at this Y). */
@@ -45,9 +45,7 @@ export const OVERVIEW_PLANE_Y: Record<string, number> = { overworld: 64, nether:
 /** 3D terrain opacity for a camera height above its ground reference: 1 low, 0 high, smoothstep between the bands. */
 export function terrainAlpha(height: number): number {
   if (!(height > OVERVIEW_BLEND_HEIGHT)) return 1;
-  if (height >= OVERVIEW_ONLY_HEIGHT) return 0;
-  const t = (OVERVIEW_ONLY_HEIGHT - height) / (OVERVIEW_ONLY_HEIGHT - OVERVIEW_BLEND_HEIGHT);
-  return t * t * (3 - 2 * t);
+  return smoothstep(OVERVIEW_ONLY_HEIGHT, OVERVIEW_BLEND_HEIGHT, height);
 }
 
 /** Tile level whose pixels are about one screen pixel at `distance` (level k: 4·2^k blocks per tile pixel). */
@@ -57,10 +55,10 @@ export function overviewLevel(distance: number, fov: number, viewportH: number):
   return Math.max(0, Math.min(OVERVIEW_MAX_LEVEL, Number.isFinite(level) ? level : 0));
 }
 
-export interface OverviewTile { key: string; level: number; x: number; z: number; priority: number }
+interface OverviewTile { key: string; level: number; x: number; z: number; priority: number }
 export const tileKey = (level: number, x: number, z: number) => `${level}/${x}/${z}`;
 
-export interface OverviewView {
+interface OverviewView {
   eye: readonly [number, number, number];
   forward: readonly [number, number, number];
   fov: number;
@@ -148,7 +146,7 @@ export interface OverviewTarget {
 interface Resident { etag: string; bytes: number; used: number; loadedAt: number; empty: boolean }
 interface Task { abort: AbortController }
 
-export interface OverviewLayerOptions {
+interface OverviewLayerOptions {
   budgetBytes?: number;
   maxTiles?: number;
   concurrency?: number;
@@ -176,8 +174,6 @@ export class OverviewLayer {
   private disposed = false;
   private now = 0;
   private lastPlan = -Infinity;
-  /** Requests answered (200 or 204), for diagnostics and tests. */
-  fetched = 0;
 
   constructor(private readonly source: OverviewSource, private readonly target: OverviewTarget, private resourcesHash: string,
     options: OverviewLayerOptions = {}) {
@@ -211,6 +207,12 @@ export class OverviewLayer {
     this.lastPlan = -Infinity;
   }
 
+  /** Skip both the view snapshot and planner allocations between planning deadlines. */
+  updateCamera(camera: Camera, width: number, height: number, planeY: number, now: number): void {
+    this.now = now;
+    if (now - this.lastPlan >= OVERVIEW_PLAN_MS) this.update(viewOfCamera(camera, width, height, planeY), now);
+  }
+
   /** Replans for `view` (at most every `OVERVIEW_PLAN_MS`) and starts the most urgent loads. */
   update(view: OverviewView, now: number): void {
     this.now = now;
@@ -240,6 +242,10 @@ export class OverviewLayer {
     this.tasks.clear();
     for (const [k, r] of this.residents) if (!r.empty) this.target.removeOverview(k);
     this.residents.clear();
+    this.etags.clear();
+    this.exists = null;
+    this.failures.clear();
+    this.wanted = [];
     this.shown = [];
     this.bytes = 0;
   }
@@ -273,7 +279,6 @@ export class OverviewLayer {
       const res = await this.source.fetchOverview(t.level, t.x, t.z, etag, task.abort.signal);
       if (this.tasks.get(t.key) !== task || this.disposed) return;
       if (res === undefined) return; // 404: the layer turns inactive
-      this.fetched++;
       // Recorded under the version the server actually served: a newer one than the URL named is refetched once the
       // local shard table catches up, never mistaken for the requested version.
       const served = res.etag;
@@ -283,16 +288,19 @@ export class OverviewLayer {
         return;
       }
       const image = await this.decode(res.body);
-      if (this.tasks.get(t.key) !== task || this.disposed) { (image as { close?: () => void }).close?.(); return; }
-      this.target.putOverview(t.key, image, t.x * size, t.z * size, size);
-      (image as { close?: () => void }).close?.();
+      try {
+        if (this.tasks.get(t.key) !== task || this.disposed) return;
+        this.target.putOverview(t.key, image, t.x * size, t.z * size, size);
+      } finally {
+        if ('close' in image) image.close();
+      }
       this.install(t.key, { etag: served, bytes: OVERVIEW_TILE_BYTES, used: this.now, loadedAt: this.now, empty: false });
     } catch (e) {
       if (task.abort.signal.aborted || this.disposed) return;
       const prev = this.failures.get(t.key);
       const count = (prev?.count ?? 0) + 1;
       // 503: the server is still generating (honour its Retry-After); anything else backs off exponentially (≤ 1 min).
-      const retryAfter = (e as { retryAfterMs?: number }).retryAfterMs ?? 1000;
+      const retryAfter = e instanceof HttpError && 'retryAfterMs' in e && typeof e.retryAfterMs === 'number' ? e.retryAfterMs : 1000;
       const wait = e instanceof HttpError && e.status === 503 ? Math.max(retryAfter, 1000 * Math.min(4, count)) : Math.min(60_000, 2000 * 2 ** (count - 1));
       this.failures.set(t.key, { count, until: this.now + wait });
     } finally {
