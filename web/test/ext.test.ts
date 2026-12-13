@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createBridge, loadExtensions, type ExtensionDocument } from '../src/ext/bridge';
 import { LayerStore } from '../src/ext/layers';
 import { inRange, markerDistance, parseMarker, parseMarkerSets, safeIconUrl, type LineMarker, type ShapeMarker } from '../src/ext/markerSets';
-import { drawVectors, projectPolygon, projectPolyline, type Clip, type VectorContext } from '../src/ext/vectorLayer';
+import { drawVectors, projectPolygon, projectPolyline, shapeFillAlpha, SHAPE_FILL_FADE_END, SHAPE_FILL_FADE_START, SHAPE_FILL_MAX_ALPHA, type Clip, type VectorContext } from '../src/ext/vectorLayer';
 import type { WorldMeta } from '../src/net/api';
 import { LiveSocket, type SocketLike } from '../src/net/liveSocket';
 import { Camera } from '../src/render/camera';
@@ -117,6 +117,35 @@ describe('vector layer projection', () => {
     expect(calls).toContain('fillStyle=rgba(0, 128, 255, 0.5)');
     expect(calls.filter(c => c === 'fill()')).toHaveLength(2); // bottom and top faces
     expect(calls.filter(c => c === 'stroke()')).toHaveLength(4); // line, bottom, top, vertical edges
+  });
+
+  it('caps polygon fill opacity and fades it out completely when zoomed in close', () => {
+    expect(shapeFillAlpha(0, 3000)).toBe(0);
+    expect(shapeFillAlpha(0.35, null)).toBe(SHAPE_FILL_MAX_ALPHA);
+    expect(shapeFillAlpha(0.03, null)).toBe(0.03);
+    expect(shapeFillAlpha(0.35, 200)).toBe(0);
+    expect(shapeFillAlpha(0.35, SHAPE_FILL_FADE_START)).toBe(0);
+    const mid = shapeFillAlpha(0.35, (SHAPE_FILL_FADE_START + SHAPE_FILL_FADE_END) / 2);
+    expect(mid).toBeCloseTo(SHAPE_FILL_MAX_ALPHA * 0.5, 5);
+    expect(shapeFillAlpha(0.35, SHAPE_FILL_FADE_END)).toBe(SHAPE_FILL_MAX_ALPHA);
+    expect(shapeFillAlpha(0.35, 5000)).toBe(SHAPE_FILL_MAX_ALPHA);
+
+    const runAt = (eyeY: number) => {
+      const calls: string[] = [];
+      const ctx = new Proxy({} as Record<string, unknown>, {
+        get: (t, k: string) => t[k] ?? ((...a: unknown[]) => { calls.push(`${k}(${a.join(',')})`); }),
+        set: (t, k: string, v) => { t[k] = v; calls.push(`${k}=${v}`); return true; },
+      }) as unknown as VectorContext;
+      const s = parseMarker(shape({ polygon: [[0, 1], [0.5, 1], [0.5, 2]], minY: 0, maxY: null, fillAlpha: 0.35 }), BASE) as ShapeMarker;
+      drawVectors(ctx, [s], clip, 200, 100, 1, [0, eyeY, 0]);
+      return calls;
+    };
+    const closeCalls = runAt(400);
+    expect(closeCalls.filter(c => c === 'fill()')).toHaveLength(0);
+    expect(closeCalls.filter(c => c === 'stroke()')).toHaveLength(1);
+    const highCalls = runAt(2500);
+    expect(highCalls.filter(c => c === 'fill()')).toHaveLength(1);
+    expect(highCalls).toContain(`globalAlpha=${SHAPE_FILL_MAX_ALPHA}`);
   });
 });
 

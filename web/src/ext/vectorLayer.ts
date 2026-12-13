@@ -385,6 +385,25 @@ function path(ctx: VectorContext, runs: Pt[][]): boolean {
   return any;
 }
 
+/**
+ * Subtle cap and close-up fade for polygon shape fills so area/building overlays never wash out
+ * terrain or architecture. At close range (camera ≤ 800 blocks above the shape) fills fade to 0
+ * leaving crisp outlines only; from 800–2000 blocks they smoothly fade in up to a 6% ceiling.
+ */
+export const SHAPE_FILL_MAX_ALPHA = 0.06;
+export const SHAPE_FILL_FADE_START = 800;
+export const SHAPE_FILL_FADE_END = 2000;
+
+export function shapeFillAlpha(rawAlpha: number, altitude: number | null): number {
+  if (!(rawAlpha > 0)) return 0;
+  const capped = Math.min(rawAlpha, SHAPE_FILL_MAX_ALPHA);
+  if (altitude === null) return capped;
+  if (altitude <= SHAPE_FILL_FADE_START) return 0;
+  if (altitude >= SHAPE_FILL_FADE_END) return capped;
+  const t = (altitude - SHAPE_FILL_FADE_START) / (SHAPE_FILL_FADE_END - SHAPE_FILL_FADE_START);
+  return capped * t * t * (3 - 2 * t);
+}
+
 function polygon(ctx: VectorContext, poly: Pt[], fill: string, fillAlpha: number, line: string, lineWidth: number): void {
   ctx.beginPath();
   ctx.moveTo(poly[0]![0], poly[0]![1]);
@@ -394,7 +413,7 @@ function polygon(ctx: VectorContext, poly: Pt[], fill: string, fillAlpha: number
   ctx.globalAlpha = 1; ctx.strokeStyle = line; ctx.lineWidth = lineWidth; ctx.stroke();
 }
 
-function drawSlow(ctx: VectorContext, m: VectorMarker, clip: Clip, w: number, h: number): boolean {
+function drawSlow(ctx: VectorContext, m: VectorMarker, clip: Clip, w: number, h: number, eye?: Vec3): boolean {
   if (m.type === 'line') {
     ctx.beginPath();
     if (!path(ctx, projectPolyline(m.points, clip, w, h))) return false;
@@ -402,12 +421,13 @@ function drawSlow(ctx: VectorContext, m: VectorMarker, clip: Clip, w: number, h:
     return true;
   }
   const at = (y: number) => m.polygon.map(([x, z]) => [x, y, z] as Vec3);
+  const alpha = shapeFillAlpha(m.fillAlpha, eye ? eye[1] - m.minY : null);
   const bottom = projectPolygon(at(m.minY), clip, w, h);
   let any = false;
-  if (bottom) { polygon(ctx, bottom, m.fillColor, m.fillAlpha, m.lineColor, m.lineWidth); any = true; }
+  if (bottom) { polygon(ctx, bottom, m.fillColor, alpha, m.lineColor, m.lineWidth); any = true; }
   if (m.maxY !== null && m.maxY > m.minY) {
     const top = projectPolygon(at(m.maxY), clip, w, h);
-    if (top) { polygon(ctx, top, m.fillColor, m.fillAlpha * 0.5, m.lineColor, m.lineWidth); any = true; }
+    if (top) { polygon(ctx, top, m.fillColor, alpha * 0.5, m.lineColor, m.lineWidth); any = true; }
     ctx.beginPath();
     const edges = m.polygon.flatMap(([x, z]) => projectPolyline([[x, m.minY, z], [x, m.maxY!, z]], clip, w, h));
     if (path(ctx, edges)) { ctx.globalAlpha = 1; ctx.strokeStyle = m.lineColor; ctx.lineWidth = m.lineWidth; ctx.stroke(); any = true; }
@@ -415,7 +435,7 @@ function drawSlow(ctx: VectorContext, m: VectorMarker, clip: Clip, w: number, h:
   return any;
 }
 
-function drawFast(ctx: VectorContext, m: VectorMarker, v: ClipView): boolean {
+function drawFast(ctx: VectorContext, m: VectorMarker, v: ClipView, eye?: Vec3): boolean {
   const pad = m.lineWidth / 2 + 2, b = m.box;
   // The whole marker first: one box test rejects everything behind the camera or beside the screen.
   if (Number.isNaN(boxDepth(v, b[0]!, b[1]!, b[2]!, b[3]!, b[4]!, b[5]!, pad))) return false;
@@ -427,10 +447,11 @@ function drawFast(ctx: VectorContext, m: VectorMarker, v: ClipView): boolean {
     return true;
   }
   const tall = m.maxY !== null && m.maxY > m.minY;
+  const alpha = shapeFillAlpha(m.fillAlpha, eye ? eye[1] - m.minY : null);
   pickRing(v, idx, m.minY, tall ? m.maxY! : m.minY, pad);
-  let any = ringFace(ctx, clipRing(v, idx, m.minY), m.fillColor, m.fillAlpha, m.lineColor, m.lineWidth);
+  let any = ringFace(ctx, clipRing(v, idx, m.minY), m.fillColor, alpha, m.lineColor, m.lineWidth);
   if (tall) {
-    if (ringFace(ctx, clipRing(v, idx, m.maxY!), m.fillColor, m.fillAlpha * 0.5, m.lineColor, m.lineWidth)) any = true;
+    if (ringFace(ctx, clipRing(v, idx, m.maxY!), m.fillColor, alpha * 0.5, m.lineColor, m.lineWidth)) any = true;
     ctx.beginPath();
     if (wallPath(v, idx, m.minY, m.maxY!)) { ctx.globalAlpha = 1; ctx.strokeStyle = m.lineColor; ctx.lineWidth = m.lineWidth; ctx.stroke(); any = true; }
   }
@@ -451,7 +472,7 @@ export function drawVectors(ctx: VectorContext, markers: readonly VectorMarker[]
   const first = markers[0];
   const view = first ? clipView(clip, w, h, eye ?? [first.box[0]!, first.box[1]!, first.box[2]!]) : null;
   sink = ctx; sinkW = w; sinkH = h;
-  for (const m of markers) if (view ? drawFast(ctx, m, view) : drawSlow(ctx, m, clip, w, h)) drawn++;
+  for (const m of markers) if (view ? drawFast(ctx, m, view, eye) : drawSlow(ctx, m, clip, w, h, eye)) drawn++;
   ctx.globalAlpha = 1;
   return drawn;
 }

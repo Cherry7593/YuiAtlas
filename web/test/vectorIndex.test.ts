@@ -235,7 +235,7 @@ describe('drawing long routes', () => {
       // (A ring may start one vertex later; these do not cross the near plane, so the order is the same.)
       run.forEach((p, k) => { expect(p[0]).toBeCloseTo(want[i]![k]![0], 3); expect(p[1]).toBeCloseTo(want[i]![k]![1], 3); });
     });
-    expect(rec.counts()).toMatchObject({ strokes: 4, fills: 2 });
+    expect(rec.counts()).toMatchObject({ strokes: 4, fills: 0 }); // close-up hides fill, keeps outlines
     // Off screen or behind the camera: no path at all.
     const away = recorder();
     expect(drawVectors(away.ctx, [lineOf([[9000, 64, 9000], [9010, 64, 9000]])], clip, W, H, 1, eye)).toBe(0);
@@ -307,7 +307,7 @@ describe('drawing large polygons', () => {
     const { clip, eye } = rig(orbit([3000, 60, 0], 400, 0.3, -0.6)), rec = recorder();
     expect(drawVectors(rec.ctx, [m], clip, W, H, 1, eye)).toBe(1);
     expect(rec.closed).toHaveLength(2);
-    expect(rec.counts()).toMatchObject({ fills: 2, strokes: 3 });
+    expect(rec.counts()).toMatchObject({ fills: 0, strokes: 3 }); // close-up hides fill, keeps outlines & walls
     const walls = rec.runs.filter(r => !rec.closed.includes(r));
     expect(walls.length).toBeGreaterThan(10);
     expect(walls.length).toBeLessThan(12_000 / 4); // the per-vertex path walked all 12,000
