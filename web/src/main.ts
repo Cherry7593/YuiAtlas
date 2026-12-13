@@ -405,7 +405,7 @@ async function start() {
   // What the last drawn frame looked like, field by field: comparing numbers every frame allocates nothing
   // (a joined signature string was ~200 bytes of garbage per frame).
   const drawn = {
-    x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, fov: NaN, w: -1, h: -1, time: NaN, dimension: '',
+    x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, fov: NaN, w: -1, h: -1, dpr: -1, time: NaN, dimension: '',
     shadows: false, raining: false, quality: '', scale: NaN, visible: -1, overview: -1, alpha: NaN,
   };
   const eye: [number, number, number] = [0, 0, 0];
@@ -424,6 +424,7 @@ async function start() {
       frame = requestAnimationFrame(tick);
       return;
     }
+    hud.updateInput(dt);
     camera.update(now);
     // The 2D overview decides how much 3D is drawn: none above 3000 blocks (the stream pauses), a dithered blend
     // below, full 3D under 1500. Without `/overview` (404) everything stays as before: 3D only, 6000-block ceiling.
@@ -466,14 +467,16 @@ async function start() {
       camera.pitch !== d.pitch || camera.fov !== d.fov);
     resolution.update(now, motion && focused, alpha);
     const restoring = settings.moving === true && !resolution.moving;
-    const changed = cw !== d.w || ch !== d.h || drawTime !== d.time || drawDim !== d.dimension ||
+    const resized = cw !== d.w || ch !== d.h || window.devicePixelRatio !== d.dpr;
+    const changed = resized || drawTime !== d.time || drawDim !== d.dimension ||
       hud.shadows !== d.shadows || drawRain !== d.raining || hud.quality !== d.quality || guard.renderScale !== d.scale ||
       shown !== d.visible || tiles !== d.overview || alpha !== d.alpha;
     const loading = changed || renderer.needsDraw || (focused && Boolean((alpha > 0 && stream && (stream.inFlight || stream.macroInFlight)) || ov?.inFlight));
     // Wake exactly once at the end of the resize debounce, even on a static, untextured map.
-    if (idle.shouldDraw(now, motion || restoring, loading, renderer.animated && alpha > 0, focused, hud.powerSave && motion)) {
+    const drew = idle.shouldDraw(now, motion || restoring || resized, loading, renderer.animated && alpha > 0, focused, hud.powerSave);
+    if (drew) {
       d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov;
-      d.w = cw; d.h = ch; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
+      d.w = cw; d.h = ch; d.dpr = window.devicePixelRatio; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
       d.visible = shown; d.overview = tiles; d.alpha = alpha;
       // Only continuous camera draws measure performance, not deliberate loading/idle gaps.
       if (motion && focused) {
@@ -511,8 +514,8 @@ async function start() {
       canvas.dataset.overviewTiles = String(s.overviewTiles);
       if (client) canvas.dataset.overviewRequests = String(client.stats.overview);
     }
-    overlay.update(camera, renderer.clip, renderer.project);
-    hud.update(dt, fps, hudStats, renderer.project);
+    if (drew || overlay.needsUpdate) overlay.update(camera, renderer.clip, renderer.project, drew && (motion || resized));
+    if (idle.shouldUpdateHud(now, drew, hud.needsUpdate)) hud.update(fps, hudStats, renderer.project);
     if (ext.listening('cameraMove')) {
       const pose = `${camera.mode},${eye.join()},${camera.yaw},${camera.pitch}`;
       if (pose !== lastPose) { lastPose = pose; ext.emit('cameraMove', ext.bridge.getCamera()); }

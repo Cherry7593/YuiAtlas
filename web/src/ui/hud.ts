@@ -209,6 +209,7 @@ export class Hud {
 
   private setPanel(open: boolean): void {
     this.open = open;
+    this.statsAt = -Infinity;
     this.panelEl.dataset.open = String(open);
     this.panelEl.inert = !open;
     const text = open ? PANEL_LABEL.open : PANEL_LABEL.closed;
@@ -237,13 +238,18 @@ export class Hud {
     if (m !== 'fly' && document.pointerLockElement === this.canvas) document.exitPointerLock();
   }
 
+  get needsUpdate(): boolean { return this.places.needsProjection || this.statsAt === -Infinity; }
+
+  /** Held keys and the flight pad must keep integrating even on skipped draws. */
+  updateInput(dt: number): void {
+    this.syncMode(); this.input.update(dt);
+  }
+
   update(
-    dt: number,
     fps: number,
     readStats: () => { macro: number; detail: number; detailWanted?: number; detailLod?: number | null; macroLod?: number | null; overview?: number },
     project: (p: Vec3) => [number, number] | null,
   ): void {
-    this.syncMode(); this.input.update(dt);
     const focus = this.camera.focus();
     this.places.project(focus, project, this.camera.yaw);
     const now = performance.now();

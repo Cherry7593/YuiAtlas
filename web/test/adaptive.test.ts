@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   detectInitialQuality, GUARD_RECOVER_MS, GUARD_SCALE_FLOOR, GUARD_SCALE_STEP1, GUARD_WARMUP_MS,
@@ -102,7 +103,8 @@ describe('IdleThrottle', () => {
       }
       return frames / 10;
     }
-    expect(count(true, true, true)).toBe(hz);
+    expect(count(true, true, true)).toBe(Math.min(hz, 120));
+    expect(count(true, false, false)).toBe(Math.min(hz, 120));
     expect(count(true, false, false, true, true)).toBe(60);
     expect(count(false, true, false)).toBe(30);
     expect(count(false, true, true)).toBe(30);
@@ -110,6 +112,26 @@ describe('IdleThrottle', () => {
     expect(count(false, false, false)).toBe(0);
     expect(count(true, true, true, false)).toBe(5);
     expect(count(false, false, false, false)).toBe(0);
+  });
+
+  it('draws every other tick at 240 Hz', () => {
+    const idle = new IdleThrottle();
+    for (let i = 0; i < 240; i++) {
+      expect(idle.shouldDraw(i * 1000 / 240, true, false, false, true)).toBe(i % 2 === 0);
+    }
+  });
+
+  it('keeps HUD updates at 4 Hz while still and wakes immediately for draws and dirty data', () => {
+    const idle = new IdleThrottle();
+    const updates = [];
+    for (let i = 0; i < 240; i++) {
+      if (idle.shouldUpdateHud(i * 1000 / 240, false, false)) updates.push(i);
+    }
+    expect(updates).toEqual([0, 60, 120, 180]);
+    expect(idle.shouldUpdateHud(755, true, false)).toBe(true);
+    expect(idle.shouldUpdateHud(760, false, true)).toBe(true);
+    expect(idle.shouldUpdateHud(1000, false, false)).toBe(false);
+    expect(idle.shouldUpdateHud(1010, false, false)).toBe(true);
   });
 
   it('has no grace tail, wakes on motion and never catches up after a pause', () => {
@@ -120,9 +142,14 @@ describe('IdleThrottle', () => {
     expect(idle.shouldDraw(60, true, false, false, true)).toBe(true);
     expect(idle.shouldDraw(3000, true, false, false, true)).toBe(true);
     expect(idle.shouldDraw(3005, true, false, false, true, true)).toBe(false);
-    expect(idle.shouldDraw(3006, true, false, false, true)).toBe(true);
+    expect(idle.shouldDraw(3006, true, false, false, true)).toBe(false);
+    expect(idle.shouldDraw(3009, true, false, false, true)).toBe(true);
     expect(idle.shouldDraw(3010, false, true, false, true)).toBe(false);
   });
+});
+
+it('avoids live backdrop compositing over the map at every quality', () => {
+  expect(readFileSync(new URL('../src/ui/hud.css', import.meta.url), 'utf8')).not.toMatch(/backdrop-filter/i);
 });
 
 describe('MotionResolution', () => {

@@ -171,7 +171,7 @@ export class PerformanceGuard {
   }
 }
 
-export const DRAW_FPS = { powerSave: 60, loading: 30, idle: 5 } as const;
+export const DRAW_FPS = { motion: 120, powerSave: 60, loading: 30, idle: 5 } as const;
 const MOTION_SETTLE_MS = 140;
 
 /** Debounce buffer resizes and shadow refreshes, never the frame rate. */
@@ -199,15 +199,20 @@ export class IdleThrottle {
   private deadline = -Infinity;
   private rate = 0;
 
+  private lastHud = -Infinity;
+
+  /** Keep the rolling FPS display alive even when terrain stops drawing entirely. */
+  shouldUpdateHud(now: number, drew: boolean, dirty: boolean): boolean {
+    if (!drew && !dirty && now - this.lastHud < 250) return false;
+    this.lastHud = now;
+    return true;
+  }
+
   /** Returns whether this rAF tick should render a frame. */
   shouldDraw(now: number, motion: boolean, loading: boolean, animated: boolean, focused: boolean, powerSave = false): boolean {
     if (!motion && !loading && !animated) return false;
-    if (focused && motion && !powerSave) {
-      this.lastDraw = now;
-      this.rate = 0;
-      return true;
-    }
-    const rate = !focused ? DRAW_FPS.idle : motion ? DRAW_FPS.powerSave : loading ? DRAW_FPS.loading : DRAW_FPS.idle;
+    const rate = !focused ? DRAW_FPS.idle : motion ? (powerSave ? DRAW_FPS.powerSave : DRAW_FPS.motion)
+      : loading ? DRAW_FPS.loading : DRAW_FPS.idle;
     const interval = 1000 / rate;
     const due = rate === this.rate ? this.deadline : this.lastDraw + interval;
     if (now + 0.25 < due) return false; // rAF timestamps are rounded

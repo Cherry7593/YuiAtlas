@@ -187,12 +187,12 @@ describe('renderer frame costs', () => {
     };
     for (let i = 0; i < 5; i++) {
       camera.jumpTo([32 + i, 64, 32], 120);
-      expect(frame(i * 7, true)).toBe(true);
+      expect(frame(i * 10, true)).toBe(true);
       expect(canvas.width).toBe(600);
       expect(r.stats.shadowPasses).toBe(1);
     }
-    expect(frame(167, false)).toBe(false);
-    expect(frame(168, false)).toBe(true);
+    expect(frame(179, false)).toBe(false);
+    expect(frame(180, false)).toBe(true);
     expect(canvas.width).toBe(800);
     expect(r.stats.shadowPasses).toBe(2);
     expect(r.needsDraw).toBe(false);

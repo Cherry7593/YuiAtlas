@@ -68,12 +68,15 @@ export class ExtOverlay {
   /** Listed markers of visible layers, in the shape of the 查找 · 地标 index (not pinned there). */
   listed(): Marker[] { return this.listedPlaces; }
 
-  update(camera: Camera, clip: Clip, project: (p: Vec3) => [number, number] | null): void {
+  get needsUpdate(): boolean { return this.store.version !== this.version || Number.isNaN(this.shown[0]); }
+
+  update(camera: Camera, clip: Clip, project: (p: Vec3) => [number, number] | null, projectionChanged = false): void {
     if (this.store.version !== this.version) this.rebuild();
     const w = this.layer.clientWidth, h = this.layer.clientHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
     // Compared field by field every frame: no signature string, no eye array while the view is still.
     const eye = camera.eye(this.eye), s = this.shown;
-    if (eye[0] === s[0] && eye[1] === s[1] && eye[2] === s[2] && camera.yaw === s[3] && camera.pitch === s[4] &&
+    // A dirty update between draws may have seen this pose with the previous clip matrix.
+    if (!projectionChanged && eye[0] === s[0] && eye[1] === s[1] && eye[2] === s[2] && camera.yaw === s[3] && camera.pitch === s[4] &&
         camera.fov === s[5] && w === s[6] && h === s[7] && dpr === s[8] && this.version === s[9]) return;
     s[0] = eye[0]; s[1] = eye[1]; s[2] = eye[2]; s[3] = camera.yaw; s[4] = camera.pitch; s[5] = camera.fov;
     s[6] = w; s[7] = h; s[8] = dpr; s[9] = this.version;

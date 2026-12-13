@@ -43,6 +43,8 @@ export class Places {
   private search = document.getElementById('places-search') as HTMLInputElement;
   private pins = new Map<string, Pin>();
   private candidates: Place[] = [];
+  get needsProjection(): boolean { return this.dirty; }
+
   private dirty = true;
   private lastCenter: Vec3 | null = null;
   private rows = new Map<string, HTMLButtonElement>();
