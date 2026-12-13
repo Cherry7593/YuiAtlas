@@ -32,7 +32,7 @@
 | `GET`/`HEAD` | `/api/v1/meta` | 无 | `no-cache` + 强 ETag | 公开元数据 |
 | `GET`/`HEAD` | `/api/v1/status` | Bearer（token 非空时） | `no-store` | 管线与运维快照 |
 | `GET`/`HEAD` | `/api/v1/players` | 无 | `no-store` | 在线玩家 |
-| `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；会协商 gzip（另一条是 `/index`） |
+| `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；可协商 gzip |
 | `GET`/`HEAD` | `/api/v1/resources/atlas/{i}.png?v={resourcesHash}` | 无 | 一年，`immutable` | 无损 PNG 图集页，见 4.4 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/marker-sets` | 无 | `no-cache` + 强 ETag | 插件注册的标记图层，可 gzip，见 9.2 |
@@ -41,9 +41,9 @@
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/map.vmap` | 无 | `no-cache, no-transform` | 原字节 VMAP，单段 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/index` | 无 | `no-cache` + 强 ETag | 同一快照的目录区间原字节，可 gzip，不支持 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/coords` | 无 | `no-cache` + 强 ETag | 同一快照的 LOD0 超区块坐标差分紧凑列表（YCR1），可 gzip，不支持 Range；分片世界可加 `?sx=&sz=` 只取一个分片，见 5.7 |
-| `GET`/`HEAD` | `/api/v1/worlds/{world}/macro` | 无 | `no-cache, no-transform` + 强 ETag | 同一快照的 LOD2..4 大块低清聚合（YMCR v1），不支持 Range |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/macro` | 无 | `no-cache, no-transform` + 强 ETag | 同一快照的 LOD1..4 大块聚合（YMCR v1），不支持 Range |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/frame` | 无 | 同 `/macro` | 同一快照的一帧，见 5.6 |
-| `GET`/`HEAD` | `/api/v1/worlds/{world}/shards` | 无 | `no-cache` + 强 ETag（世界 ETag） | 分片世界的分片清单 JSON，见 5.7 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/shards` | 无 | `no-cache` + 强 ETag（世界 ETag） | 分片世界的分片清单 JSON，可 gzip，见 5.7 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/palette` | 无 | `no-cache, no-transform` + 强 ETag（调色板 ETag） | 分片世界共享调色板帧，见 5.7 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/overview` | 无 | `no-cache` + 强 ETag（复合 ETag） | 分片世界的 2D 俯视瓦片图片（JPEG/PNG），见 5.8 |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
@@ -51,7 +51,7 @@
 
 其余路径 `404`。静态资源只允许 `/` 与 `/assets/{段…}`：拒绝 `.` / `..`、点开头文件名、空段、`\`、`:`、NUL 和控制字符。不在白名单内的扩展名仍可返回，类型为 `application/octet-stream`。已知类型包括 `text/html`、`text/javascript`、`text/css`、`application/json`、`application/wasm`、常见图片与字体。
 
-静态覆盖目录中的文件不提供 ETag 或 `Last-Modified`，返回 `Accept-Ranges: none`；内置资源以内容摘要作为强 ETag。
+静态覆盖目录中的文件不提供 ETag 或 `Last-Modified`，返回 `Accept-Ranges: none`；内置资源的原文与 gzip 副本分别以内容摘要作为强 ETag，有副本时带 `Vary: Accept-Encoding`。GET 带 `Range` 时只选原文，`If-Range` 也只认原文强 ETag。
 
 **鉴权只覆盖 `/api/v1/status`。** token 配置为空时该路由也不鉴权。token 非空时必须：
 
@@ -124,7 +124,7 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 }
 ```
 
-- `title`（可选）：`web.title` 配置的网页标题（已去首尾空白、换行替换为空格、最多 64 字符）。缺失或为空时前端显示默认的 `YuiAtlas 3D 地图`，旧客户端可忽略。
+- `title`（可选）：`web.title` 配置的网页标题（已去首尾空白、换行替换为空格、最多 64 个 Unicode 码点）。缺失或为空时前端显示默认的 `YuiAtlas 3D 地图`，旧客户端可忽略。
 - `avatarUrl`（可选）：`live.avatar-url` 指定的 HTTP(S) 头像图片模板。浏览器直接加载，替换 `{uuid}`（无连字符 32 位）、`{uuid-dashed}`（带连字符）和 `{name}`（URL 编码的玩家名）。缺失或为空时显示彩色首字母，旧客户端可忽略。
 - `dimension`：`overworld` | `nether` | `end`。
 - `spawn`：三个 JSON number，世界坐标。
@@ -280,7 +280,7 @@ ETag: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 1. `If-Match`：强比较。`*` 表示资源存在即通过。不匹配 → `412`，带当前 `ETag`、`Accept-Ranges`，VMAP 还带 `Content-Encoding: identity`。错误响应会把 `Cache-Control` 改成 `no-store`。body 为 `{"status":412,"error":"Precondition Failed"}`。
 2. `If-None-Match`：弱比较（去掉 `W/` 后比不透明值）。`*` 或命中 → `304`。有此头时不再看 `If-Modified-Since`。
 3. `If-Modified-Since`：仅当没有 `If-None-Match` **且**响应会带 `Last-Modified` 时。v1 路由均未提供此头，忽略日期条件。
-4. `If-Range`：仅当本次 `Range` 会被采用。ETag 形式必须与当前强 ETag 全等；`W/` 失败；日期形式必须与 `Last-Modified` 精确到秒。失败则忽略 Range，回完整 `200`。
+4. `If-Range`：仅当本次 `Range` 会被采用。ETag 形式必须与当前强 ETag 全等；`W/` 或日期形式不匹配。失败则忽略 Range，回完整 `200`。
 5. 再处理 Range。
 
 `/meta`、`/markers`、`baked.json` 只实现 `If-None-Match` → `304`，没有 Range。
@@ -335,7 +335,7 @@ ETag: "…"
 - 正文是**同一快照**里 `[indexOffset, indexOffset+40*indexCount)` 的原字节，与 `map.vmap` 对应区间逐字节相同；`indexCount=0` 时为空正文 `200`。
 - 强 ETag 与同一快照的 `map.vmap` `ETag` 是**同一个字符串**。`Cache-Control: no-cache`，`Content-Type: application/octet-stream`。
 - `If-Match`：强比较，不符 → `412`（带 `ETag`、`Accept-Ranges: none`）。`If-None-Match`：弱比较，命中 → `304`（带 `ETag`、`Cache-Control`、`Vary`，无实体）。顺序先 `If-Match` 后 `If-None-Match`。
-- `Accept-Encoding` 接受 `gzip`（遵守 `q=0` 与 `*`）时回 `Content-Encoding: gzip`，实体为 gzip 字节；否则回原始字节且不带 `Content-Encoding`。所有响应带 `Vary: Accept-Encoding`。ETag 不随是否 gzip 改变；解压后才是目录原字节。服务端按世界缓存 gzip 结果。
+- 目录非空且 `Accept-Encoding` 接受 `gzip`（遵守 `q=0` 与 `*`）时回 `Content-Encoding: gzip`，实体为 gzip 字节；否则回原始字节且不带 `Content-Encoding`。所有响应带 `Vary: Accept-Encoding`。ETag 不随是否 gzip 改变；解压后才是目录原字节。服务端按世界缓存 gzip 结果。
 - **不支持 Range**：始终忽略 `Range` / `If-Range`，回 `200` 全量，`Accept-Ranges: none`。`HEAD` 回与 `GET` 相同的头与 `Content-Length`，无实体。
 
 客户端流程：
@@ -370,10 +370,10 @@ ETag: "…"
 请求：
 
 ```text
-GET /api/v1/worlds/{world}/macro?lod=<2|3|4>&mx=<int>&mz=<int>&span=<8|16>
+GET /api/v1/worlds/{world}/macro?lod=<1|2|3|4>&mx=<int>&mz=<int>&span=<8|16>
 ```
 
-- `lod`：只允许 `2`、`3`、`4`。
+- `lod`：只允许 `1`、`2`、`3`、`4`。
 - `span`：只允许 `8`（8×8 超区块 = 512×512 格）或 `16`（16×16 超区块 = 1024×1024 格）。
 - `mx` / `mz`：有符号 32 位十进制整数（可带前导 `-`，不允许 `+`、前导零、小数）。覆盖 `scX ∈ [mx*span, mx*span+span-1]`、`scZ ∈ [mz*span, mz*span+span-1]`（按 64 位整数计算，不回绕）。
 - 任一参数缺失、格式非法或不在白名单内：`400`。未知世界：`404`。
@@ -399,7 +399,7 @@ ETag: "…"
 |---:|---|---|
 | 0 | 4 字节 ASCII | `YMCR` |
 | 4 | u8 | `version` = 1 |
-| 5 | u8 | `lod`（2/3/4，等于请求值） |
+| 5 | u8 | `lod`（1/2/3/4，等于请求值） |
 | 6 | u8 | `span`（8/16，等于请求值） |
 | 7 | u8 | 保留，0 |
 | 8 | i32 | `mx` |
@@ -600,7 +600,7 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 只有 `baked.json`、`/index`、`/coords` 与 `/marker-sets` 可能是 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。`/overview` 是已压缩的图片，不做传输压缩。
+- 内置静态资源、`baked.json`、`/index`、`/coords`、`/shards` 与 `/marker-sets` 可协商 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。`/overview` 是已压缩的图片，不做传输压缩。
 - 分片世界里，世界 ETag、分片 ETag 和调色板 ETag 是三个不同的校验器；只有 `/frame`、`/macro` 同时接受分片与世界 ETag，其余路由只认自己那一个。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。
 
@@ -622,13 +622,13 @@ atlas.putMarkerSet("world", "roads", MarkerSetSpec("roads", "道路", "yuiroad",
 - 方法全部线程安全、不阻塞，可在任意异步或区域线程调用。注册内容只在内存里，`/yuiatlas reload` 不清空，服务器重启后由附属插件重新注册。附属插件停用时应调用 `clearMarkerSetsByOwner(owner)` 与 `unregisterWebExtension(namespace)`。
 - `worldIds()`：当前启用的世界 id；`publicUrl()`：配置的 `web.public-url`（无末尾 `/`），未配置为 `null`。
 - `putMarkerSet(world, setId, set)` 整体替换一个图层（内容不变时不推送）；`removeMarkerSet`；`clearMarkerSetsByOwner(owner)` 清掉所有世界里该 owner 的图层。可以给尚未启用的世界登记图层，但只有启用的世界能通过 HTTP 读到、收到推送。
-- 校验失败抛 `IllegalArgumentException`，超出容量（每世界 256 个图层、每图层 20000 个标记 / 200000 个点，序列化 JSON 每图层 8 Mi / 每世界 32 Mi / 全部 64 Mi 字符，扩展资源单个 4 MiB / 合计 64 MiB）抛 `IllegalStateException`：
+- 校验失败抛 `IllegalArgumentException`，超出容量（每世界 256 个图层、每图层 20000 个标记 / 200000 个点，序列化 JSON 每图层 8 Mi / 每世界 32 Mi / 全部 64 Mi 字符，扩展资源单个 32 MiB / 合计 256 MiB）抛 `IllegalStateException`：
   - `setId`、标记 id、`owner`：1..128 个 ASCII 字母数字或 `_ . : -`，首字符为字母数字；`markers` 的键必须等于标记 id。
   - `label`（图层与标记）单行、非空白、最多 128 字符；`detail` 最多 4000 字符，可含换行。网页端一律当纯文本显示。
   - 颜色只接受 `#RGB`、`#RRGGBB`、`#RRGGBBAA`、`rgba(r, g, b, a)`（r/g/b 为 0..255 整数，a 为 0..1）。
   - `iconUrl` 只接受 `data:image/svg+xml;base64,…`、`data:image/png;base64,…`（最长 64 KiB）或本服务的扩展资源路径 `/api/v1/ext/{namespace}/{path}`；拒绝 `javascript:`、`http(s):`、协议相对地址和其他任何形式。
   - 坐标有限；`0 ≤ minDistance ≤ maxDistance`（`maxDistance` 可为正无穷）；`alpha`、`fillAlpha` 在 0..1；`lineWidth` 在 (0, 64]；折线至少 2 点，多边形至少 3 点；`maxY` 为空或 ≥ `minY`；`iconAnchorX/Y` 在 0..512。
-- 网页扩展：`registerWebAsset(namespace, path, contentType, bytes)` 注册资源；命名空间为 1..64 个 ASCII 字母数字或 `_ -`；路径为 1..16 段、以 `/` 分隔，每段 1..128 个 ASCII 字母数字或 `_ . -` 且首字符为字母数字或 `_`（因此不会出现 `.`、`..`、空段或隐藏文件）。类型白名单：`text/javascript`（`application/javascript` 同义）、`text/css`、`application/json`、`text/plain`、`image/png|svg+xml|webp|jpeg|gif`、`font/woff2|woff`、`application/wasm`、`application/octet-stream`，参数只允许 `charset=utf-8`。`registerWebScript` / `registerWebStyle` 只能登记已注册且类型分别为 JavaScript / CSS 的资源。`unregisterWebExtension(namespace)` 移除该命名空间的全部资源与登记。
+- 网页扩展：`registerWebAsset(namespace, path, contentType, bytes)` 注册资源；命名空间为 1..64 个 ASCII 字母数字或 `_ -`，首字符须为字母数字；路径最长 1024 字符，共 1..16 段、以 `/` 分隔，每段 1..128 个 ASCII 字母数字或 `_ . -` 且首字符为字母数字或 `_`（因此不会出现 `.`、`..`、空段或隐藏文件）。类型白名单：`text/javascript`（`application/javascript` 同义）、`text/css`、`application/json`、`text/plain`、`image/png|svg+xml|webp|jpeg|gif`、`font/woff2|woff`、`application/wasm`、`application/octet-stream`，参数只允许 `charset=utf-8`。`registerWebScript` / `registerWebStyle` 只能登记已注册且类型分别为 JavaScript / CSS 的资源。`unregisterWebExtension(namespace)` 移除该命名空间的全部资源与登记。
 - 发布 Jar 里的 Kotlin 运行时已重定位，公共 API 对调用方（Java 或 Kotlin）而言是普通 Java 类：只能按位置传参、不能用具名参数，构造器提供 `@JvmOverloads` 生成的尾部默认参数重载（如上例 `LineMarker` 省略了 `alpha` 之后的参数）；要设置中间的参数，就把它之前的参数全部写出。
 
 ### 9.2 `GET /api/v1/worlds/{world}/marker-sets`

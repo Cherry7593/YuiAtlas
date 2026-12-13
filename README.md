@@ -35,7 +35,9 @@ YuiAtlas replaces millions of pre-baked tile files with compact, Zstd-compressed
 4. Run `/yuiatlas render all` for the initial scan. Subsequent player edits stream incrementally in the background.
 5. Set `web.public-url` (e.g. `https://map.example.com`) to enable clickable `/yuiatlas link` coordinates.
 
-> **Reverse proxy & security** — Map tiles, markers, and visible players are public by default; `web.api-token` protects `/api/v1/status` via `Authorization: Bearer`. For HTTPS, bind to `127.0.0.1:8125` behind Nginx / OpenResty / Caddy and forward WebSocket upgrades on `/ws/v1/live`.
+> **Reverse proxy & security** — Map tiles, markers, and visible players are public by default; a nonempty `web.api-token` protects only `/api/v1/status` via `Authorization: Bearer`. For HTTPS, bind to `127.0.0.1:8125` behind Nginx / OpenResty / Caddy, forward WebSocket upgrades on `/ws/v1/live`, and include the public HTTPS origin in `web.cors-origins`.
+
+Set `web.title` for a custom page title. `live.avatar-url` accepts an HTTP(S) template with `{uuid}`, `{uuid-dashed}` or `{name}`; browsers contact that host directly. Leave it empty for initials.
 
 ## Commands
 
@@ -64,7 +66,7 @@ yuiatlas-scan scan \
 yuiatlas-scan verify --dir /path/to/plugins/YuiAtlas/maps/world
 ```
 
-Supports `overworld`, `nether`, and `end`, incremental resume after interruption, and automatic integrity verification. See [`addons/rust/TESTING.md`](addons/rust/TESTING.md) for details.
+Supports `overworld`, `nether`, and `end`. Keep the plugin stopped when scanning into its map directory. `--incremental` resumes from shard checkpoints; run `verify` separately to check every frame. See [`addons/rust/TESTING.md`](addons/rust/TESTING.md) for details.
 
 ## Plugin Integration API
 
@@ -92,7 +94,7 @@ Requires **JDK 25**, **Node.js 24+**, and optionally **Rust 1.85+** for `addons/
 npm --prefix web ci && npm --prefix web run typecheck && npm --prefix web test
 
 # Rust offline scanner & strict Kotlin <-> Rust byte parity check
-(cd addons/rust && cargo test --locked && cargo build --release --locked)
+(cd addons/rust && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings)
 addons/rust/tests/interop/run_interop.sh --strict-delete --isolate-build
 ```
 
