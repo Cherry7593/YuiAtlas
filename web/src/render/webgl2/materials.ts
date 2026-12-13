@@ -27,6 +27,7 @@ export interface Materials {
   pages: Page[];
   pageOf: Uint16Array;
   sliceOf: Uint16Array;
+  animated: Uint8Array;
   /** Tile affine table (2 RGBA32F texels per id), sampled with texelFetch in the vertex shaders. */
   affines: WebGLTexture;
   /** Anisotropic filtering currently set on every page (1 when the extension is missing). */
@@ -163,7 +164,7 @@ export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | 
     affines = affineTexture(gl, resources.affines);
   } catch (err) { dispose(); throw err; }
   const materials: Materials = {
-    resources, pageOf, sliceOf, pages, affines, dispose, animate: () => {},
+    resources, pageOf, sliceOf, animated: new Uint8Array(pageOf.length), pages, affines, dispose, animate: () => {},
     anisotropy: anisotropic ? Math.min(ANISOTROPY.ultra, maxAnisotropy) : 1,
     setAnisotropy(level) {
       if (!anisotropic) return;
@@ -343,6 +344,7 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
     upload(gl, m.pages[page]!, slice, px);
     m.resources.layerAvg[layer] = averageRGB(px);
     if (t.anim && t.anim.order.length > 1) {
+      m.animated[layer] = 1;
       const ends: number[] = [];
       let end = 0;
       t.anim.order.forEach((f, i) => { frame(f); ends.push(end += Math.max(1, t.anim!.times[i] ?? 1)); });

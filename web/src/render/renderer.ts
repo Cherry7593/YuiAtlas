@@ -43,6 +43,8 @@ export interface Renderer {
   readonly gpuRenderer: string | null;
   /** True while crossfades, fog-emerge animations, or recent mesh/resource mutations require fresh frames. */
   readonly needsDraw: boolean;
+  /** At least one frustum-visible terrain mesh uses an animated slice. */
+  readonly animated: boolean;
   /** `signal` (optional) cancels the atlas downloads; the call then rejects with an `AbortError`. */
   loadResources(json: BakedJson | null, signal?: AbortSignal): Promise<CompiledResources>;
   put(key: string, mesh: MeshResult): void;
@@ -224,7 +226,7 @@ function sortByDepth(list: ChunkBuffer[], n: number, descending: boolean): void 
 }
 
 export function createRenderer(canvas: HTMLCanvasElement): Renderer {
-  const gl = canvas.getContext('webgl2', { alpha: false, antialias: shouldUseAntialias(), powerPreference: 'high-performance' });
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: shouldUseAntialias(), powerPreference: 'default' });
   if (!gl) throw new Error('此浏览器未启用 WebGL2');
   return initRenderer(canvas, gl);
 }
@@ -269,6 +271,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     let materials = allocateMaterials(gl, null);
     const gpuRenderer = detectGpuRenderer(gl);
     let generation = 0, dead = false, dirty = true;
+    let animated = false, shadowPending = false;
     const chunks = new Map<string, ChunkBuffer>();
     const fades = new Map<string, FadeAnim>();
     const retiring = new Map<string, RetiringChunk>();
@@ -346,6 +349,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       // Baked custom models (fences, signs, etc.) can extend outside their nominal cell.
       if (boxVisible(frustum, x - 2, y - 2, z - 2, x + ext + 2, top + 2, z + ext + 2)) {
         (c.unitScale !== 1 ? macros : viewed).push(c);
+        animated ||= c.animated;
       }
     };
     const overlapsAny = (c: ChunkBuffer, list: ChunkList) => {
@@ -452,6 +456,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     function draw(camera: Camera, settings: RenderSettings, visible: Set<string>): void {
       if (dead || gl.isContextLost()) return;
       stats.drawCalls = 0; stats.triangles = 0; stats.shadowDrawCalls = 0;
+      animated = shadowPending = false;
       cssW = canvas.clientWidth; cssH = canvas.clientHeight;
       if (!cssW || !cssH) { hasEye = false; return; }
       const fast = settings.quality === 'fast';
@@ -606,7 +611,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       gl.activeTexture(gl.TEXTURE0);
       // 8× / 4× / 2× anisotropic filtering for ultra / fancy / fast; touches GL only when the preset changes.
       materials.setAnisotropy(anisotropyFor(settings.quality));
-      materials.animate(Math.floor(performance.now() / 50));
+      animated &&= terrainSteps > 0;
+      if (animated) materials.animate(Math.floor(performance.now() / 50));
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
       gl.enable(gl.DEPTH_TEST);
@@ -638,7 +644,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
           k.valid = true; k.ax = anchor[0]; k.ay = anchor[1]; k.az = anchor[2];
           k.count = count; k.sum = sum; k.mix = mix; k.at = clock();
           k.sun[0] = sun[0]; k.sun[1] = sun[1]; k.sun[2] = sun[2];
-        }
+        } else shadowPending = castersChanged;
         // Main pass vertices are eye-relative: shift them back into the anchor frame of the shadow map.
         shift[12] = e[0] - anchor[0]; shift[13] = e[1] - anchor[1]; shift[14] = e[2] - anchor[2];
         multiply(mainShadow, cachedLight, shift);
@@ -763,7 +769,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     return {
       stats,
       gpuRenderer,
-      get needsDraw() { return dirty || fades.size > 0 || retiring.size > 0; },
+      get needsDraw() { return dirty || shadowPending || fades.size > 0 || retiring.size > 0; },
+      get animated() { return animated; },
       async loadResources(json, signal) {
         if (dead) throw new Error('渲染器已释放');
         const ticket = ++generation;

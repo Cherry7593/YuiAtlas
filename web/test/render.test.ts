@@ -112,7 +112,10 @@ describe('translucent draw call ceiling', () => {
     const { gl } = fakeGl();
     const m = allocateMaterials(gl, pack());
     const layers = [WATER, ICE, GLASS].map(id => m.resources.layerIds.indexOf(id));
+    m.animated[layers[0]!] = 1;
+    expect(new Geometry(gl).upload(translucentMesh(layers.slice(1), 4), m).animated).toBe(false);
     const chunk = new Geometry(gl).upload(translucentMesh(layers, 3000), m);
+    expect(chunk.animated).toBe(true);
     const l = chunk.layers[2]!;
     for (const f of [[0, -0.7, -0.7], [0.7, -0.7, 0], [-0.3, -0.9, 0.3]] as const) {
       l.sort!([...f]);
@@ -168,6 +171,7 @@ describe('renderer frame costs', () => {
   it('renders the shadow map once for ten still frames and reuses it', () => {
     const { r, visible, camera } = scene();
     for (let i = 0; i < 10; i++) r.draw(camera, noon, visible);
+    expect(r.animated).toBe(false);
     expect(r.stats.shadowPasses).toBe(1);
     expect(r.stats.shadowDrawCalls).toBe(0);
     expect(r.stats.drawCalls).toBeGreaterThan(0);

@@ -14,6 +14,7 @@ export interface LayerBuffer {
   sort?: (forward: Vec3, budget?: { left: number }) => void;
 }
 export interface ChunkBuffer {
+  animated: boolean;
   /** Unique per upload: identifies this exact geometry (shadow cache signatures). */
   id: number;
   x: number;
@@ -90,7 +91,7 @@ export class Geometry {
     this.capacity = capacity;
   }
 
-  private layer(mesh: LayerMesh, m: Materials, blended: boolean): LayerBuffer | null {
+  private layer(mesh: LayerMesh, m: Materials, blended: boolean, chunk: ChunkBuffer): LayerBuffer | null {
     const n = mesh.quads;
     if (!n) return null;
     if (mesh.vertices.byteLength !== n * QUAD_BYTES) throw new Error('无效的四边形顶点缓冲');
@@ -103,6 +104,7 @@ export class Geometry {
       const global = layerIds[(i * QUAD_BYTES + LAYER_OFFSET) / 2]!;
       if (global >= m.pageOf.length) throw new Error('网格与材质版本不匹配');
       const page = m.pageOf[global]!;
+      if (m.animated[global]) chunk.animated = true;
       pages[i] = page;
       if (m.sliceOf[global] !== global) remap = true;
       counts.set(page, (counts.get(page) ?? 0) + 1);
@@ -156,10 +158,10 @@ export class Geometry {
     const c: ChunkBuffer = {
       id: nextChunkId++, x: mesh.scX * 64, z: mesh.scZ * 64, lod: mesh.lod, unitScale, extent: 64 * unitScale,
       yBase: mesh.yBase ?? 0, minY: mesh.minY, maxY: mesh.maxY, sortDepth: 0,
-      fadeMin: 0, fadeMax: 16, fogEmerge: 1, layers: [],
+      fadeMin: 0, fadeMax: 16, fogEmerge: 1, layers: [], animated: false,
     };
     try {
-      for (const [i, layer] of [mesh.solid, mesh.cutout, mesh.translucent].entries()) c.layers.push(this.layer(layer, m, i === 2));
+      for (const [i, layer] of [mesh.solid, mesh.cutout, mesh.translucent].entries()) c.layers.push(this.layer(layer, m, i === 2, c));
       return c;
     } catch (err) { this.remove(c); throw err; }
   }
