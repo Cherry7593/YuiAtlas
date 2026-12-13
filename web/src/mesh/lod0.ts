@@ -45,8 +45,6 @@ import { AO_CURVE, AREA, Faces, WIDTH, mergeFaces } from './lod0Faces';
 import { cornerSampler } from './lod0Lighting';
 import { LAVA_RGB, tintColor } from './surface';
 
-export { RECT_ORDER, tintColor } from './surface';
-
 const faces = new Faces();
 const random = new LegacyRandom();
 const chosen: number[] = [];

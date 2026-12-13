@@ -86,7 +86,8 @@ export class MeshHandler {
           }
           return { response: { type: 'mesh', job: msg.job, result }, transfer: transferables(result) };
         } catch (e) {
-          return { response: { type: 'error', job: msg.job, message: e instanceof Error ? e.message : String(e), data: decoding }, transfer: [] };
+          const message = e && typeof e === 'object' && 'message' in e && typeof e.message === 'string' ? e.message : String(e);
+          return { response: { type: 'error', job: msg.job, message, data: decoding }, transfer: [] };
         }
       }
     }

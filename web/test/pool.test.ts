@@ -102,8 +102,12 @@ describe('MeshWorkerPool failure handling', () => {
     await expect(p).rejects.toThrow('pool disposed');
     expect(w.terminated).toBe(true);
     expect([w.onmessage, w.onerror, w.onmessageerror]).toEqual([null, null, null]);
+    const sent = w.posted.length;
     pool.dispose();
+    pool.setResources(res);
     pool.setPalette('p', [], []);
+    pool.dropPalette('p');
+    expect(w.posted).toHaveLength(sent);
     expect(pool.hasPalette('p')).toBe(false);
     expect(pool.size).toBe(0);
     w.onerror?.({ message: 'late' });

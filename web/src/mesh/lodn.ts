@@ -2,7 +2,7 @@
  * LOD1..4 far-field mesher: one top quad per grid cell (step 2/4/8/16) plus vertical skirts toward lower
  * neighbours and fixed-depth skirts on superchunk borders / beside empty cells, so mixed-LOD seams never
  * show background. Flat, uniform areas (oceans, plains, plateaus) collapse into aligned regions drawn as one
- * surface, without ever leaving a T-junction (see `regionLevel` in `meshCells`). Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
+ * surface, without ever leaving a T-junction (see `flatRegions` in `lodRegions.ts`). Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
  * use the texture's average colour; biome tint and recorded lighting are preserved.
  */
 import { DIR_AXIS, DIR_VEC, WHITE_LAYER, tangentAxes } from '../resources/baked';
