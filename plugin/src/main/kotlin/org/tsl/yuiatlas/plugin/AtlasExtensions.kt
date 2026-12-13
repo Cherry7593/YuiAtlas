@@ -402,8 +402,8 @@ internal class WebExtensionRegistry {
     private fun url(namespace: String, path: String) = ExtensionRules.EXT_PREFIX + namespace + "/" + path
 
     companion object {
-        const val MAX_ASSET = 4 * 1024 * 1024
-        const val MAX_TOTAL = 64L * 1024 * 1024
+        const val MAX_ASSET = 32 * 1024 * 1024
+        const val MAX_TOTAL = 256L * 1024 * 1024
         const val JS = "text/javascript; charset=utf-8"
         const val CSS = "text/css; charset=utf-8"
         private val TYPES = mapOf(
