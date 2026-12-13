@@ -82,11 +82,11 @@ export function apiUrl(base: string, path: string): string {
 }
 
 /** Path-segment encoding for world ids (docs §1). */
-export function worldPath(world: string): string {
+function worldPath(world: string): string {
   return encodeURIComponent(world);
 }
 
-export async function getJson<T>(fetchFn: FetchFn, url: string, init?: RequestInit): Promise<T> {
+async function getJson<T>(fetchFn: FetchFn, url: string, init?: RequestInit): Promise<T> {
   const r = await fetchFn(url, { cache: 'no-cache', ...init });
   if (!r.ok) throw new HttpError(r.status, `${r.status} ${url}`);
   return (await r.json()) as T;

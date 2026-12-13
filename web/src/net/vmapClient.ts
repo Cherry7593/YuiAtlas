@@ -5,104 +5,38 @@
  */
 import { HttpError, type FetchFn, type ShardMeta } from './api';
 import {
-  SHARD_MAX_COUNT, ShardTable, inShard, parseManifest, shardKey, shardOf, strongTag,
+  SHARD_MAX_COUNT, ShardTable, inShard, shardKey, shardOf,
   type ShardManifest, type ShardState, type ShardView,
 } from './shards';
 import {
-  HEADER_SIZE, LOD_LEVELS, MAX_BLOCK, compareKey, decodeDirectory, decodeHeader, decodePalette, findEntry, indexRange, unpack,
+  LOD_LEVELS, MAX_BLOCK, compareKey, decodePalette, findEntry, unpack,
   type VmapEntry, type VmapHeader, type VmapPalette,
 } from '../vmap/format';
-import { MACRO_MAX_BYTES, decodeMacro } from '../vmap/macro';
+import { MACRO_LODS, MACRO_MAX_BYTES, MACRO_SPANS } from '../vmap/macro';
 import { tileShards, type OverviewMember } from './overview';
 import type { TileCache } from './tileCache';
+import { retryDelay } from './retry';
+import {
+  CancelledError, StaleSnapshotError, abortable, checked, decodeCoords, deferred, frameData, frameUrl, macroUrl,
+  shardCoordsUrl, versioned, type FrameData, type MacroData,
+} from './vmapProtocol';
+import { SnapshotReader, classify, coordKey, sameCoords, type Refresh, type Snapshot, type SnapshotChange } from './vmapSnapshot';
+import { VmapTiles, type PrefetchPlan } from './vmapTiles';
+import { RangeRejected, VmapTransport } from './vmapTransport';
+
+export { CancelledError, StaleSnapshotError, decodeCoords, type FrameData, type MacroData, type PrefetchTile } from './vmapProtocol';
+export type { SnapshotChange } from './vmapSnapshot';
+export { PREFETCH_MAX_SHARDS, PREFETCH_MAX_TILES, type PrefetchPlan } from './vmapTiles';
 
 /** Default concurrent frame requests: HTTP/2 multiplexes them over one connection. */
 export const DEFAULT_CONCURRENCY = 16;
 export const DEFAULT_SHARD_CONCURRENCY = 8;
 export const DEFAULT_SHARD_CACHE = 64;
 
-export class StaleSnapshotError extends Error {
-  constructor(message = 'VMAP snapshot changed (412)') {
-    super(message);
-    this.name = 'StaleSnapshotError';
-  }
-}
-
-export class CancelledError extends Error {
-  constructor() {
-    super('cancelled');
-    this.name = 'CancelledError';
-  }
-}
-
-/** One `/macro` response (YMCR v1 bytes, decoded and meshed in a worker). */
 /** One `/overview` answer: the image (null = empty tile) and the version the server served. */
 export interface OverviewTileBody { body: Blob | null; etag: string }
 
-export interface MacroData {
-  lod: number;
-  span: number;
-  mx: number;
-  mz: number;
-  bytes: ArrayBuffer;
-  etag: string;
-  snapshot: number;
-}
-
-export interface FrameData {
-  entry: VmapEntry;
-  bytes: ArrayBuffer;
-  etag: string;
-  snapshot: number;
-}
-
-export interface SnapshotChange {
-  /** partial: only display meshes outside these coordinates may survive; NEVER reuse old offsets. */
-  kind: 'open' | 'reset' | 'partial';
-  superChunks: [number, number][];
-  snapshot: number;
-  /** Pinned snapshot ETag (sharded worlds: the world ETag). */
-  etag: string;
-  /**
-   * Sharded worlds only: this shard's coordinate list was (re)loaded, evicted or removed, so everything displayed
-   * inside it is invalid from `snapshot` on (`superChunks` is then empty). A partial change without `shard` and
-   * without `superChunks` is a palette extension: append-only, every previously fetched frame stays decodable.
-   */
-  shard?: { x: number; z: number };
-}
-
 export type ClientState = 'idle' | 'opening' | 'ready' | 'missing' | 'error';
-
-/** One macro tile of a first-view prefetch (the same parameters `fetchMacro` takes). */
-export interface PrefetchTile { lod: number; span: number; mx: number; mz: number }
-/**
- * What the opening view will ask for first (see `VmapClient.setFirstView`): the shards under the screen centre
- * (their coordinate lists) and the centre macro tiles, most urgent first.
- */
-export interface PrefetchPlan {
-  shards: readonly (readonly [number, number])[];
-  macro: readonly PrefetchTile[];
-}
-/** A prefetch never asks for more than this many coordinate lists / macro tiles. */
-export const PREFETCH_MAX_SHARDS = 4;
-export const PREFETCH_MAX_TILES = 4;
-
-/**
- * One prefetched pinned response. While `promise` is pending the regular request of the same URL joins it instead
- * of asking the network twice. Afterwards the bytes live in the tile cache; without one, `bytes` keeps them until
- * the first taker (or `cancelPrefetch`).
- */
-interface PrefetchSlot {
-  etag: string;
-  /** Shard the response belongs to (dropped when that shard's ETag moves); null = pinned to the snapshot ETag. */
-  shard: string | null;
-  abort: AbortController;
-  promise: Promise<Uint8Array<ArrayBuffer> | null>;
-  /** Without a tile cache: the fetched bytes, owned by the slot until exactly one request takes them. */
-  bytes: Uint8Array<ArrayBuffer> | null;
-  /** The tile cache holds its own copy: every request joining `promise` gets a private copy of its result. */
-  shared: boolean;
-}
 
 export interface VmapClientOptions {
   /** Directory route (§5.4). Default: `…/index` next to a `…/map.vmap` URL; null disables it. */
@@ -137,13 +71,6 @@ export interface VmapClientOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: Error) => void;
-  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
-
 interface QueuedRequest {
   key: string;
   lod: number;
@@ -153,31 +80,6 @@ interface QueuedRequest {
   result: ReturnType<typeof deferred<FrameData | null>>;
   abort: AbortController | null;
   reloads: number;
-}
-
-interface Snapshot {
-  etag: string;
-  length: bigint;
-  header: VmapHeader;
-  /** null: not loaded (lazy snapshot pinned by its YCR1 coordinate list). */
-  directory: VmapEntry[] | null;
-  /** LOD0 coordinates in directory order, interleaved `x0, z0, x1, z1, …`. */
-  coords: Int32Array;
-  palette: VmapPalette;
-}
-
-interface Refresh {
-  kind: SnapshotChange['kind'];
-  previous: Snapshot | null;
-  chunks: Map<string, [number, number]>;
-  tags: Set<string>;
-  target: string | null;
-  /** The last reload rechecks `target` after a frame 416: a different header ETag is a full invalidation. */
-  recheck: boolean;
-  /** Invalidation listeners were already told that nothing displayed survives this batch. */
-  announced: boolean;
-  abort: AbortController;
-  result: ReturnType<typeof deferred<void>>;
 }
 
 function subscribe<T>(list: T[], cb: T): () => void {
@@ -192,172 +94,7 @@ export function frameKey(lod: number, scX: number, scZ: number): string {
   return `${lod}:${scX}:${scZ}`;
 }
 
-/** Waits for `p` but gives up as soon as `signal` aborts. */
-function abortable<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(new CancelledError());
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(new CancelledError());
-    signal.addEventListener('abort', abort, { once: true });
-    p.then(v => { signal.removeEventListener('abort', abort); resolve(v); },
-      (e: unknown) => { signal.removeEventListener('abort', abort); reject(e instanceof Error ? e : new Error(String(e))); });
-  });
-}
-
-const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const transient = (status: number) => [429, 502, 503, 504].includes(status);
-const checked = (signal: AbortSignal) => { if (signal.aborted) throw new CancelledError(); };
-const coordKey = (x: number, z: number) => `${x}:${z}`;
-/** A different snapshot always has a different URL. */
-function versioned(url: string, etag: string, extra = ''): string {
-  const [path, query] = url.split('?', 2) as [string, string | undefined];
-  const v = `v=${encodeURIComponent(etag.replace(/"/g, ''))}`;
-  return `${path}?${[query, extra, v].filter(Boolean).join('&')}`;
-}
 const NO_COORDS = new Int32Array(0);
-const YCR1 = 0x59435231; // ASCII "YCR1" read big-endian
-
-/**
- * YCR1: ASCII `YCR1`, LE u32 count, then `count` pairs of LE i32 (deltaX, deltaZ), each relative to the
- * previous coordinate (initially 0,0) with i32 wrap-around; same order as the LOD0 directory entries.
- * Returns null for anything else (wrong magic/count/length, unsorted or duplicate coordinates).
- */
-export function decodeCoords(bytes: Uint8Array, count: number): Int32Array | null {
-  if (bytes.length !== 8 + 8 * count) return null;
-  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (v.getUint32(0, false) !== YCR1 || v.getUint32(4, true) !== count) return null;
-  const out = new Int32Array(2 * count);
-  let x = 0, z = 0;
-  for (let i = 0; i < count; i++) {
-    x = (x + v.getInt32(8 + 8 * i, true)) | 0;
-    z = (z + v.getInt32(12 + 8 * i, true)) | 0;
-    if (i > 0 && compareKey(0, out[2 * i - 2]!, out[2 * i - 1]!, 0, x, z) >= 0) return null;
-    out[2 * i] = x;
-    out[2 * i + 1] = z;
-  }
-  return out;
-}
-
-function lod0Coords(directory: VmapEntry[]): Int32Array {
-  const n = directory.length / LOD_LEVELS;
-  const out = new Int32Array(2 * n);
-  for (let i = 0; i < n; i++) {
-    out[2 * i] = directory[i]!.scX;
-    out[2 * i + 1] = directory[i]!.scZ;
-  }
-  return out;
-}
-
-function sameCoords(directory: VmapEntry[], coords: Int32Array): boolean {
-  if (directory.length !== (coords.length / 2) * LOD_LEVELS) return false;
-  for (let i = 0; i < coords.length / 2; i++) {
-    if (directory[i]!.scX !== coords[2 * i] || directory[i]!.scZ !== coords[2 * i + 1]) return false;
-  }
-  return true;
-}
-
-/** Append-only palette extensions leave all old IDs intact. Compare the freshly pinned
- * directory too: event coordinates alone are not proof that an old mesh is still correct. */
-function classify(batch: Refresh, next: Snapshot): Pick<SnapshotChange, 'kind' | 'superChunks'> {
-  const prev = batch.previous;
-  const prefix = (a: string[], b: string[]) => a.length <= b.length && a.every((s, i) => s === b[i]);
-  if (batch.kind !== 'partial') return { kind: batch.kind, superChunks: [] };
-  const publications = batch.tags.size - Number(prev !== null && batch.tags.has(prev.etag));
-  if (!prev || (batch.target !== null && batch.target !== next.etag) || prev.header.dimension !== next.header.dimension ||
-      (batch.target !== null && next.header.generation !== prev.header.generation + BigInt(publications)) ||
-      !prefix(prev.palette.blockStates, next.palette.blockStates) || !prefix(prev.palette.biomes, next.palette.biomes)) {
-    return { kind: 'reset', superChunks: [] };
-  }
-  if (!prev.directory || !next.directory) {
-    // VMAP append publications preserve unlisted frames. Only trust a complete, pinned WS batch:
-    // compact/replacement can't be inferred from a coordinate list and must soft-rebuild instead.
-    if (prev.etag !== next.etag && (!batch.target || next.header.paletteOffset < prev.length)) return { kind: 'reset', superChunks: [] };
-    let i = 0;
-    const a = prev.coords, b = next.coords;
-    for (let j = 0; j < b.length; j += 2) {
-      if (a[i] === b[j] && a[i + 1] === b[j + 1]) i += 2;
-      else if (!batch.chunks.has(coordKey(b[j]!, b[j + 1]!))) return { kind: 'reset', superChunks: [] };
-    }
-    return i === a.length ? { kind: 'partial', superChunks: [...batch.chunks.values()] } : { kind: 'reset', superChunks: [] };
-  }
-  const prevDir = prev.directory, nextDir = next.directory;
-  // Both directories are sorted. Compare in linear time; new, removed and replaced entries
-  // invalidate every displayed LOD at the affected coordinates.
-  let i = 0, j = 0;
-  while (i < prevDir.length || j < nextDir.length) {
-    const a = prevDir[i], b = nextDir[j];
-    const cmp = !a ? 1 : !b ? -1 : compareKey(a.lod, a.scX, a.scZ, b.lod, b.scX, b.scZ);
-    const entry = cmp <= 0 ? a! : b!;
-    if (cmp !== 0 || a!.dataOffset !== b!.dataOffset || a!.crc32 !== b!.crc32 || a!.compressedSize !== b!.compressedSize ||
-        a!.uncompressedSize !== b!.uncompressedSize || a!.updatedAtSec !== b!.updatedAtSec) {
-      batch.chunks.set(coordKey(entry.scX, entry.scZ), [entry.scX, entry.scZ]);
-    }
-    if (cmp <= 0) i++;
-    if (cmp >= 0) j++;
-  }
-  return { kind: 'partial', superChunks: [...batch.chunks.values()] };
-}
-
-class RangeRejected extends HttpError {
-  constructor() { super(416, 'range not satisfiable (416)'); }
-}
-
-/** Read at most the promised bytes, even when a proxy lies about Content-Length. */
-async function exactBody(r: Response, len: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-  const reader = r.body?.getReader();
-  if (!reader) throw new HttpError(206, 'missing range body');
-  const bytes = new Uint8Array(len);
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  let used = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      checked(signal);
-      if (done) break;
-      if (value.length > len - used) throw new HttpError(206, 'oversized range body');
-      bytes.set(value, used);
-      used += value.length;
-    }
-    if (used !== len) throw new HttpError(206, 'short range body');
-    return bytes;
-  } catch (e) {
-    void reader.cancel().catch(() => {});
-    throw e;
-  } finally {
-    signal.removeEventListener('abort', abort);
-    reader.releaseLock();
-  }
-}
-
-/** Whole body, cancelled as soon as it exceeds `max` bytes. */
-async function boundedBody(r: Response, max: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-  const reader = r.body?.getReader();
-  if (!reader) return new Uint8Array(0);
-  const parts: Uint8Array[] = [];
-  let used = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      checked(signal);
-      if (done) break;
-      used += value.length;
-      if (used > max) throw new HttpError(413, 'macro response too large');
-      parts.push(value);
-    }
-  } catch (e) {
-    void reader.cancel().catch(() => {});
-    throw e;
-  } finally {
-    signal.removeEventListener('abort', abort);
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(used);
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
-}
 
 export class VmapClient {
   state: ClientState = 'idle';
@@ -383,11 +120,9 @@ export class VmapClient {
   private readonly listeners: ((c: SnapshotChange) => void)[] = [];
   private readonly invalidListeners: ((snapshot: number) => void)[] = [];
   private readonly concurrency: number;
-  private readonly retries: number;
-  private readonly sleep: (ms: number) => Promise<void>;
-  // Do not send a rejected offset/size again under the same ETag, even after rereading the header.
-  private rejectedTag: string | null = null;
-  private readonly rejectedRanges = new Set<string>();
+  private readonly transport: VmapTransport;
+  private readonly tiles: VmapTiles;
+  private readonly reader: SnapshotReader;
   readonly stats = {
     header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0, coords: 0, manifest: 0, shardCoords: 0,
     /** First-view prefetches started / regular requests answered by one. */
@@ -404,6 +139,8 @@ export class VmapClient {
   overviewSupported: boolean | null = null;
   /** Bumped whenever a new shard table is pinned (its `seq` restarts). */
   private tableGen = 0;
+  private versionSeq = -1;
+  private versionKey = '';
   /** `/shards` availability: null = not tried yet, false after a 404 or an unusable answer (unsharded world, old server). */
   shardsSupported: boolean | null = null;
   /** Installed palette ETag of a sharded world (null for single-file snapshots, whose palette is pinned by `etag`). */
@@ -425,31 +162,18 @@ export class VmapClient {
   private readonly shardCache: number;
   /** `/frame` availability: null = not tried yet, false after a 404 or an unusable answer (old server). */
   frameSupported: boolean | null = null;
-  private urlPin = false;
-  // Chromium bypasses its HTTP cache for literal If-Match. Use the equivalent URL precondition
-  // only when the pinned header response advertises it; older servers still get the standard header.
-  private pinnedFetch(url: string, etag: string, signal: AbortSignal) {
-    return this.urlPin ? this.fetchFn(url + '&if-match=v', { signal }) :
-      this.fetchFn(url, { headers: { 'If-Match': etag }, cache: 'force-cache', signal });
-  }
-  private readonly disabled = new Set<'coords' | 'index'>();
-  private readonly rejected: Partial<Record<'coords' | 'index', string>> = {};
   /** `/macro` availability: null = not tried yet, false after a 404 or an unusable answer (static hosting). */
   macroSupported: boolean | null = null;
   // Only a second 412 on a *rebuilt* snapshot with the same ETag disables that packet route.
   private readonly packetRejected: Partial<Record<'macro' | 'frame', { etag: string; snapshot: number }>> = {};
-  private readonly tileCache: TileCache | null;
-  /** Armed first-view planner (one shot) and the responses it fetched ahead, by pinned URL. */
+  /** Armed first-view planner (one shot). */
   private firstView: (() => PrefetchPlan | null) | null = null;
-  private readonly prefetched = new Map<string, PrefetchSlot>();
 
   constructor(readonly url: string, private readonly fetchFn: FetchFn, opts: VmapClientOptions = {}) {
     this.concurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
-    this.tileCache = opts.tileCache ?? null;
-    this.retries = opts.retries ?? 3;
-    if (!Number.isSafeInteger(this.concurrency) || this.concurrency < 1 || !Number.isSafeInteger(this.retries) || this.retries < 0)
+    const retries = opts.retries ?? 3;
+    if (!Number.isSafeInteger(this.concurrency) || this.concurrency < 1 || !Number.isSafeInteger(retries) || retries < 0)
       throw new RangeError('invalid VMAP request limits');
-    this.sleep = opts.sleep ?? defaultSleep;
     this.shardConcurrency = opts.shardConcurrency ?? DEFAULT_SHARD_CONCURRENCY;
     this.shardCache = opts.shardCache ?? DEFAULT_SHARD_CACHE;
     if (!Number.isSafeInteger(this.shardConcurrency) || this.shardConcurrency < 1 || !Number.isSafeInteger(this.shardCache) || this.shardCache < 0)
@@ -468,6 +192,10 @@ export class VmapClient {
     if (!this.frameUrl) this.frameSupported = false;
     // Sharded reads need the manifest, the palette, per-shard coordinates and direct frames.
     if (!this.shardsUrl || !this.paletteUrl || !this.coordsUrl || !this.frameUrl) this.shardsSupported = false;
+
+    this.transport = new VmapTransport(url, fetchFn, this.stats, retries, opts.sleep);
+    this.tiles = new VmapTiles(this.transport, opts.tileCache ?? null, this.stats, this.coordsUrl, this.macroUrl, this.frameUrl);
+    this.reader = new SnapshotReader(this.transport, this.tiles, this.stats, this.coordsUrl, this.indexUrl);
   }
 
   /** True while a sharded snapshot (§5.7) is pinned: no header/directory, coordinates arrive shard by shard. */
@@ -520,7 +248,12 @@ export class VmapClient {
    * Null while no sharded snapshot is pinned.
    */
   get shardVersion(): string | null {
-    return this.table ? `${this.tableGen}:${this.table.seq}` : null;
+    if (!this.table) return null;
+    if (this.versionSeq !== this.table.seq) {
+      this.versionSeq = this.table.seq;
+      this.versionKey = `${this.tableGen}:${this.versionSeq}`;
+    }
+    return this.versionKey;
   }
 
   /** Shards (with their ETags) inside overview tile (level, x, z), in (x, z) order; null while not sharded. */
@@ -698,10 +431,7 @@ export class VmapClient {
     this.dropSnapshot();
     this.state = 'opening';
     // Retain the callers' promises and priorities, not the old frame attempts/offsets.
-    for (const q of this.queue.values()) {
-      q.abort?.abort();
-      q.abort = null;
-    }
+    this.abortFrameAttempts();
     const signal = batch.abort.signal;
     // Announce before any IO: a failed rebuild must not leave the old meshes on screen.
     if (batch.kind === 'reset') this.invalidate(batch);
@@ -737,7 +467,11 @@ export class VmapClient {
       let next: Snapshot;
       for (let changes = 0; ; changes++) {
         try {
-          next = await this.loadOnce(signal, batch);
+          next = await this.reader.loadOnce(signal, etag => {
+            // After a 416, a changed header pin retires display data before any metadata IO.
+            if (batch.recheck && batch.kind === 'partial' && etag !== batch.target) this.escalate(batch);
+            return this.macroSupported !== false;
+          });
           checked(signal);
           break;
         } catch (e) {
@@ -761,7 +495,7 @@ export class VmapClient {
       const event = { ...change, snapshot: this.snapshot, etag: next.etag };
       // Single-file snapshot: the coordinates are in, the centre macro tiles can load before the first frame.
       this.startPrefetch(null);
-      for (const cb of [...this.listeners]) cb(event);
+      this.emit(event);
       batch.result.resolve();
       this.pump();
     } catch (e) {
@@ -772,7 +506,7 @@ export class VmapClient {
         this.state = err instanceof HttpError && err.status === 404 ? 'missing' : 'error';
         this.refresh = null;
         // The open failed after its manifest was read: nothing fetched ahead for it stays in flight or parked.
-        this.clearPrefetch();
+        this.tiles.clearPrefetch();
         this.failQueue(err);
       }
       batch.result.reject(err);
@@ -790,7 +524,7 @@ export class VmapClient {
     this.coords = NO_COORDS;
     this.palette = null;
     this.length = 0n;
-    this.clearPrefetch();
+    this.tiles.clearPrefetch();
     this.leaveShards();
   }
 
@@ -812,52 +546,21 @@ export class VmapClient {
     for (const cb of [...this.listeners]) cb(change);
   }
 
-  /** `GET /shards`: the manifest, or null when the route/world is not sharded (404). */
-  private async fetchManifest(signal: AbortSignal): Promise<ShardManifest | null> {
-    const url = this.shardsUrl;
-    if (!url) return null;
-    for (let attempt = 0; ; attempt++) {
-      checked(signal);
-      this.stats.manifest++;
-      let r: Response | undefined;
-      let delay = Math.min(8000, 400 * 2 ** (attempt + 1));
-      try {
-        try { r = await this.fetchFn(url, { cache: 'no-cache', signal }); }
-        catch (e) { throw new HttpError(503, `shards fetch failed: ${e}`); }
-        checked(signal);
-        if (r.status === 404) { this.shardsSupported = false; return null; }
-        if (r.status !== 200) {
-          const retry = Number(r.headers.get('Retry-After'));
-          if (retry > 0) delay = Math.min(10, retry) * 1000;
-          throw new HttpError(r.status, `shards: expected 200, got ${r.status}`);
-        }
-        const manifest = parseManifest(await r.json());
-        checked(signal);
-        if (!manifest) throw new HttpError(200, 'invalid shard manifest');
-        this.shardsSupported = true;
-        this.urlPin = r.headers.get('X-YuiAtlas-If-Match') === 'v';
-        return manifest;
-      } catch (e) {
-        checked(signal);
-        if (!(e instanceof HttpError) || !(e.status === 429 || e.status >= 500) || attempt >= this.retries) throw e;
-      } finally {
-        if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
-      }
-      await this.backoff(delay, signal);
-    }
+  private fetchManifest(signal: AbortSignal): Promise<ShardManifest | null> {
+    return this.transport.fetchManifest(this.shardsUrl, signal, available => { this.shardsSupported = available; });
   }
 
   /** `GET /palette` pinned to `tag`: 8-byte LE `[rawSize, crc32]` header plus one Zstd frame. 412 → StaleSnapshotError. */
   private async fetchPalette(tag: string, signal: AbortSignal): Promise<VmapPalette> {
     this.stats.palette++;
     const url = versioned(this.paletteUrl!, tag);
-    const res = await this.getPinned(url, tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette');
+    const res = await this.tiles.getPinned(url, tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette');
     if (res.status === 412) throw new StaleSnapshotError('palette changed (412)');
     const body = res.bytes;
     if (!body || body.length <= 8) throw new HttpError(res.status, `palette: unusable ${res.status} response`);
     const v = new DataView(body.buffer, body.byteOffset, 8);
     const palette = decodePalette(unpack(body.subarray(8), v.getUint32(4, true), v.getUint32(0, true)));
-    this.keep(url, tag, body);
+    this.tiles.keep(url, tag, body);
     return palette;
   }
 
@@ -877,13 +580,14 @@ export class VmapClient {
         const next = await this.fetchManifest(signal);
         checked(signal);
         // Prefetched against the manifest that just proved outdated: never carried over to the next one.
-        this.clearPrefetch();
+        this.tiles.clearPrefetch();
         if (!next) return false;
         manifest = next;
       }
     }
     this.table = new ShardTable(manifest.shards);
     this.tableGen++;
+    this.versionSeq = -1;
     this.etag = manifest.worldEtag;
     this.paletteEtag = manifest.paletteEtag;
     this.palette = palette;
@@ -1003,16 +707,20 @@ export class VmapClient {
 
   /** The shard ETag moved on: its old load and frame attempts can never succeed. Old coordinates stay until reload. */
   private shardChanged(s: ShardState): void {
-    this.dropPrefetch(s.key);
+    this.tiles.dropPrefetch(s.key);
     this.abortLoad(s);
     s.failures = 0;
     s.retryAt = -Infinity;
     s.stale = null;
+    this.abortFrameAttempts(s);
+  }
+
+  /** Keep the queued requests; pump() will pin fresh attempts once the new coordinates are in. */
+  private abortFrameAttempts(shard?: ShardState): void {
     for (const q of this.queue.values()) {
-      if (q.abort && shardOf(q.scX) === s.x && shardOf(q.scZ) === s.z) {
-        q.abort.abort();
-        q.abort = null; // re-pinned by pump() once the new coordinates are in
-      }
+      if (!q.abort || (shard && (shardOf(q.scX) !== shard.x || shardOf(q.scZ) !== shard.z))) continue;
+      q.abort.abort();
+      q.abort = null;
     }
   }
 
@@ -1020,15 +728,13 @@ export class VmapClient {
   private dropShard(s: ShardState, remove: boolean): void {
     const table = this.table;
     if (!table) return;
-    if (remove) this.dropPrefetch(s.key);
+    if (remove) this.tiles.dropPrefetch(s.key);
     this.abortLoad(s);
     const had = s.coords !== null;
     if (had) table.setCoords(s, null, null);
     if (remove) {
       table.remove(s);
-      for (const q of this.queue.values()) {
-        if (q.abort && shardOf(q.scX) === s.x && shardOf(q.scZ) === s.z) { q.abort.abort(); q.abort = null; }
-      }
+      this.abortFrameAttempts(s);
     }
     if (had) this.shardEvent(s);
   }
@@ -1078,8 +784,8 @@ export class VmapClient {
     this.stats.shardCoords++;
     s.loading = (async () => {
       try {
-        const url = versioned(this.coordsUrl!, etag, `sx=${s.x}&sz=${s.z}`);
-        const res = await this.getPinned(url, etag, 8 + 8 * SHARD_MAX_COUNT, signal, () => this.shardCurrent(s, etag), 'coords');
+        const url = shardCoordsUrl(this.coordsUrl!, etag, s.x, s.z);
+        const res = await this.tiles.getPinned(url, etag, 8 + 8 * SHARD_MAX_COUNT, signal, () => this.shardCurrent(s, etag), 'coords');
         checked(signal);
         if (!this.shardCurrent(s, etag)) return;
         if (res.status === 204) {
@@ -1090,7 +796,7 @@ export class VmapClient {
         if (res.status === 412 || res.status === 404) throw new StaleSnapshotError();
         const coords = res.bytes && decodeCoords(res.bytes, s.count);
         if (!coords || !inShard(coords, s.x, s.z)) throw new HttpError(res.status, `invalid coordinate list for shard ${s.key}`);
-        this.keep(url, etag, res.bytes!);
+        this.tiles.keep(url, etag, res.bytes!);
         // New content may use palette ids that are still loading: the palette change is announced first.
         while (this.paletteLoad) await abortable(this.paletteLoad.promise.catch(() => {}), signal);
         checked(signal);
@@ -1105,7 +811,7 @@ export class VmapClient {
         if (signal.aborted) return;
         if (s.load === abort) this.endLoad(s);
         s.failures++;
-        s.retryAt = this.clock + Math.min(30_000, 1000 * 2 ** (s.failures - 1));
+        s.retryAt = this.clock + retryDelay(s.failures, 1000, 30_000, 1);
         if (e instanceof StaleSnapshotError && this.shardCurrent(s, etag)) {
           this.stats.stale++;
           s.stale = etag;
@@ -1119,82 +825,14 @@ export class VmapClient {
     })();
   }
 
-  private async loadOnce(signal: AbortSignal, batch: Refresh): Promise<Snapshot> {
-    this.stats.header++;
-    const first = await this.range(0n, HEADER_SIZE, null, null, signal);
-    checked(signal);
-    const { etag, length } = first;
-    // http-api-v1 §5.3 step 6: after a 416 a changed ETag is handled like 412, without waiting for the rest.
-    if (batch.recheck && batch.kind === 'partial' && etag !== batch.target) {
-      this.escalate(batch);
-      checked(signal);
-    }
-    const header = decodeHeader(first.bytes, length);
-    const [offset, size] = indexRange(header);
-    if (offset + BigInt(size) !== length) throw new HttpError(206, 'VMAP logical length differs from index end');
-    if (etag !== this.rejectedTag) {
-      this.rejectedTag = etag;
-      this.rejectedRanges.clear();
-    }
-    const count = header.indexCount / LOD_LEVELS;
-    // The palette depends only on the header: fetch it concurrently with /coords or /index (or the Range directory).
-    const work = new AbortController();
-    const link = () => work.abort();
-    signal.addEventListener('abort', link, { once: true });
-    const ws = work.signal;
-    try {
-      const meta = async () => {
-        const bytes = size && this.macroSupported !== false && Number.isInteger(count)
-          ? await this.routeBytes('coords', etag, 8 + 8 * count, ws) : null;
-        checked(ws);
-        const list = bytes && decodeCoords(bytes, count);
-        // Only a list that decodes is cached; a refused one (possibly a bad cached copy) is forgotten.
-        if (list) this.keep(versioned(this.coordsUrl!, etag), etag, bytes);
-        else if (bytes) {
-          this.forgetCoords(etag);
-          this.disabled.add('coords');
-        }
-        const directory = list ? null : await this.fetchDirectory(etag, length, header, ws);
-        return { directory, coords: list ?? lod0Coords(directory!) };
-      };
-      this.stats.palette++;
-      const [{ directory, coords }, pal] = await Promise.all([
-        meta(), this.range(header.paletteOffset, header.paletteSize, etag, length, ws),
-      ]);
-      checked(signal);
-      const palette = decodePalette(unpack(pal.bytes, header.paletteCrc32, header.paletteRawSize));
-      return { etag, length, header, directory, coords, palette };
-    } catch (e) {
-      work.abort(); // one failed half must not leave the other in flight
-      throw e;
-    } finally {
-      signal.removeEventListener('abort', link);
-    }
-  }
-
-  private async fetchDirectory(etag: string, length: bigint, header: VmapHeader, signal: AbortSignal): Promise<VmapEntry[]> {
-    const [offset, size] = indexRange(header);
-    if (!size) return decodeDirectory(new Uint8Array(0), header);
-    const compact = await this.routeBytes('index', etag, size, signal);
-    checked(signal);
-    if (compact) {
-      try { return decodeDirectory(compact, header); } catch { this.disabled.add('index'); }
-    }
-    this.stats.directory++;
-    const { bytes } = await this.range(offset, size, etag, length, signal);
-    checked(signal);
-    return decodeDirectory(bytes, header);
-  }
-
   private async loadDirectory(): Promise<void> {
     const { signal } = this.dirLoad = new AbortController();
     const etag = this.etag!;
     try {
-      const dir = await this.fetchDirectory(etag, this.length, this.header!, signal);
+      const dir = await this.reader.fetchDirectory(etag, this.length, this.header!, signal);
       checked(signal);
       if (!sameCoords(dir, this.coords)) {
-        this.forgetCoords(etag);
-        this.disabled.add('coords');
+        this.reader.rejectCoords(etag);
         throw new StaleSnapshotError('directory disagrees with /coords');
       }
       this.directory = dir;
@@ -1225,95 +863,6 @@ export class VmapClient {
     this.failQueue(err);
   }
 
-  /** Optional metadata routes fall back independently on static hosts. Re-handshake once on a 412. */
-  private async routeBytes(route: 'coords' | 'index', etag: string, size: number, signal: AbortSignal): Promise<Uint8Array | null> {
-    const url = route === 'coords' ? this.coordsUrl : this.indexUrl;
-    if (!url || this.disabled.has(route) || this.rejected[route] === etag) return null;
-    const target = versioned(url, etag);
-    if (route === 'coords' && this.tileCache) {
-      const hit = await this.tileCache.get(target, etag);
-      checked(signal);
-      if (hit && hit.byteLength === size) return new Uint8Array(hit);
-    }
-    this.stats[route]++;
-    let r: Response | undefined;
-    try {
-      r = await this.pinnedFetch(target, etag, signal);
-      checked(signal);
-      if (r.status === 412) {
-        this.rejected[route] = etag;
-        throw new StaleSnapshotError();
-      }
-      // The caller caches /coords once it decodes (`keep`).
-      if (r.status === 200 && r.headers.get('ETag') === etag) return await exactBody(r, size, signal);
-      if (r.status !== 429 && r.status < 500) this.disabled.add(route);
-    } catch (e) {
-      checked(signal);
-      if (e instanceof StaleSnapshotError) throw e;
-      if (e instanceof HttpError) this.disabled.add(route);
-    } finally {
-      if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
-    }
-    return null;
-  }
-
-  private async range(start: bigint, len: number, etag: string | null, total: bigint | null, signal: AbortSignal) {
-    const end = start + BigInt(len) - 1n;
-    const key = `${start}-${end}`;
-    if (etag !== null && this.rejectedTag === etag && this.rejectedRanges.has(key)) throw new HttpError(416, 'range already rejected for this ETag');
-    const headers: Record<string, string> = { Range: `bytes=${key}` };
-    if (etag !== null) headers['If-Match'] = etag;
-    for (let attempt = 0; ; attempt++) {
-      checked(signal);
-      let r: Response | undefined;
-      let delay = Math.min(8000, 400 * 2 ** (attempt + 1));
-      try {
-        r = await this.fetchFn(this.url, { headers, cache: 'no-store', signal });
-        checked(signal);
-        if (r.status === 412) throw new StaleSnapshotError();
-        if (r.status === 416 && etag !== null) {
-          this.rejectedRanges.add(key);
-          throw new RangeRejected();
-        }
-        if (r.status !== 206) {
-          const retry = Number(r.headers.get('Retry-After'));
-          delay = Number.isFinite(retry) && retry > 0 ? Math.min(10, retry) * 1000 : Math.min(8000, 500 * 2 ** (attempt + 1));
-          throw new HttpError(r.status, `expected 206, got ${r.status}`);
-        }
-        const tag = r.headers.get('ETag');
-        if (!strongTag(tag)) throw new HttpError(206, 'missing strong ETag');
-        if (etag !== null && etag !== tag) throw new StaleSnapshotError('ETag changed');
-        const encoding = r.headers.get('Content-Encoding');
-        if (encoding !== null && encoding.toLowerCase() !== 'identity') throw new HttpError(206, 'transformed VMAP range');
-        const cr = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(r.headers.get('Content-Range') ?? '');
-        if (!cr || BigInt(cr[1]!) !== start || BigInt(cr[2]!) !== end) throw new HttpError(206, etag === null ? 'bad Content-Range' : 'unexpected Content-Range');
-        const length = BigInt(cr[3]!);
-        if (end >= length || (total !== null && length !== total)) throw new HttpError(206, 'unexpected range total');
-        const cl = r.headers.get('Content-Length');
-        if (cl !== null && (!/^\d+$/.test(cl) || BigInt(cl) !== BigInt(len))) throw new HttpError(206, 'unexpected Content-Length');
-        const bytes = await exactBody(r, len, signal);
-        checked(signal);
-        if (etag === null) this.urlPin = r.headers.get('X-YuiAtlas-If-Match') === 'v';
-        return { bytes, etag: tag, length };
-      } catch (e) {
-        if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
-        checked(signal);
-        if (e instanceof StaleSnapshotError || (e instanceof HttpError && !transient(e.status)) || attempt >= this.retries) throw e;
-        await this.backoff(delay, signal);
-      }
-    }
-  }
-
-  /** Cancellation during Retry-After must release the concurrency slot immediately. */
-  private async backoff(ms: number, signal: AbortSignal): Promise<void> {
-    checked(signal);
-    const cancel = deferred<void>();
-    const abort = () => cancel.reject(new CancelledError());
-    signal.addEventListener('abort', abort, { once: true });
-    try { await Promise.race([this.sleep(ms), cancel.promise]); }
-    finally { signal.removeEventListener('abort', abort); }
-  }
-
   request(lod: number, scX: number, scZ: number, priority: number): Promise<FrameData | null> {
     if (this.disposed) return Promise.reject(new CancelledError());
     if (this.state === 'error' || this.state === 'missing') return Promise.reject(this.lastError);
@@ -1337,36 +886,17 @@ export class VmapClient {
   async fetchMacro(lod: number, mx: number, mz: number, span: number, signal?: AbortSignal): Promise<MacroData | null> {
     if (this.disposed) throw new CancelledError();
     if (!this.macroUrl || this.macroSupported === false) return null;
-    if (![1, 2, 3, 4].includes(lod) || ![8, 16].includes(span) || !Number.isSafeInteger(mx) || !Number.isSafeInteger(mz) ||
+    if (!MACRO_LODS.includes(lod) || !MACRO_SPANS.includes(span) || !Number.isSafeInteger(mx) || !Number.isSafeInteger(mz) ||
         mx < -(2 ** 31) || mx >= 2 ** 31 || mz < -(2 ** 31) || mz >= 2 ** 31) throw new RangeError('invalid macro tile');
     if (this.state !== 'ready' || !this.etag) throw new StaleSnapshotError('snapshot not ready');
     if (this.table) return this.fetchShardMacro(this.table, lod, mx, mz, span, signal ?? new AbortController().signal);
     const etag = this.etag, snapshot = this.snapshot;
-    const url = versioned(this.macroUrl, etag, `lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`);
+    const tile = { lod, span, mx, mz };
+    const url = macroUrl(this.macroUrl, etag, tile);
     const body = await this.packet('macro', url, etag, snapshot, signal ?? new AbortController().signal);
     if (!body) return null;
-    this.keepMacro(url, etag, body, lod, span, mx, mz);
+    this.tiles.keepMacro(url, etag, body, tile);
     return { lod, span, mx, mz, bytes: body.buffer, etag, snapshot };
-  }
-
-  private forgetCoords(etag: string): void {
-    if (this.coordsUrl) this.tileCache?.delete(versioned(this.coordsUrl, etag), etag);
-  }
-
-  /** Admits a verified pinned body into the tile cache (copied: the caller may transfer it; already cached = no-op). */
-  private keep(url: string, etag: string, bytes: Uint8Array): void {
-    this.tileCache?.put(url, etag, { status: 200, tag: etag, bytes });
-  }
-
-  /** Macro packets are only cached once their framing checks out (no truncated packet is ever persisted). */
-  private keepMacro(url: string, etag: string, body: Uint8Array, lod: number, span: number, mx: number, mz: number): void {
-    if (!this.tileCache) return;
-    try {
-      decodeMacro(body, { lod, span, mx, mz });
-    } catch {
-      return; // the worker reports the error; nothing is cached
-    }
-    this.keep(url, etag, body);
   }
 
   /**
@@ -1374,12 +904,7 @@ export class VmapClient {
    * request fetches it from the network again instead of replaying the bad copy.
    */
   forget(data: FrameData | MacroData): void {
-    if (!this.tileCache) return;
-    if ('entry' in data) {
-      if (this.frameUrl) this.tileCache.delete(versioned(this.frameUrl, data.etag, `lod=${data.entry.lod}&x=${data.entry.scX}&z=${data.entry.scZ}`), data.etag);
-    } else if (this.macroUrl) {
-      this.tileCache.delete(versioned(this.macroUrl, data.etag, `lod=${data.lod}&mx=${data.mx}&mz=${data.mz}&span=${data.span}`), data.etag);
-    }
+    this.tiles.forget(data);
   }
 
   /**
@@ -1398,8 +923,9 @@ export class VmapClient {
     if (!s) throw new StaleSnapshotError('macro shard no longer exists');
     const etag = s.etag, snapshot = this.snapshot;
     const current = () => this.shardCurrent(s, etag);
-    const url = versioned(this.macroUrl!, etag, `lod=${lod}&mx=${mx}&mz=${mz}&span=${span}`);
-    const res = await this.getPinned(url, etag, MACRO_MAX_BYTES, signal, current, 'macro', () => { this.stats.macro++; });
+    const tile = { lod, span, mx, mz };
+    const url = macroUrl(this.macroUrl!, etag, tile);
+    const res = await this.tiles.getPinned(url, etag, MACRO_MAX_BYTES, signal, current, 'macro', () => { this.stats.macro++; });
     if (res.status === 412 || res.status === 404) {
       this.stats.stale++;
       s.stale = etag;
@@ -1408,94 +934,8 @@ export class VmapClient {
     }
     if (!res.bytes) throw new HttpError(res.status, `macro: unexpected ${res.status} on a sharded world`);
     this.macroSupported = true;
-    this.keepMacro(url, etag, res.bytes, lod, span, mx, mz);
+    this.tiles.keepMacro(url, etag, res.bytes, tile);
     return { lod, span, mx, mz, bytes: res.bytes.buffer, etag, snapshot };
-  }
-
-  /**
-   * One pinned GET with transient retries. 204/400/404/405/412/501, and a 200 for another ETag, are returned
-   * without a body for the caller to interpret; a 200 for `etag` carries its bytes. Throws StaleSnapshotError
-   * as soon as `current()` turns false. A first-view prefetch of the same URL and ETag (in flight or done) and the
-   * tile cache answer before the network does.
-   */
-  private async getPinned(url: string, etag: string, max: number, signal: AbortSignal, current: () => boolean, label: string,
-    onAttempt?: () => void): Promise<{ status: number; tag: string | null; bytes: Uint8Array<ArrayBuffer> | null }> {
-    const slot = this.prefetched.get(url);
-    if (slot && slot.etag === etag) {
-      const got = await abortable(slot.promise, signal);
-      checked(signal);
-      let bytes: Uint8Array<ArrayBuffer> | null = null;
-      if (got && got.byteLength <= max) {
-        // Callers transfer their buffer to a worker, so nobody may share one. With a tile cache (which holds its own
-        // copy) every joiner gets a private copy; without one the slot's bytes go to exactly one taker, and anyone
-        // else (a second joiner, or a slot cancelled meanwhile) falls through to the network.
-        if (slot.shared) bytes = got.slice();
-        else if (slot.bytes === got && this.prefetched.get(url) === slot) {
-          this.prefetched.delete(url);
-          slot.bytes = null;
-          bytes = got;
-        }
-      }
-      if (bytes) {
-        if (!current()) throw new StaleSnapshotError();
-        this.stats.prefetchHits++;
-        return { status: 200, tag: etag, bytes };
-      }
-    }
-    // Without a cache the request leaves in this very turn (no extra microtask hop).
-    const hit = this.tileCache ? await this.cached(url, etag, max, signal) : null;
-    if (hit) {
-      if (!current()) throw new StaleSnapshotError();
-      return { status: 200, tag: etag, bytes: hit };
-    }
-    return this.fetchPinned(url, etag, max, signal, current, label, this.retries, onAttempt);
-  }
-
-  /** Immutable for this ETag: an L1/L2 hit skips the network (the returned buffer is a private copy). */
-  private async cached(url: string, etag: string, max: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null> {
-    const cache = this.tileCache;
-    if (!cache) return null;
-    const hit = await cache.get(url, etag);
-    checked(signal);
-    return hit && hit.byteLength <= max ? new Uint8Array(hit) : null;
-  }
-
-  /** The network half of `getPinned`. */
-  private async fetchPinned(url: string, etag: string, max: number, signal: AbortSignal, current: () => boolean, label: string,
-    retries: number, onAttempt?: () => void): Promise<{ status: number; tag: string | null; bytes: Uint8Array<ArrayBuffer> | null }> {
-    for (let attempt = 0; ; attempt++) {
-      checked(signal);
-      onAttempt?.();
-      let r: Response | undefined;
-      let delay = Math.min(8000, 400 * 2 ** (attempt + 1));
-      try {
-        try { r = await this.pinnedFetch(url, etag, signal); }
-        catch (e) { throw new HttpError(503, `${label} fetch failed: ${e}`); }
-        checked(signal);
-        if (!current()) throw new StaleSnapshotError();
-        const tag = r.headers.get('ETag');
-        if ([204, 400, 404, 405, 412, 501].includes(r.status) || (r.status === 200 && tag !== etag)) return { status: r.status, tag, bytes: null };
-        if (r.status !== 200) {
-          const retry = Number(r.headers.get('Retry-After'));
-          if (retry > 0) delay = Math.min(10, retry) * 1000;
-          throw new HttpError(r.status, `${label}: expected 200, got ${r.status}`);
-        }
-        const cl = r.headers.get('Content-Length'), coding = r.headers.get('Content-Encoding');
-        if (cl !== null && (!coding || coding === 'identity') && (!/^\d+$/.test(cl) || Number(cl) > max)) throw new HttpError(413, `${label} response too large`);
-        const bytes = cl !== null && (!coding || coding === 'identity')
-          ? await exactBody(r, Number(cl), signal) : await boundedBody(r, max, signal);
-        checked(signal);
-        if (!current()) throw new StaleSnapshotError();
-        // Callers admit the body into the tile cache only after validating it (`keep`).
-        return { status: 200, tag, bytes };
-      } catch (e) {
-        checked(signal);
-        if (!(e instanceof HttpError) || !transient(e.status) || attempt >= retries) throw e;
-      } finally {
-        if (r?.body && !r.bodyUsed) void r.body.cancel().catch(() => {});
-      }
-      await this.backoff(delay, signal);
-    }
   }
 
   /**
@@ -1516,32 +956,13 @@ export class VmapClient {
 
   /** Prefetched responses in flight or parked in a slot. */
   get prefetching(): number {
-    return this.prefetched.size;
+    return this.tiles.prefetching;
   }
 
   /** Disarms the planner and drops whatever it fetched (camera moved away, resources reloaded, first view shown). */
   cancelPrefetch(): void {
     this.firstView = null;
-    this.clearPrefetch();
-  }
-
-  private clearPrefetch(): void {
-    if (!this.prefetched.size) return;
-    const slots = [...this.prefetched.values()];
-    this.prefetched.clear();
-    for (const slot of slots) {
-      slot.bytes = null;
-      slot.abort.abort();
-    }
-  }
-
-  private dropPrefetch(shard: string): void {
-    for (const [url, slot] of this.prefetched) {
-      if (slot.shard !== shard) continue;
-      this.prefetched.delete(url);
-      slot.bytes = null;
-      slot.abort.abort();
-    }
+    this.tiles.clearPrefetch();
   }
 
   /** Runs the armed planner against `manifest` (sharded) or the pinned single-file snapshot (null). */
@@ -1551,92 +972,9 @@ export class VmapClient {
     this.firstView = null;
     let plan: PrefetchPlan | null;
     try { plan = planner(); } catch { return; }
-    if (!plan) return;
-    const tiles = plan.macro.filter(t => [1, 2, 3, 4].includes(t.lod) && [8, 16].includes(t.span) &&
-      Number.isSafeInteger(t.mx) && Number.isSafeInteger(t.mz) && Math.abs(t.mx) < 2 ** 31 && Math.abs(t.mz) < 2 ** 31)
-      .slice(0, PREFETCH_MAX_TILES);
-    const macro = this.macroUrl !== null && this.macroSupported !== false;
-    const macroUrl = (t: PrefetchTile, etag: string) => versioned(this.macroUrl!, etag, `lod=${t.lod}&mx=${t.mx}&mz=${t.mz}&span=${t.span}`);
-    // A packet whose framing does not check out (truncated in transit) is dropped here: the regular request then
-    // fetches a fresh one instead of handing the bad copy to a worker.
-    const macroOk = (t: PrefetchTile, url: string, etag: string, body: Uint8Array<ArrayBuffer>) => {
-      try { decodeMacro(body, t); } catch { return false; }
-      this.keep(url, etag, body);
-      return true;
-    };
-    if (!manifest) {
-      const etag = this.etag;
-      if (!macro || !etag || this.table) return;
-      for (const t of tiles) {
-        // Only tiles holding a superchunk exist; an empty one would be answered with an error.
-        if (!this.tileHasCoords(t)) continue;
-        const url = macroUrl(t, etag);
-        this.prefetch(url, etag, null, MACRO_MAX_BYTES, 'macro', body => macroOk(t, url, etag, body));
-      }
-      return;
-    }
-    if (!this.coordsUrl) return;
-    const byKey = new Map(manifest.shards.map(m => [shardKey(m.x, m.z), m] as const));
-    for (const [sx, sz] of plan.shards.slice(0, PREFETCH_MAX_SHARDS)) {
-      const m = byKey.get(shardKey(sx, sz));
-      if (!m || !m.count) continue;
-      const url = versioned(this.coordsUrl, m.etag, `sx=${m.x}&sz=${m.z}`);
-      this.prefetch(url, m.etag, shardKey(m.x, m.z), 8 + 8 * SHARD_MAX_COUNT, 'coords', body => {
-        const coords = decodeCoords(body, m.count);
-        if (!coords || !inShard(coords, m.x, m.z)) return false;
-        this.keep(url, m.etag, body);
-        return true;
-      });
-    }
-    if (!macro) return;
-    for (const t of tiles) {
-      // A macro tile lies in exactly one shard and is pinned to that shard's ETag.
-      const m = byKey.get(shardKey(shardOf(t.mx * t.span), shardOf(t.mz * t.span)));
-      if (!m || !m.count) continue;
-      const url = macroUrl(t, m.etag);
-      this.prefetch(url, m.etag, shardKey(m.x, m.z), MACRO_MAX_BYTES, 'macro', body => macroOk(t, url, m.etag, body));
-    }
-  }
-
-  /** Whether the single-file snapshot has a superchunk inside macro tile `t`. */
-  private tileHasCoords(t: PrefetchTile): boolean {
-    const c = this.coords, x0 = t.mx * t.span, z0 = t.mz * t.span;
-    for (let i = 0; i < c.length; i += 2) {
-      const x = c[i]!, z = c[i + 1]!;
-      if (x >= x0 && x < x0 + t.span && z >= z0 && z < z0 + t.span) return true;
-    }
-    return false;
-  }
-
-  /**
-   * Fetches one pinned URL ahead of its regular request (single try, no retries: a failure just leaves the regular
-   * path to do its own work). `admit` validates the body and puts it into the tile cache; a body it refuses is
-   * dropped. Anything but a 200 for `etag` — including a 412 — is dropped silently: the regular request
-   * will get, and handle, the authoritative answer.
-   */
-  private prefetch(url: string, etag: string, shard: string | null, max: number, label: string,
-    admit: (body: Uint8Array<ArrayBuffer>) => boolean): void {
-    if (this.prefetched.has(url)) return;
-    const abort = new AbortController(), signal = abort.signal;
-    const slot: PrefetchSlot = { etag, shard, abort, bytes: null, shared: false, promise: Promise.resolve(null) };
-    const live = () => !this.disposed && this.prefetched.get(url) === slot;
-    this.prefetched.set(url, slot);
-    this.stats.prefetch++;
-    slot.promise = (async () => {
-      try {
-        let body = this.tileCache ? await this.cached(url, etag, max, signal) : null;
-        if (!body) body = (await this.fetchPinned(url, etag, max, signal, live, label, 0)).bytes;
-        if (!body || !live() || !admit(body)) return null;
-        // With a tile cache the validated bytes are in L1 now: the slot only bridged the request in flight.
-        if (this.tileCache) { slot.shared = true; this.prefetched.delete(url); }
-        else slot.bytes = body;
-        return body;
-      } catch {
-        return null;
-      } finally {
-        if (!slot.bytes && this.prefetched.get(url) === slot) this.prefetched.delete(url);
-      }
-    })();
+    if (!plan || this.disposed) return;
+    const source = manifest ?? (!this.table && this.etag ? { etag: this.etag, coords: this.coords } : null);
+    if (source) this.tiles.startPrefetch(plan, source, this.macroSupported);
   }
 
   /** Both optional packet routes share retry, version checks and capability detection.
@@ -1645,7 +983,7 @@ export class VmapClient {
     const flag = route === 'macro' ? 'macroSupported' : 'frameSupported';
     const max = route === 'macro' ? MACRO_MAX_BYTES : MAX_BLOCK + 8;
     const current = () => !this.disposed && this.snapshot === snapshot && this.etag === etag;
-    const res = await this.getPinned(url, etag, max, signal, current, route, route === 'macro' ? () => { this.stats.macro++; } : undefined);
+    const res = await this.tiles.getPinned(url, etag, max, signal, current, route, route === 'macro' ? () => { this.stats.macro++; } : undefined);
     if (res.status === 412) {
       const prev = this.packetRejected[route];
       if (prev?.etag === etag && prev.snapshot !== snapshot) { this[flag] = false; return undefined; }
@@ -1661,34 +999,25 @@ export class VmapClient {
   }
 
   private async fetchFrame(q: QueuedRequest, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null | undefined> {
-    const url = versioned(this.frameUrl!, etag, `lod=${q.lod}&x=${q.scX}&z=${q.scZ}`);
+    const url = frameUrl(this.frameUrl!, etag, q);
     const body = await this.packet('frame', url, etag, snapshot, signal);
     if (!body) return body;
-    const data = this.frameData(q, body, etag, snapshot);
-    this.keep(url, etag, body);
+    const data = frameData(q, body, etag, snapshot);
+    this.tiles.keep(url, etag, body);
     return data;
   }
 
   /** Sharded frame pinned to the shard ETag. 412/404 → StaleSnapshotError (the caller refreshes the manifest). */
   private async fetchShardFrame(q: QueuedRequest, s: ShardState, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null> {
-    const url = versioned(this.frameUrl!, etag, `lod=${q.lod}&x=${q.scX}&z=${q.scZ}`);
-    const res = await this.getPinned(url, etag, MAX_BLOCK + 8, signal, () => this.shardCurrent(s, etag), 'frame');
+    const url = frameUrl(this.frameUrl!, etag, q);
+    const res = await this.tiles.getPinned(url, etag, MAX_BLOCK + 8, signal, () => this.shardCurrent(s, etag), 'frame');
     if (res.status === 204) return null;
     if (res.status === 412 || res.status === 404) throw new StaleSnapshotError(`shard ${s.key} changed (${res.status})`);
     if (!res.bytes) throw new HttpError(res.status, `frame: unexpected ${res.status} on a sharded world`);
     this.frameSupported = true;
-    const data = this.frameData(q, res.bytes, etag, snapshot);
-    this.keep(url, etag, res.bytes);
+    const data = frameData(q, res.bytes, etag, snapshot);
+    this.tiles.keep(url, etag, res.bytes);
     return data;
-  }
-
-  private frameData(q: QueuedRequest, body: Uint8Array<ArrayBuffer>, etag: string, snapshot: number): FrameData {
-    if (body.length <= 8) throw new HttpError(200, 'short frame body');
-    const v = new DataView(body.buffer, body.byteOffset, 8);
-    const uncompressedSize = v.getUint32(0, true), crc32 = v.getUint32(4, true);
-    if (!uncompressedSize || uncompressedSize > MAX_BLOCK) throw new HttpError(200, 'invalid frame rawSize');
-    const entry = { scX: q.scX, scZ: q.scZ, lod: q.lod, dataOffset: 0n, compressedSize: body.length - 8, uncompressedSize, crc32, updatedAtSec: 0n };
-    return { entry, bytes: body.slice(8).buffer, etag, snapshot };
   }
 
   setPriority(lod: number, scX: number, scZ: number, priority: number): void {
@@ -1769,7 +1098,7 @@ export class VmapClient {
       let frame: FrameData | null | undefined;
       if (shard) frame = await this.fetchShardFrame(q, shard, etag, snapshot, signal);
       else if (entry) {
-        const { bytes } = await this.range(entry.dataOffset, entry.compressedSize, etag, this.length, signal);
+        const { bytes } = await this.transport.range(entry.dataOffset, entry.compressedSize, etag, this.length, signal);
         frame = { entry, bytes: bytes.buffer, etag, snapshot };
       } else frame = await this.fetchFrame(q, etag, snapshot, signal);
       checked(signal);

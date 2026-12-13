@@ -34,7 +34,7 @@ export interface RetryWait {
   error: unknown;
 }
 
-export interface RetryOptions {
+interface RetryOptions {
   /** Tries at most, the first one included (default: unlimited, capped back-off). */
   attempts?: number;
   baseMs?: number;

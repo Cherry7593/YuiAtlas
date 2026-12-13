@@ -4,7 +4,7 @@ import { strongTag, validMeta } from './shards';
 
 export type LiveStatus = 'connecting' | 'open' | 'closed';
 
-export interface LiveHandlers {
+interface LiveHandlers {
   status?: (s: LiveStatus) => void;
   players?: (p: Player[]) => void;
   worldState?: (world: string, s: WorldState) => void;
@@ -25,7 +25,7 @@ export interface SocketLike {
   close(): void;
 }
 
-export type SocketFactory = (url: string) => SocketLike;
+type SocketFactory = (url: string) => SocketLike | WebSocket;
 
 const record = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x);
 const text = (x: unknown): x is string => typeof x === 'string' && x.length > 0;
@@ -62,7 +62,7 @@ export class LiveSocket {
   players: Player[] = [];
   readonly worlds = new Map<string, WorldState>();
   readonly markers = new Map<string, Marker[]>();
-  private socket: SocketLike | null = null;
+  private socket: ReturnType<SocketFactory> | null = null;
   private attempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -71,7 +71,7 @@ export class LiveSocket {
   constructor(
     private readonly url: string,
     private readonly handlers: LiveHandlers,
-    private readonly factory: SocketFactory = (u) => new WebSocket(u) as unknown as SocketLike,
+    private readonly factory: SocketFactory = (u) => new WebSocket(u),
   ) {}
 
   start(): void {
@@ -87,7 +87,10 @@ export class LiveSocket {
     if (this.status !== 'closed') this.gap = true;
     const ws = this.socket;
     this.socket = null;
-    ws?.close();
+    if (ws) {
+      ws.onmessage = ws.onclose = ws.onerror = null;
+      ws.close();
+    }
     this.setStatus('closed');
   }
 
@@ -107,7 +110,7 @@ export class LiveSocket {
     if (this.stopped) return;
     this.setStatus('connecting');
     if (this.stopped) return;
-    let ws: SocketLike;
+    let ws: ReturnType<SocketFactory>;
     try {
       ws = this.factory(this.url);
     } catch {
@@ -119,6 +122,7 @@ export class LiveSocket {
     const lost = () => {
       if (this.socket !== ws) return;
       this.socket = null;
+      ws.onmessage = ws.onclose = ws.onerror = null;
       this.gap = true;
       this.setStatus('closed');
       this.schedule();
@@ -128,7 +132,7 @@ export class LiveSocket {
       lost();
       ws.close();
     };
-    ws.onmessage = (ev) => {
+    ws.onmessage = (ev: { data: unknown }) => {
       if (this.socket !== ws) return;
       let msg: unknown;
       try {

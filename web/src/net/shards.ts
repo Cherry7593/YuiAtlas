@@ -4,7 +4,7 @@ import type { ShardMeta } from './api';
 /** Superchunks per shard side (`shardSpan`). */
 export const SHARD_SPAN = 64;
 /** Blocks per shard side: 64 superchunks × 64 blocks. */
-export const SHARD_BLOCKS = SHARD_SPAN * 64;
+const SHARD_BLOCKS = SHARD_SPAN * 64;
 /** At most 64 × 64 superchunks fit in one shard. */
 export const SHARD_MAX_COUNT = SHARD_SPAN * SHARD_SPAN;
 const SHARD_MIN = -33554432, SHARD_MAX = 33554431;
@@ -23,10 +23,14 @@ export interface ShardManifest {
 }
 
 export const strongTag = (s: unknown): s is string => typeof s === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(s);
-const shardCoord = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= SHARD_MIN && (v as number) <= SHARD_MAX;
-export const validMeta = (s: unknown): s is ShardMeta => typeof s === 'object' && s !== null &&
-  shardCoord((s as ShardMeta).x) && shardCoord((s as ShardMeta).z) && strongTag((s as ShardMeta).etag) &&
-  Number.isSafeInteger((s as ShardMeta).count) && (s as ShardMeta).count >= 0 && (s as ShardMeta).count <= SHARD_MAX_COUNT;
+const shardCoord = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= SHARD_MIN && v <= SHARD_MAX;
+
+export function validMeta(s: unknown): s is ShardMeta {
+  if (!s || typeof s !== 'object' || !('x' in s && 'z' in s && 'etag' in s && 'count' in s)) return false;
+  return shardCoord(s.x) && shardCoord(s.z) && strongTag(s.etag) &&
+    typeof s.count === 'number' && Number.isSafeInteger(s.count) && s.count >= 0 && s.count <= SHARD_MAX_COUNT;
+}
 
 /** `GET /shards` body, or null for anything that is not a valid 64-span manifest (static host fallback page, …). */
 export function parseManifest(v: unknown): ShardManifest | null {
