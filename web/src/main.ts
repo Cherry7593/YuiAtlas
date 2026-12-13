@@ -305,8 +305,9 @@ async function start() {
     resourcesHash = meta.resourcesHash;
     overview?.setResources(resourcesHash);
     // Start the snapshot handshake now. The animation loop (and thus meshing) starts after setResources.
+    // Every meta refresh re-applies web.title, so a config reload (or clearing it) reaches open pages.
+    hud.setTitle(meta.title ?? '');
     if (initial) {
-      hud.setTitle(meta.title ?? '');
       hud.setAvatarUrl(meta.avatarUrl ?? '');
       worlds = meta.worlds;
       select(restored && worlds.some(w => w.id === restored!.world) ? restored.world : link.world ?? '', true);

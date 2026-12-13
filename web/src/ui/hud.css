@@ -66,13 +66,14 @@ button, select { cursor: pointer; }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; min-width: 40px; padding: 0 10px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--ink); white-space: nowrap; }
 button:disabled, select:disabled { opacity: .45; cursor: default; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-button:not(:disabled):active { background-color: var(--active); }
 button[aria-pressed=true], button[aria-expanded=true] { color: var(--primary-ink); background-color: var(--primary-soft); }
 @media (hover: hover) {
   button:not(:disabled):hover { background-color: var(--hover); }
   button[aria-pressed=true]:not(:disabled):hover, button[aria-expanded=true]:not(:disabled):hover { background-color: var(--primary-soft-hover); }
   .seg button[aria-pressed=true]:not(:disabled):hover, .tabs button[aria-pressed=true]:not(:disabled):hover { background-color: var(--solid); }
 }
+/* After the hover rules so a held press shows the pressed tint even under the pointer. */
+button:not(:disabled):active { background-color: var(--active); }
 @media (prefers-reduced-motion: no-preference) {
   button, select, .search, .switch input, .switch input::before { transition: background-color 150ms var(--ease), color 150ms var(--ease), border-color 150ms var(--ease), box-shadow 150ms var(--ease), transform 150ms var(--ease); }
 }
@@ -86,11 +87,14 @@ svg:not(.symbols) { height: 19px; width: 19px; fill: none; stroke: currentColor;
 .glass { position: absolute; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--shadow-card); }
 
 /* ── Top-left: identity + coordinate badge ─────────────────────────────── */
-.corner { position: absolute; top: var(--top); left: var(--left); display: flex; flex-direction: column; align-items: flex-start; gap: var(--gap); max-width: calc(100% - var(--left) - var(--right)); pointer-events: none; }
+.corner { position: absolute; top: var(--top); left: var(--left); display: flex; flex-direction: column; align-items: flex-start; gap: var(--gap); max-width: min(calc(100% - var(--left) - var(--right)), 46vw); pointer-events: none; }
 .corner > .glass { position: relative; pointer-events: auto; }
-.brand { display: flex; align-items: center; gap: 10px; min-height: var(--bar); padding: 6px 8px 6px 9px; }
+.brand { display: flex; align-items: center; gap: 10px; max-width: 100%; min-height: var(--bar); padding: 6px 8px 6px 9px; }
+/* A long web.title (up to 64 chars) ellipsizes; the world picker always keeps its width. */
+.brand > div { flex: 0 1 auto; min-width: 0; }
+.brand .world { flex: none; }
 .brand > svg { width: 30px; height: 30px; padding: 5px; border-radius: var(--r-sm); background: var(--primary-soft); box-shadow: inset 0 0 0 1px var(--primary-line); color: var(--primary-ink); stroke-width: 1.5; }
-h1 { font-size: 15px; line-height: 1.2; font-weight: 650; letter-spacing: -.015em; color: var(--ink-strong); white-space: nowrap; }
+h1 { font-size: 15px; line-height: 1.2; font-weight: 650; letter-spacing: -.015em; color: var(--ink-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #sync { color: var(--muted); font-size: 11px; line-height: 1.3; margin-top: 2px; white-space: nowrap; }
 #sync::before { content: ''; display: inline-block; vertical-align: 1px; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--warn); }
 #sync[data-state=open] { color: var(--ok-ink); }
@@ -132,9 +136,10 @@ option { background: var(--solid); color: var(--ink); }
 h2 { font-size: 11.5px; font-weight: 600; letter-spacing: .08em; color: var(--muted); margin-bottom: 6px; }
 
 .switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 38px; color: var(--ink); cursor: pointer; }
-.switch input { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 34px; height: 20px; margin: 0; border-radius: 999px; background: oklch(84% 0.008 255); cursor: pointer; }
-.switch input::before { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--solid); box-shadow: 0 1px 2px oklch(18% 0.008 260 / 0.22), 0 0 0 .5px oklch(18% 0.008 260 / 0.06); }
-.switch input:checked { background: var(--primary); }
+.switch input { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 34px; height: 20px; margin: 0; border-radius: 999px; background: oklch(84% 0.008 255); box-shadow: inset 0 0 0 1px oklch(56% 0.012 255); cursor: pointer; }
+.switch input::before { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--solid); box-shadow: 0 0 0 1px oklch(56% 0.012 255), 0 1px 2px oklch(18% 0.008 260 / 0.22); }
+.switch input:checked { background: var(--primary); box-shadow: inset 0 0 0 1px var(--primary-ink); }
+.switch input:checked::before { box-shadow: 0 0 0 1px var(--primary-ink), 0 1px 2px oklch(18% 0.008 260 / 0.22); }
 .switch input:checked::before { transform: translateX(14px); }
 .switch input:focus-visible { outline-offset: 2px; }
 
@@ -208,11 +213,11 @@ h2 { font-size: 11.5px; font-weight: 600; letter-spacing: .08em; color: var(--mu
 .splash-mark svg { width: 30px; height: 30px; color: var(--primary-ink); stroke-width: 1.5; }
 .splash-title { font-size: 15px; font-weight: 650; letter-spacing: -.01em; color: var(--ink-strong); }
 .splash-stage { font-size: 12.5px; color: var(--muted); min-height: 1.5em; }
-.splash-bar { position: relative; width: 164px; height: 3px; margin-top: 2px; border-radius: 999px; background: var(--well); overflow: hidden; }
+.splash-bar { position: relative; width: 164px; height: 3px; margin-top: 2px; border-radius: 2px; background: var(--well); overflow: hidden; }
 .splash-bar i { position: absolute; inset: 0 auto 0 0; width: 44%; border-radius: inherit; background: linear-gradient(90deg, transparent, var(--primary), transparent); transform: translateX(-100%); }
 @media (prefers-reduced-motion: no-preference) {
   .splash-mark svg { animation: splash-float 2.4s ease-in-out infinite; }
-  .splash-bar i { animation: splash-slide 1.35s cubic-bezier(.4, 0, .2, 1) infinite; }
+  .splash-bar i { animation: splash-slide 1.35s var(--ease) infinite; }
 }
 @media (prefers-reduced-motion: reduce) {
   .splash, .splash-card { transition: none; }
@@ -268,7 +273,10 @@ noscript { position: absolute; background: var(--surface); color: var(--ink); bo
   .seg button { padding-inline: 0; }
   .divider { margin: 0 1px; }
   .corner { top: calc(var(--top) + var(--bar) + var(--gap)); }
+  .corner { max-width: calc(100% - var(--left) - var(--right)); }
   .brand { min-height: 0; padding: 5px 11px; }
+  .brand .world { flex: none; min-width: 0; }
+  .brand .world select { width: auto; min-width: 88px; max-width: 150px; }
   h1 { font-size: 13px; }
   .panel { left: var(--left); width: auto; max-height: calc(100% - var(--top) - var(--bar) - var(--gap) - var(--bottom) - 60px); }
   .panel[data-open=false] { transform: translateY(-12px); }
@@ -290,6 +298,7 @@ noscript { position: absolute; background: var(--surface); color: var(--ink); bo
   button[aria-pressed=true], button[aria-expanded=true] { outline: 1px solid Highlight; }
   .switch input { appearance: auto; -webkit-appearance: auto; width: 18px; height: 18px; }
   .switch input::before { display: none; }
+  .search:focus-within { outline: 2px solid Highlight; outline-offset: 1px; }
   .avatar { forced-color-adjust: none; }
   .avatar::after { display: none; }
 }

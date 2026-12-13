@@ -17,6 +17,18 @@ describe('hud.css guard rails', () => {
     expect(html).toContain('<meta name="theme-color" content="#f4f6f9">');
   });
 
+  it('reserves pill radii for the switch track and tab count badge only', () => {
+    const pills = css.split('}').filter(rule => /border-radius:\s*999px/.test(rule))
+      .map(rule => rule.slice(0, rule.indexOf('{')).trim());
+    expect(pills).toEqual(['.switch input', '.tabs b']);
+  });
+
+  it('lets long titles ellipsize instead of pushing the world picker away', () => {
+    expect(css).toMatch(/\.brand > div \{[^}]*min-width: 0/);
+    expect(css).toMatch(/\.brand \.world \{[^}]*flex: none/);
+    expect(css).toMatch(/h1 \{[^}]*text-overflow: ellipsis/);
+  });
+
   it('keeps reduced-motion and forced-colors support', () => {
     expect(css).toContain('prefers-reduced-motion');
     expect(css).toContain('forced-colors: active');

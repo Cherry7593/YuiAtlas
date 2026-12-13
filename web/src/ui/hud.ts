@@ -44,7 +44,7 @@ export function resolveTitle(title: string | null | undefined): string {
 /** Writes the title into the tab, the brand heading, the splash card and the main landmark label. */
 export function applyTitle(doc: TitleTarget, title: string | null | undefined): string {
   const text = resolveTitle(title);
-  doc.title = text;
+  if (doc.title !== text) doc.title = text;
   for (const sel of ['.brand h1', '.splash-title']) {
     const node = doc.querySelector(sel);
     if (node && node.textContent !== text) node.textContent = text;

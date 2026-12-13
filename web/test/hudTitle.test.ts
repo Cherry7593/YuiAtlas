@@ -44,6 +44,15 @@ describe('web.title', () => {
     expect(attrs.get('aria-label')).toBe(DEFAULT_TITLE);
   });
 
+  it('follows successive meta refreshes: custom, changed, then cleared', () => {
+    const { doc, brand } = fakeDoc();
+    for (const [sent, shown] of [['TSL 3D 地图', 'TSL 3D 地图'], ['TSL 测服', 'TSL 测服'], ['', DEFAULT_TITLE]] as const) {
+      applyTitle(doc, sent);
+      expect(doc.title).toBe(shown);
+      expect(brand.textContent).toBe(shown);
+    }
+  });
+
   it('tolerates pages missing optional nodes', () => {
     const doc: TitleTarget = { title: '', querySelector: () => null };
     expect(applyTitle(doc, 'X')).toBe('X');
