@@ -3,7 +3,7 @@
  * Colormaps from baked.json are sampled when present; otherwise built-in fallbacks are used.
  */
 
-export interface BiomeClimate {
+interface BiomeClimate {
   temperature: number;
   downfall: number;
   water: number;
@@ -93,9 +93,9 @@ export const BIOMES: Record<string, BiomeClimate> = {
   end_barrens: B(0.5, 0.5),
 };
 
-export const DEFAULT_CLIMATE: BiomeClimate = B(0.8, 0.4);
+const DEFAULT_CLIMATE: BiomeClimate = B(0.8, 0.4);
 
-export function climateOf(biome: string): BiomeClimate {
+function climateOf(biome: string): BiomeClimate {
   const colon = biome.indexOf(':');
   const ns = colon < 0 ? 'minecraft' : biome.slice(0, colon);
   const path = colon < 0 ? biome : biome.slice(colon + 1);
@@ -104,7 +104,7 @@ export function climateOf(biome: string): BiomeClimate {
 }
 
 /** 256x256 RGBA colormap pixels (row-major). */
-export interface Colormap {
+interface Colormap {
   width: number;
   height: number;
   rgba: Uint8Array;
@@ -121,7 +121,7 @@ const FALLBACK_FOLIAGE = 0x77ab2f;
 const FALLBACK_DRY = 0xa0a069;
 
 /** Vanilla `ColorMapColorUtil.get(temperature, downfall, pixels, fallback)`. */
-export function sampleColormap(map: Colormap | undefined, temperature: number, downfall: number, fallback: number): number {
+function sampleColormap(map: Colormap | undefined, temperature: number, downfall: number, fallback: number): number {
   if (!map) return fallback;
   const t = Math.min(1, Math.max(0, temperature));
   const d = Math.min(1, Math.max(0, downfall)) * t;

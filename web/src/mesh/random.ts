@@ -6,7 +6,7 @@
 import type { Weighted } from '../resources/baked';
 
 /** `Mth.getSeed(x, y, z)` as a signed 64-bit BigInt. */
-export function positionSeed(x: number, y: number, z: number): bigint {
+function positionSeed(x: number, y: number, z: number): bigint {
   const xi = BigInt(Math.imul(x, 3129871));
   let l = xi ^ (BigInt(z | 0) * 116129781n) ^ BigInt(y | 0);
   l = BigInt.asIntN(64, l * l * 42317861n + l * 11n);
@@ -68,7 +68,7 @@ export class LegacyRandom {
   }
 }
 
-export function pickWeighted(list: Weighted, random: LegacyRandom): number {
+function pickWeighted(list: Weighted, random: LegacyRandom): number {
   if (list.quads.length <= 1) return 0;
   const total = list.total;
   if (!Number.isSafeInteger(total) || total < 1) throw new RangeError('invalid total weight');
@@ -88,12 +88,6 @@ export function pickWeighted(list: Weighted, random: LegacyRandom): number {
     if (i < 0) return k;
   }
   return list.weights.length - 1;
-}
-
-export function needsRandom(alts: Weighted | null, parts: Weighted[] | null): boolean {
-  if (alts) return alts.quads.length > 1;
-  if (parts) return parts.some((p) => p.quads.length > 1);
-  return false;
 }
 
 /**
@@ -120,7 +114,7 @@ export function chooseQuads(
     return;
   }
   if (!parts) return;
-  if (!needsRandom(null, parts)) {
+  if (!parts.some(p => p.quads.length > 1)) {
     for (const p of parts) for (const q of p.quads[0]!) out.push(q);
     return;
   }
