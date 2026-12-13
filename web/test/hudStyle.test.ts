@@ -59,6 +59,7 @@ describe('hud.css guard rails', () => {
     expect(root).toMatch(/--theme-bg-light:\s*#e4e7ec;/);
     expect(root).toMatch(/--theme-fg:\s*#14171a;/);
     expect(root).toMatch(/--theme-fg-light:\s*#5c646e;/);
+    expect(root).toMatch(/--glass:\s*var\(--surface\);/);
   });
 
   it('never styles bare elements globally (third-party buttons in .ext-overlay stay untouched)', () => {

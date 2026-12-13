@@ -19,6 +19,7 @@
   /* Surfaces */
   --bg: #eef0f3;
   --surface: rgb(246 247 249 / 0.96);
+  --glass: var(--surface); /* legacy alias read by YuiRoad/TSLdatapack --atlas stylesheets */
   --solid: #ffffff;
   --well: #eaedf1;
   --well-strong: #dde1e7;
