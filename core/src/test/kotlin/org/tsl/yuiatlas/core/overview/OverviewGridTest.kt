@@ -1,0 +1,108 @@
+package org.tsl.yuiatlas.core.overview
+
+import org.tsl.yuiatlas.core.vmap.pack
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.zip.CRC32
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class OverviewGridTest {
+    private val colors = OverviewColors.parse(
+        """{"version":1,"states":{"minecraft:air":[0,0,0,3],"minecraft:stone":[8421504,0,16777215,0],
+            "minecraft:grass_block":[9737364,1,16777215,0],"minecraft:water":[16777215,0,0,1]},
+            "biomes":{"plains":[9551193,7842607,10526825,4159204]},"default":[9551193,7842607,10526825,4159204]}""",
+    )
+    private val states = listOf("minecraft:air", "minecraft:stone", "minecraft:grass_block", "minecraft:water")
+    private val biomes = listOf("minecraft:plains")
+
+    private fun varint(out: java.io.ByteArrayOutputStream, v: Int) {
+        var n = v
+        while (n >= 128) { out.write(n or 128); n = n ushr 7 }
+        out.write(n)
+    }
+
+    /** A LOD2 payload (16×16 cells) as the VMAP stores it. */
+    private fun lod2(height: (Int, Int) -> Int, state: (Int, Int) -> Int): OverviewGrid.Packed {
+        val out = java.io.ByteArrayOutputStream()
+        var prev = 0
+        for (i in 0 until 256) { val h = height(i % 16, i / 16); val d = h - prev; varint(out, (d shl 1) xor (d shr 31)); prev = h }
+        for (i in 0 until 256) varint(out, state(i % 16, i / 16))
+        for (i in 0 until 256) varint(out, 0)
+        repeat(256) { out.write(0xf0) }
+        val raw = out.toByteArray()
+        val z = pack(raw)
+        return OverviewGrid.Packed(z, raw.size, CRC32().apply { update(z) }.value.toInt())
+    }
+
+    private fun frame(lx: Int, lz: Int, p: OverviewGrid.Packed) = OverviewGrid.Frame(lx, lz, p.bytes, p.rawSize, p.crc32)
+
+    @Test fun `level 0 maps every LOD2 cell to one pixel and air stays empty`() {
+        val g = OverviewGrid.fromLod2(listOf(
+            frame(0, 0, lod2({ x, _ -> 60 + x }) { x, _ -> if (x == 15) 0 else 1 }),
+            frame(31, 31, lod2({ _, _ -> 70 }) { _, _ -> 3 }),
+        ), emptyState = 0)
+        assertTrue(g.present[0]); assertEquals(60, g.heights[0]); assertEquals(1, g.states[0])
+        assertFalse(g.present[15]) // air
+        assertFalse(g.present[16]) // next superchunk: no frame
+        val last = 511 * 512 + 511
+        assertTrue(g.present[last]); assertEquals(3, g.states[last]); assertEquals(70, g.heights[last])
+        val copy = OverviewGrid.unpack(g.pack())
+        assertContentEquals(g.present, copy.present); assertContentEquals(g.heights, copy.heights)
+        assertContentEquals(g.states, copy.states); assertContentEquals(g.lights, copy.lights)
+    }
+
+    @Test fun `parents keep the lower median of each 2x2 block`() {
+        val child = OverviewGrid(4)
+        intArrayOf(80, 10, 30, 20).forEachIndexed { k, h ->
+            val i = (k shr 1) * 4 + (k and 1)
+            child.present[i] = true; child.heights[i] = h; child.states[i] = k
+        }
+        child.present[2] = true; child.heights[2] = 5 // lone pixel in the next block
+        val parent = OverviewGrid(2).also { it.downsampleFrom(child) }
+        assertEquals(20, parent.heights[0]) // sorted 10, 20, 30, 80 → index 1
+        assertEquals(3, parent.states[0])
+        assertEquals(5, parent.heights[1])
+        assertFalse(parent.present[2])
+        // merge puts child q into its quadrant
+        val kid = OverviewGrid().also { it.present[0] = true; it.heights[0] = 42 }
+        val merged = OverviewGrid.merge(listOf(null, kid, null, null))
+        assertTrue(merged.present[256]); assertEquals(42, merged.heights[256])
+        assertEquals(1, merged.present.count { it })
+    }
+
+    @Test fun `images are deterministic and shaded from the north-west`() {
+        val g = OverviewGrid.fromLod2((0 until 32).flatMap { x -> (0 until 32).map { z ->
+            frame(x, z, lod2({ cx, cz -> 64 + ((x * 16 + cx) / 8 + (z * 16 + cz) / 8) % 24 }) { cx, cz -> if ((cx + cz) % 7 == 0) 2 else 1 })
+        } }, emptyState = 0)
+        val a = OverviewImage.render(g, 0, colors, states, biomes)
+        val b = OverviewImage.render(OverviewGrid.unpack(g.pack()), 0, colors, states, biomes)
+        assertContentEquals(a, b)
+        val bytes = ByteBuffer.allocate(a.size * 4).order(ByteOrder.LITTLE_ENDIAN).also { buf -> a.forEach { buf.putInt(it) } }.array()
+        assertEquals(PIXEL_HASH, HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)))
+
+        // A slope rising towards +X tilts its face to −X, towards the north-west light: brighter than flat.
+        fun shadeOf(h: (Int) -> Int): Int {
+            val s = OverviewGrid(OverviewGrid.PX)
+            for (i in 0 until 3) { s.present[i] = true; s.heights[i] = h(i); s.states[i] = 1 }
+            return OverviewImage.render(s, 0, colors, states, biomes)[1] and 0xff
+        }
+        val flat = shadeOf { 64 }
+        assertEquals(0x80, flat)
+        assertTrue(shadeOf { 64 + 4 * it } > flat)
+        assertTrue(shadeOf { 64 - 4 * it } < flat)
+        // water is never shaded; tint follows the biome
+        val w = OverviewGrid(OverviewGrid.PX).also { for (i in 0 until 3) { it.present[i] = true; it.heights[i] = 62 + 9 * i; it.states[i] = 3 } }
+        assertEquals(0xff000000.toInt() or 4159204, OverviewImage.render(w, 0, colors, states, biomes)[1])
+        assertEquals(0, OverviewImage.render(w, 0, colors, states, biomes)[3]) // empty pixel: transparent
+    }
+
+    private companion object {
+        const val PIXEL_HASH = "2e603a0a06f9599f66b839c059b162798acc0af93a7674b00f91a2fed4cb44f6"
+    }
+}

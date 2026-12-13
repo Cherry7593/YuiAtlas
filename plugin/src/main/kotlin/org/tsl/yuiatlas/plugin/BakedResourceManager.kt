@@ -18,12 +18,17 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+import org.tsl.yuiatlas.core.overview.OverviewColors
 
 /**
  * 烘焙产物：原始 JSON、gzip 压缩副本，以及 JSON 内容的 SHA-256（十六进制，可作 ETag）。
  * [atlases] 为 JSON `atlases[i]` 对应的图集 PNG；JSON 内含各图集哈希，故 [hash] 也覆盖图集内容。
+ * [overview] 为同一次烘焙导出的 2D 俯视颜色表（随 [hash] 换版）；读到缺颜色表的旧缓存时为 null，直到重新烘焙。
  */
-class BakedAsset(val json: ByteArray, val gzip: ByteArray, val hash: String, val atlases: List<ByteArray> = emptyList())
+class BakedAsset(
+    val json: ByteArray, val gzip: ByteArray, val hash: String, val atlases: List<ByteArray> = emptyList(),
+    val overview: OverviewColors? = null,
+)
 
 /**
  * 管理烘焙资源（方块模型、贴图）的生成与缓存。
@@ -238,7 +243,7 @@ class BakedResourceManager(
         val json = enc.json.toString().toByteArray(StandardCharsets.UTF_8)
         val bos = ByteArrayOutputStream()
         object : GZIPOutputStream(bos) { init { def.setLevel(9) } }.use { it.write(json) }
-        return BakedAsset(json, bos.toByteArray(), sha256(json), enc.atlases)
+        return BakedAsset(json, bos.toByteArray(), sha256(json), enc.atlases, OverviewColors.from(res))
     }
 
     private fun persist(a: BakedAsset, fp: String, names: List<String>, states: List<String>) {
@@ -247,6 +252,7 @@ class BakedResourceManager(
             a.atlases.forEachIndexed { i, png -> atomicWrite(dir.resolve(atlasName(i)), png) }
             atomicWrite(dir.resolve(JSON_NAME), a.json)
             atomicWrite(dir.resolve(GZ_NAME), a.gzip)
+            a.overview?.let { atomicWrite(dir.resolve(COLORS_NAME), (a.hash + "\n" + it.toJson()).toByteArray(StandardCharsets.UTF_8)) }
             val meta = JsonObject().apply {
                 addProperty("version", VERSION)
                 addProperty("fingerprint", fp)
@@ -294,7 +300,13 @@ class BakedResourceManager(
         }.orEmpty()
         val packs = meta.getAsJsonArray("packs").map { it.asString }
         val states = meta.getAsJsonArray("states").map { it.asString }
-        return Persisted(BakedAsset(json, gzip, jsonHash, atlases), fp.takeIf { version == VERSION }, packs, states)
+        // 颜色表缺失或不属于这份 JSON（升级前的缓存）：照常提供资源，但下次 refresh 必须重新烘焙
+        val colors = runCatching {
+            val text = String(Files.readAllBytes(dir.resolve(COLORS_NAME)), StandardCharsets.UTF_8)
+            val nl = text.indexOf('\n')
+            if (nl > 0 && text.substring(0, nl) == jsonHash) OverviewColors.parse(text.substring(nl + 1)) else null
+        }.getOrNull()
+        return Persisted(BakedAsset(json, gzip, jsonHash, atlases, colors), fp.takeIf { version == VERSION && colors != null }, packs, states)
     }
 
     private fun warnOnce(key: String, message: String) {
@@ -320,6 +332,7 @@ class BakedResourceManager(
         const val JSON_NAME = "baked-resources.json"
         const val GZ_NAME = "baked-resources.json.gz"
         const val META_NAME = "baked-resources.meta.json"
+        const val COLORS_NAME = "baked-resources.overview-colors.json"
         /** 2：新增图集页（`atlases`）；1：仅 `pngs` 的旧格式。 */
         const val VERSION = 2
         val GSON = GsonBuilder().disableHtmlEscaping().create()

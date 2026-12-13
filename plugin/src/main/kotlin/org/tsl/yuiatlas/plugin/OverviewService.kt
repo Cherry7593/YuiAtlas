@@ -1,0 +1,374 @@
+package org.tsl.yuiatlas.plugin
+
+import org.tsl.yuiatlas.core.overview.OverviewColors
+import org.tsl.yuiatlas.core.overview.OverviewGrid
+import org.tsl.yuiatlas.core.overview.OverviewImage
+import org.tsl.yuiatlas.core.vmap.SHARD_SPAN
+import org.tsl.yuiatlas.core.vmap.ShardMeta
+import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
+import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
+import org.tsl.yuiatlas.core.vmap.WorldView
+import org.tsl.yuiatlas.plugin.OverviewTiles.Tile
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 2D 俯视瓦片金字塔的生成与缓存（`/overview`，docs/http-api-v1.md §5.8）。
+ *
+ * - **不在调用线程上生成**：HTTP 线程只查内存图片缓存；未命中时把任务交给 [threads] 个低优先级后台线程
+ *   （有界并发，同一瓦片同一版本单飞），至多等 `waitMillis`，没好就回 [Result.Busy]（→ 503 Retry-After），任务继续跑完并入缓存。
+ * - **内容寻址，增量只失效受影响的部分**：level 0 栅格的键是该瓦片 32×32 超区块 LOD2 目录项（坐标、大小、CRC）的摘要，
+ *   上层键是四个子键的摘要。某个超区块变了只有它所在的 level 0 瓦片与其祖先换键重建，同分片其他瓦片沿用缓存。
+ *   各节点的「所含分片 ETag 摘要 → 键」有备忘，未变的子树不再下探。
+ * - **落盘**：栅格（zstd）与图片按键写在 `root/<world>/<level>/<x>.<z>.{grid,img}`，重载/重启后键相同即直接用。
+ * - 仅分片世界；颜色表随资源烘焙（[OverviewColors]），换资源只重画图片、不重建栅格。
+ */
+class OverviewService(
+    private val root: Path?,
+    val threads: Int = THREADS,
+    private val warn: (String) -> Unit = {},
+) : AutoCloseable {
+    sealed interface Result {
+        class Ready(val image: OverviewTiles.Image) : Result
+        data object Busy : Result
+        data object Stale : Result
+    }
+
+    /** 本次请求用的颜色表及其版本（`/meta` 的 `resourcesHash`） */
+    class Colors(val hash: String, val table: OverviewColors)
+
+    private class StaleView : RuntimeException(null, null, false, false)
+
+    private val seq = AtomicLong()
+    private abstract inner class Job(val priority: Int) : Runnable, Comparable<Job> {
+        val order = seq.incrementAndGet()
+        override fun compareTo(other: Job) = compareValuesBy(this, other, Job::priority, Job::order)
+    }
+
+    private val workerIds = AtomicInteger()
+    private val executor = ThreadPoolExecutor(threads, threads, 30, TimeUnit.SECONDS, PriorityBlockingQueue()) { r ->
+        Thread(r, "YuiAtlas-overview-${workerIds.incrementAndGet()}").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }.apply { allowCoreThreadTimeOut(true) }
+    private val pendingRequests = AtomicInteger()
+    private val flights = ConcurrentHashMap<String, CompletableFuture<Result>>()
+    @Volatile private var closed = false
+
+    private val images = HttpCache(IMAGE_BUDGET, 4096)
+    private val rasters = HttpCache(RASTER_BUDGET, 2048)
+    /** 分片 → (分片 ETag, 四个 level-0 象限的 LOD2 指纹) */
+    private val prints = ConcurrentHashMap<String, Pair<String, Array<String>>>()
+    /** 瓦片 → (所含分片 ETag 摘要, 栅格键) */
+    private val keys = ConcurrentHashMap<String, Pair<String, String>>()
+
+    // ---- 诊断与测试
+    private val active = AtomicInteger()
+    /** 同时在跑的生成任务峰值（≤ [threads]） */
+    val peakActive = AtomicInteger()
+    /** 真正构建过栅格的瓦片（按顺序） */
+    val rasterBuilds: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
+    /** 生成线程名（测试断言不在调用线程上生成） */
+    val builderThreads: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** 仅供测试：每个任务开始时回调 */
+    @Volatile var beforeJob: ((Tile) -> Unit)? = null
+
+    /**
+     * 取瓦片图片：内存命中立即返回；否则排队生成并至多等 [waitMillis]。
+     * [etag] 为该瓦片当前复合 ETag（同时是内存图片缓存的版本）。
+     */
+    fun image(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, etag: String, colors: Colors, waitMillis: Long): Result {
+        val slot = slot(world, tile)
+        images.get<OverviewTiles.Image>(slot, etag)?.let { return Result.Ready(it) }
+        if (closed) return Result.Busy
+        val key = "$slot\u0000$etag"
+        var created = false
+        val flight = flights.computeIfAbsent(key) {
+            created = true
+            CompletableFuture<Result>()
+        }
+        if (created) {
+            if (pendingRequests.incrementAndGet() > MAX_PENDING) {
+                pendingRequests.decrementAndGet()
+                flights.remove(key, flight)
+                flight.complete(Result.Busy)
+                return Result.Busy
+            }
+            val job = object : Job(0) {
+                override fun run() {
+                    pendingRequests.decrementAndGet()
+                    val r = try {
+                        tracked(tile) { render(world, store, view, tile, slot, etag, colors) }
+                    } catch (_: StaleView) {
+                        Result.Stale
+                    } catch (t: Throwable) {
+                        flight.completeExceptionally(t); flights.remove(key, flight); return
+                    }
+                    flight.complete(r)
+                    flights.remove(key, flight)
+                }
+            }
+            try { executor.execute(job) } catch (_: RejectedExecutionException) {
+                pendingRequests.decrementAndGet(); flights.remove(key, flight); flight.complete(Result.Busy)
+            }
+        }
+        return try {
+            flight.get(waitMillis, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            Result.Busy
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Result.Busy
+        }
+    }
+
+    /**
+     * 后台低优先级预热：世界还没有任何最顶层瓦片落盘时（首次部署），按层自底向上生成全部栅格。
+     * 按需请求永远排在预热之前；之后的增量靠按需懒重建。
+     */
+    fun warm(world: String, store: ShardedVmapStore) {
+        val dir = root?.takeIf { safe(world) }?.resolve(world)?.resolve(OverviewTiles.MAX_LEVEL.toString()) ?: return
+        if (Files.isDirectory(dir) && Files.list(dir).use { it.findAny().isPresent }) return
+        val view = store.view()
+        for (level in 1..OverviewTiles.MAX_LEVEL) {
+            val tiles = view.shards.keys.map { (sx, sz) ->
+                if (level == 1) Tile(1, sx, sz) else Tile(level, Math.floorDiv(sx, 1 shl (level - 1)), Math.floorDiv(sz, 1 shl (level - 1)))
+            }.toSortedSet(compareBy({ it.x }, { it.z }))
+            for (t in tiles) try {
+                executor.execute(object : Job(1 + level) {
+                    override fun run() {
+                        if (closed) return
+                        try { tracked(t) { val v = store.view(); raster(world, store, v, t, key(world, store, v, t)) } } catch (_: StaleView) {
+                        } catch (e: Exception) { warn("YuiAtlas overview warm-up $world $t failed: ${e.javaClass.simpleName}") }
+                    }
+                })
+            } catch (_: RejectedExecutionException) { return }
+        }
+    }
+
+    private inline fun <T> tracked(tile: Tile, body: () -> T): T {
+        builderThreads += Thread.currentThread().name
+        val now = active.incrementAndGet()
+        peakActive.accumulateAndGet(now, ::maxOf)
+        try {
+            beforeJob?.invoke(tile)
+            return body()
+        } finally {
+            active.decrementAndGet()
+        }
+    }
+
+    // ---------------------------------------------------------------- 生成（只在后台线程）
+
+    private fun render(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, slot: String, etag: String, colors: Colors): Result {
+        val gridKey = key(world, store, view, tile)
+        val imageKey = "$gridKey:${colors.hash}"
+        val image = readImage(world, tile, imageKey) ?: run {
+            val packed = raster(world, store, view, tile, gridKey)
+            val argb = if (packed == null) IntArray(OverviewGrid.PX * OverviewGrid.PX)
+            else OverviewImage.render(OverviewGrid.unpack(packed), tile.level, colors.table, view.palette.blockStates, view.palette.biomes)
+            OverviewTiles.encode(argb).also { writeImage(world, tile, imageKey, it) }
+        }
+        images.put(slot, etag, image, image.bytes.size + 64L)
+        return Result.Ready(image)
+    }
+
+    /** 栅格键；无所含分片为 [NONE] */
+    private fun key(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile): String {
+        val members = OverviewTiles.members(view, tile)
+        if (members.isEmpty()) return NONE
+        val slot = slot(world, tile)
+        val memo = memberDigest(members)
+        keys[slot]?.takeIf { it.first == memo }?.let { return it.second }
+        val key = if (tile.level == 0) {
+            val m = members.single()
+            val q = (tile.x - 2 * m.x) + 2 * (tile.z - 2 * m.z)
+            shardPrints(world, store, m)[q]
+        } else {
+            val kids = tile.children().map { key(world, store, view, it) }
+            if (kids.all { it == NONE }) NONE else sha("L${tile.level}:" + kids.joinToString(","))
+        }
+        keys[slot] = memo to key
+        return key
+    }
+
+    private fun memberDigest(members: List<ShardMeta>): String = sha(members.joinToString("\n") { "${it.x},${it.z},${it.etag}" })
+
+    /** 四个 level-0 象限（`[qz*2+qx]`）的 LOD2 指纹；分片已换代 → [StaleView] */
+    private fun shardPrints(world: String, store: ShardedVmapStore, m: ShardMeta): Array<String> {
+        val k = "$world\u0000${m.x}\u0000${m.z}"
+        prints[k]?.takeIf { it.first == m.etag }?.let { return it.second }
+        val result = store.shardSnapshot(m.x, m.z) { s ->
+            if (s.etag != m.etag) return@shardSnapshot null
+            val digests = Array(4) { MessageDigest.getInstance("SHA-256") }
+            val e = lod2Entries(s.header.indexOffset, s.header.indexCount) { o, n -> s.read(o, n) }
+            for (i in 0 until e.count) {
+                val q = quadrant(e.x(i), e.z(i))
+                val b = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(e.x(i)).putInt(e.z(i)).putInt(e.csize(i)).putInt(e.usize(i)).putInt(e.crc(i))
+                digests[q].update(b.array())
+            }
+            Array(4) { HexFormat.of().formatHex(digests[it].digest()) }
+        } ?: throw StaleView()
+        prints[k] = m.etag to result
+        return result
+    }
+
+    /** 栅格（zstd）；无数据为 null。内存 → 磁盘 → 构建（子瓦片递归，同一线程） */
+    private fun raster(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, key: String): OverviewGrid.Packed? {
+        if (key == NONE) return null
+        val slot = slot(world, tile)
+        return rasters.getOrBuild(slot, key, { p: OverviewGrid.Packed -> p.bytes.size + 64L }) {
+            readRaster(world, tile, key) ?: buildRaster(world, store, view, tile).also { writeRaster(world, tile, key, it) }
+        }
+    }
+
+    private fun buildRaster(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile): OverviewGrid.Packed {
+        rasterBuilds += tile.toString()
+        if (tile.level > 0) {
+            val kids = tile.children().map { c -> raster(world, store, view, c, key(world, store, view, c))?.let(OverviewGrid::unpack) }
+            return OverviewGrid.merge(kids).pack()
+        }
+        val m = OverviewTiles.members(view, tile).single()
+        val air = view.palette.blockStates.indexOf("minecraft:air")
+        val q = (tile.x - 2 * m.x) + 2 * (tile.z - 2 * m.z)
+        val grid = store.shardSnapshot(m.x, m.z) { s ->
+            if (s.etag != m.etag) return@shardSnapshot null
+            val e = lod2Entries(s.header.indexOffset, s.header.indexCount) { o, n -> s.read(o, n) }
+            val frames = (0 until e.count).filter { quadrant(e.x(it), e.z(it)) == q }.map { i ->
+                OverviewGrid.Frame(
+                    Math.floorMod(e.x(i), OverviewTiles.BASE_SPAN), Math.floorMod(e.z(i), OverviewTiles.BASE_SPAN),
+                    s.read(e.offset(i), e.csize(i)), e.usize(i), e.crc(i),
+                )
+            }
+            OverviewGrid.fromLod2(frames, air)
+        } ?: throw StaleView()
+        return grid.pack()
+    }
+
+    private fun quadrant(scX: Int, scZ: Int): Int =
+        Math.floorMod(scX, SHARD_SPAN) / OverviewTiles.BASE_SPAN + 2 * (Math.floorMod(scZ, SHARD_SPAN) / OverviewTiles.BASE_SPAN)
+
+    /** 目录里的 LOD2 段：目录按 (lod, x, z) 排序且每个超区块恰有 5 级，LOD2 即第 [2n/5, 3n/5) 项 */
+    private class Lod2(private val b: ByteBuffer, val count: Int) {
+        fun x(i: Int) = b.getInt(i * VMAP_ENTRY_SIZE)
+        fun z(i: Int) = b.getInt(i * VMAP_ENTRY_SIZE + 4)
+        fun offset(i: Int) = b.getLong(i * VMAP_ENTRY_SIZE + 12)
+        fun csize(i: Int) = b.getInt(i * VMAP_ENTRY_SIZE + 20)
+        fun usize(i: Int) = b.getInt(i * VMAP_ENTRY_SIZE + 24)
+        fun crc(i: Int) = b.getInt(i * VMAP_ENTRY_SIZE + 28)
+    }
+
+    private fun lod2Entries(indexOffset: Long, indexCount: Int, read: (Long, Int) -> ByteArray): Lod2 {
+        require(indexCount % 5 == 0) { "incomplete LOD sets" }
+        val n = indexCount / 5
+        val bytes = read(indexOffset + 2L * n * VMAP_ENTRY_SIZE, n * VMAP_ENTRY_SIZE)
+        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until n) require(bytes[i * VMAP_ENTRY_SIZE + 8].toInt() == 2) { "LOD2 section expected" }
+        return Lod2(b, n)
+    }
+
+    // ---------------------------------------------------------------- 磁盘缓存（尽力而为，失败只告警一次）
+
+    private fun file(world: String, tile: Tile, ext: String): Path? =
+        root?.takeIf { safe(world) }?.resolve(world)?.resolve(tile.level.toString())?.resolve("${tile.x}.${tile.z}.$ext")
+
+    private fun readRaster(world: String, tile: Tile, key: String): OverviewGrid.Packed? = read(world, tile, "grid", key) { b ->
+        val raw = b.int; val crc = b.int
+        OverviewGrid.Packed(ByteArray(b.remaining()).also(b::get), raw, crc)
+    }
+
+    private fun writeRaster(world: String, tile: Tile, key: String, p: OverviewGrid.Packed) =
+        write(world, tile, "grid", key, 8 + p.bytes.size) { it.putInt(p.rawSize).putInt(p.crc32).put(p.bytes) }
+
+    private fun readImage(world: String, tile: Tile, key: String): OverviewTiles.Image? = read(world, tile, "img", key) { b ->
+        val type = if (b.get().toInt() == 1) OverviewTiles.PNG else OverviewTiles.JPEG
+        OverviewTiles.Image(ByteArray(b.remaining()).also(b::get), type)
+    }
+
+    private fun writeImage(world: String, tile: Tile, key: String, img: OverviewTiles.Image) =
+        write(world, tile, "img", key, 1 + img.bytes.size) { it.put(if (img.contentType == OverviewTiles.PNG) 1 else 0).put(img.bytes) }
+
+    /** 文件：`YOV1`、u16 键长、键（ASCII）、正文；键不符视为未命中 */
+    private fun <T> read(world: String, tile: Tile, ext: String, key: String, body: (ByteBuffer) -> T): T? {
+        val f = file(world, tile, ext) ?: return null
+        return try {
+            val b = ByteBuffer.wrap(Files.readAllBytes(f)).order(ByteOrder.LITTLE_ENDIAN)
+            if (b.remaining() < 6 || b.int != FILE_MAGIC) return null
+            val len = b.short.toInt() and 0xffff
+            if (len != key.length || b.remaining() < len) return null
+            val k = ByteArray(len).also(b::get)
+            if (String(k, Charsets.US_ASCII) != key) null else body(b)
+        } catch (_: java.nio.file.NoSuchFileException) {
+            null
+        } catch (e: Exception) {
+            warnOnce("overview-read", "YuiAtlas overview cache read failed: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun write(world: String, tile: Tile, ext: String, key: String, size: Int, body: (ByteBuffer) -> Unit) {
+        if (closed) return
+        val f = file(world, tile, ext) ?: return
+        try {
+            val k = key.toByteArray(Charsets.US_ASCII)
+            val b = ByteBuffer.allocate(6 + k.size + size).order(ByteOrder.LITTLE_ENDIAN).putInt(FILE_MAGIC).putShort(k.size.toShort()).put(k)
+            body(b)
+            Files.createDirectories(f.parent)
+            val tmp = Files.createTempFile(f.parent, ".${f.fileName}", ".tmp")
+            try {
+                Files.write(tmp, b.array())
+                Files.move(tmp, f, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(tmp)
+            }
+        } catch (e: IOException) {
+            warnOnce("overview-write", "YuiAtlas overview cache write failed (memory only): ${e.javaClass.simpleName}")
+        }
+    }
+
+    private val warned = ConcurrentHashMap.newKeySet<String>()
+    private fun warnOnce(k: String, msg: String) { if (warned.add(k)) warn(msg) }
+
+    override fun close() {
+        closed = true
+        executor.shutdownNow()
+        for (f in flights.values) f.complete(Result.Busy)
+        flights.clear()
+        images.clear()
+        rasters.clear()
+    }
+
+    companion object {
+        /** 后台生成线程数：生产机负载高，2 条低优先级线程足够追上按需请求 */
+        const val THREADS = 2
+        /** 排队中的按需任务上限，超出立即 Busy */
+        const val MAX_PENDING = 64
+        /** 内存图片缓存（编码后字节）与栅格缓存（zstd）的估算上限 */
+        const val IMAGE_BUDGET = 48L * 1024 * 1024
+        const val RASTER_BUDGET = 64L * 1024 * 1024
+        private const val NONE = "-"
+        private const val FILE_MAGIC = 0x31564f59 // "YOV1"
+
+        private val SAFE = Regex("[A-Za-z0-9_.-]{1,64}")
+        private fun safe(world: String) = SAFE.matches(world) && world != "." && world != ".."
+        private fun slot(world: String, t: Tile) = "$world\u0000$t"
+        private fun sha(s: String): String = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8)))
+    }
+}

@@ -20,6 +20,9 @@ interface AtlasApi {
 
     /** A registered web extension asset, or null. */
     fun extAsset(namespace: String, path: String): ExtensionBody? = null
+
+    /** 2D overview tile generator (`/overview`); null disables the route (404). */
+    fun overview(): OverviewService? = null
 }
 
 /** An immutable response body with its quoted strong ETag and Content-Type header value. */
