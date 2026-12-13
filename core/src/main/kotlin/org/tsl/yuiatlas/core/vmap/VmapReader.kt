@@ -33,23 +33,29 @@ class VmapReader(private val length: Long, private val range: (offset: Long, siz
         Collections.unmodifiableList(entries)
     }
     private val byOffset by lazy { directory.associateBy { it.dataOffset } }
-    internal val palette by lazy {
-        val bytes = fetch(header.paletteOffset, header.paletteSize); verify(bytes, header.paletteCrc32)
-        Palette.parse(unpack(bytes, header.paletteRawSize))
+    private fun paletteFrame() = fetch(header.paletteOffset, header.paletteSize).also { verify(it, header.paletteCrc32) }
+    private fun decodePalette(bytes: ByteArray) = Palette.parse(unpack(bytes, header.paletteRawSize))
+    private fun Palette.view() = VmapPalette(states.strings, biomes.strings)
+    internal val palette by lazy { decodePalette(paletteFrame()) }
+    fun readPalette() = palette.view()
+
+    /** One-shot load for callers that also need the exact stored bytes, without retaining them on every reader. */
+    internal fun readPaletteWithFrame(): Pair<VmapPalette, ByteArray> {
+        val packed = paletteFrame()
+        return decodePalette(packed).view() to packed
     }
-    fun readPalette() = VmapPalette(palette.states.strings, palette.biomes.strings)
     fun readHeader(): VmapHeader = header
     fun readDirectory(): List<VmapEntry> = directory
     fun find(key: VmapKey): VmapEntry? = directory.binarySearchBy(key) { it.key }.let { if (it >= 0) directory[it] else null }
     /** Returns the decompressed SoA payload. Only exact, indexed ranges are accepted. */
     fun readEntry(offset: Long, size: Int): ByteArray {
         val e = requireNotNull(byOffset[offset]?.takeIf { it.compressedSize == size }) { "Not an indexed range" }
-        return unpack(stored(e), e.uncompressedSize)
+        return raw(e)
     }
+    private fun raw(e: VmapEntry) = unpack(stored(e), e.uncompressedSize)
     internal fun stored(e: VmapEntry) = fetch(e.dataOffset, e.compressedSize).also { verify(it, e.crc32) }
     fun readSuperChunk(x: Int, z: Int): SuperChunkData? {
         val first = find(VmapKey(0, x, z)) ?: return null
-        fun raw(e: VmapEntry) = readEntry(e.dataOffset, e.compressedSize)
         return SuperChunkData(x, z, Payload.sections(raw(first), palette), (1..4).map { lod ->
             Payload.grid(lod, raw(requireNotNull(find(VmapKey(lod, x, z)))), palette)
         })

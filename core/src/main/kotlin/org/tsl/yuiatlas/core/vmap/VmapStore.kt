@@ -32,6 +32,16 @@ internal fun syncVmapDirectory(dir: Path) {
     ch.use { it.force(true) }
 }
 
+/** Install a synced sibling file. Cleanup failures must not hide the write, move or directory-sync failure. */
+internal fun <T> replaceVmap(path: Path, tmp: Path, onMoved: () -> Unit = {}, write: () -> T): T =
+    AutoCloseable { Files.deleteIfExists(tmp) }.use {
+        val result = write()
+        Files.move(tmp, path, ATOMIC_MOVE, REPLACE_EXISTING)
+        onMoved() // old pins are stale even if the following sync fails
+        syncVmapDirectory(path.parent)
+        result
+    }
+
 interface VmapWriter {
     fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long = Instant.now().epochSecond)
     fun put(chunk: SuperChunkData, updatedAtSec: Long = Instant.now().epochSecond) = putAll(listOf(chunk), updatedAtSec)
@@ -102,39 +112,41 @@ class VmapStore private constructor(
     private val instanceId = UUID.randomUUID()
     private var fileEpoch = 0L // advanced under the writer lock on atomic replacement, not on append
 
-    /** Pin both mutable header slots in memory; all remaining published bytes are append-only on this handle. */
-    override fun <T> snapshot(action: (VmapSnapshot) -> T): T {
+    /** Pin the file and its mutable header under the lock; user code runs unlocked, with just the channel held. */
+    private fun <I, T> pinned(capture: (FileChannel) -> I, action: (I) -> T): T {
         val (ch, image) = lock.read {
             val channel = FileChannel.open(path, READ)
             try {
-                val headerBytes = channel.readAt(0, VMAP_HEADER_SIZE)
-                val h = VmapHeader.decode(headerBytes, channel.size())
-                require(h.dimension == dimension)
-                val attr = Files.readAttributes(path, BasicFileAttributes::class.java)
-                val identity = "$instanceId:${attr.fileKey()}:${attr.creationTime()}:${h.generation}"
-                val tag = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()))
-                val length = h.indexOffset + h.indexCount.toLong() * VMAP_ENTRY_SIZE
-                channel to VmapSnapshot(length, "\"$tag\"", attr.lastModifiedTime().toMillis(), h, fileEpoch) { off, size ->
-                    val prefix = (VMAP_HEADER_SIZE - off).coerceIn(0, size.toLong()).toInt()
-                    if (prefix == 0) channel.readAt(off, size)
-                    else ByteArray(size).also { dst ->
-                        headerBytes.copyInto(dst, 0, off.toInt(), off.toInt() + prefix)
-                        if (prefix < size) channel.readAt(off + prefix, size - prefix).copyInto(dst, prefix)
-                    }
-                }
-            } catch (e: Throwable) { channel.close(); throw e }
+                channel to capture(channel)
+            } catch (t: Throwable) {
+                runCatching { channel.close() }.exceptionOrNull()?.let(t::addSuppressed)
+                throw t
+            }
         }
         return ch.use { action(image) }
     }
 
-    /** Capture the header under lock; the open file and immutable ranges pin this generation even across compact. */
-    override fun <T> read(action: (VmapReader) -> T): T {
-        val (ch, reader) = lock.read {
-            val ch = FileChannel.open(path, READ)
-            try { ch to checkedReader(ch) } catch (e: Throwable) { ch.close(); throw e }
+    override fun <T> snapshot(action: (VmapSnapshot) -> T): T = pinned(::captureSnapshot, action)
+
+    private fun captureSnapshot(channel: FileChannel): VmapSnapshot {
+        val headerBytes = channel.readAt(0, VMAP_HEADER_SIZE)
+        val h = VmapHeader.decode(headerBytes, channel.size())
+        require(h.dimension == dimension)
+        val attr = Files.readAttributes(path, BasicFileAttributes::class.java)
+        val identity = "$instanceId:${attr.fileKey()}:${attr.creationTime()}:${h.generation}"
+        val tag = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()))
+        val length = h.indexOffset + h.indexCount.toLong() * VMAP_ENTRY_SIZE
+        return VmapSnapshot(length, "\"$tag\"", attr.lastModifiedTime().toMillis(), h, fileEpoch) { off, size ->
+            val prefix = (VMAP_HEADER_SIZE - off).coerceIn(0, size.toLong()).toInt()
+            if (prefix == 0) channel.readAt(off, size)
+            else ByteArray(size).also { dst ->
+                headerBytes.copyInto(dst, 0, off.toInt(), off.toInt() + prefix)
+                if (prefix < size) channel.readAt(off + prefix, size - prefix).copyInto(dst, prefix)
+            }
         }
-        return ch.use { action(reader) }
     }
+
+    override fun <T> read(action: (VmapReader) -> T): T = pinned(::checkedReader, action)
     override fun readSuperChunk(x: Int, z: Int): SuperChunkData? = read { it.readSuperChunk(x, z) }
 
     override fun putAll(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>) {
@@ -250,13 +262,7 @@ class VmapStore private constructor(
     }
     private fun <T> replace(write: (FileChannel) -> T): T {
         val tmp = Files.createTempFile(path.parent, ".vmap-", ".tmp")
-        try {
-            val result = FileChannel.open(tmp, WRITE).use(write)
-            Files.move(tmp, path, ATOMIC_MOVE, REPLACE_EXISTING)
-            fileEpoch++
-            syncVmapDirectory(path.parent)
-            return result
-        } finally { Files.deleteIfExists(tmp) }
+        return replaceVmap(path, tmp, onMoved = { fileEpoch++ }) { FileChannel.open(tmp, WRITE).use(write) }
     }
 
     /**

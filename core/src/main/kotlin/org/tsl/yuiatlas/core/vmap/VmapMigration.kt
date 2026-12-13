@@ -103,8 +103,7 @@ private object LegacyMigration {
             val source = VmapReader(src.size()) { off, size -> src.readAt(off, size) }
             val h = source.readHeader()
             require(h.dimension == dimension) { "Wrong VMAP dimension" }
-            val states = source.readPalette() // CRC32 and full table decode
-            val palette = src.readAt(h.paletteOffset, h.paletteSize).also { verify(it, h.paletteCrc32) }
+            val (states, palette) = source.readPaletteWithFrame() // CRC32 and full table decode
             val stamp = identity(src)
 
             // Pass 1: stream the directory once for its CRC32 and strict key order.

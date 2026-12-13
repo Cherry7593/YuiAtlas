@@ -3,23 +3,14 @@ package org.tsl.yuiatlas.core.vmap
 import org.tsl.yuiatlas.core.extract.Dimension
 import org.tsl.yuiatlas.core.extract.SuperChunkData
 import java.io.IOException
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
-import java.nio.file.StandardOpenOption.READ
 import java.nio.file.attribute.BasicFileAttributes
-import java.security.MessageDigest
 import java.security.SecureRandom
-import java.time.Instant
-import java.util.HexFormat
 import java.util.Collections
-import java.util.UUID
+import java.util.HexFormat
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
 
 /** Super-chunks per shard edge: shard (sx, sz) holds scX in [sx*SHARD_SPAN, (sx+1)*SHARD_SPAN). */
 const val SHARD_SPAN = 64
@@ -83,18 +74,10 @@ class ShardedVmapStore @JvmOverloads constructor(
     dir: Path, override val dimension: Dimension = Dimension.OVERWORLD, checkOpening: () -> Unit = {},
 ) : WorldMapStore {
     val dir: Path = dir.toAbsolutePath().normalize()
-    private val palettePath: Path = this.dir.resolve(PALETTE_FILE)
+    private val palettes: ShardPalette
 
     /** Stable handles (also of not yet published shards), so concurrent writers of a new shard share one lock. */
     private val handles = ConcurrentHashMap<Long, Shard>()
-    /** Short: guards [names]. */
-    private val namesLock = Any()
-    /** Append-only superset of `palette.vpal`; names may be ahead of it only while being persisted. */
-    private val names = Palette()
-    /** Serializes `palette.vpal` replacement; the file only ever grows. */
-    private val paletteFileLock = ReentrantLock()
-    /** Latest durable palette: every seed handed to a shard writer is a prefix of it; published with the next batch. */
-    @Volatile private var durable: PaletteState
     /** Short: swaps [state]. */
     private val publishLock = Any()
     @Volatile private var state: WorldState
@@ -108,14 +91,8 @@ class ShardedVmapStore @JvmOverloads constructor(
         prepareShardDirectory(this.dir, dimension)
         checkOpening()
         val found = scan()
-        if (Files.notExists(palettePath)) {
-            // Rebuilding the palette from shard files could renumber IDs other shards (and clients) depend on.
-            check(found.isEmpty()) { "Shards exist but $palettePath is missing; refusing to rebuild the global palette" }
-            writePalette(VmapPalette(emptyList(), emptyList()))
-        }
-        val palette = readPalette()
-        palette.palette.blockStates.forEach(names.states::id); palette.palette.biomes.forEach(names.biomes::id)
-        durable = palette
+        palettes = ShardPalette(this.dir, dimension, found.isNotEmpty())
+        val palette = palettes.durable
         val entries = HashMap<Pair<Int, Int>, ShardEntry>()
         var derived = palette.palette.blockStates.size.toLong() + palette.palette.biomes.size
         for ((k, path) in found) {
@@ -185,27 +162,25 @@ class ShardedVmapStore @JvmOverloads constructor(
         }
         states.addAll(sourceStates)
         checkpoint()
-        val seed = paletteCovering(states, biomes).palette
+        val seed = palettes.covering(states, biomes)
         val done = ArrayList<ShardEntry>(groups.size)
         val changed = LinkedHashSet<Pair<Int, Int>>(); val unchanged = LinkedHashSet<Pair<Int, Int>>()
-        var failure: Throwable? = null
-        for ((k, list) in groups) {
-            try {
+        try {
+            for ((k, list) in groups) {
                 checkpoint()
                 val shard = handle(k)
-                val c = shard.store.putAll(list, updatedAtSec, seed) // a new shard file is created + directory-synced by VmapStore
+                val c = shard.store.putAll(list, updatedAtSec, seed)
+                // Each coordinate belongs to one shard, whose result already resolves duplicates in favour of changed.
                 changed += c.result.changed; unchanged += c.result.unchanged
-                // An untouched shard is re-described only if its file is ahead of the published view (e.g. an earlier
-                // batch committed it but failed before publishing).
+                // An unchanged retry can still bring an earlier commit into the published view.
                 val known = state.entries[shard.x to shard.z]?.meta?.generation
                 if (c.result.published || known == null || known < c.generation) done += describe(shard, null, c)
-            } catch (t: Throwable) { failure = t; break }
+            }
+        } catch (t: Throwable) {
+            runCatching { publish(done) }.exceptionOrNull()?.let(t::addSuppressed)
+            throw t
         }
-        var published = false
-        try { published = publish(done) } catch (t: Throwable) { failure?.addSuppressed(t) ?: run { failure = t } }
-        failure?.let { throw it }
-        unchanged.removeAll(changed)
-        return VmapWriteResult(changed, unchanged, published)
+        return VmapWriteResult(changed, unchanged, publish(done))
     }
 
     /** Rewrites one shard without garbage (one publish, which rebuilds the compat layout). False if the shard does not exist. */
@@ -247,7 +222,7 @@ class ShardedVmapStore @JvmOverloads constructor(
      */
     private fun publish(updates: List<ShardEntry>): Boolean = synchronized(publishLock) {
         val cur = state
-        val pal = durable
+        val pal = palettes.durable
         val fresh = LinkedHashMap<Pair<Int, Int>, ShardEntry>()
         for (e in updates) {
             val known = fresh[e.key] ?: cur.entries[e.key]
@@ -341,50 +316,6 @@ class ShardedVmapStore @JvmOverloads constructor(
         return WorldState(view, entries, pal, layout) // entries is private to this state from now on
     }
 
-    // ---- palette ----
-
-    /** Returns a durable palette containing every given name (published with the caller's batch). */
-    private fun paletteCovering(states: Collection<String>, biomes: Collection<String>): PaletteState {
-        val cur = durable
-        val newStates = states.filterNot(cur.stateIds::contains)
-        val newBiomes = biomes.filterNot(cur.biomeIds::contains)
-        if (newStates.isEmpty() && newBiomes.isEmpty()) return cur
-        val (needStates, needBiomes) = synchronized(namesLock) {
-            newStates.forEach { names.states.id(it) }; newBiomes.forEach { names.biomes.id(it) }
-            names.states.strings.size to names.biomes.strings.size
-        }
-        return paletteFileLock.withLock {
-            val p = durable
-            if (p.palette.blockStates.size >= needStates && p.palette.biomes.size >= needBiomes) return p // coalesced
-            val target = synchronized(namesLock) { VmapPalette(names.states.strings.toList(), names.biomes.strings.toList()) }
-            writePalette(target)
-            val next = readPalette()
-            check(next.palette == target) { "Palette re-read mismatch" }
-            durable = next
-            next
-        }
-    }
-
-    /** Writes [palette] as a fresh empty-directory VMAP, atomically replaces `palette.vpal` and syncs the directory. */
-    private fun writePalette(palette: VmapPalette) {
-        val tmp = dir.resolve("$PALETTE_TMP${UUID.randomUUID()}$TMP_SUFFIX")
-        try {
-            VmapStore(tmp, dimension).putAll(emptyList(), Instant.now().epochSecond, palette)
-            Files.move(tmp, palettePath, ATOMIC_MOVE, REPLACE_EXISTING)
-            syncVmapDirectory(dir)
-        } finally { Files.deleteIfExists(tmp) }
-    }
-
-    private fun readPalette(): PaletteState = FileChannel.open(palettePath, READ).use { ch ->
-        val r = VmapReader(ch.size()) { o, n -> ch.readAt(o, n) }
-        val h = r.readHeader()
-        require(h.dimension == dimension) { "Wrong VMAP dimension: $palettePath" }
-        require(r.readDirectory().isEmpty()) { "Palette VMAP must have an empty directory" }
-        val palette = r.readPalette()
-        val packed = ch.readAt(h.paletteOffset, h.paletteSize).also { verify(it, h.paletteCrc32) }
-        PaletteState(palette, h.paletteRawSize, h.paletteCrc32, packed, ch.size(), Files.getLastModifiedTime(palettePath).toMillis())
-    }
-
     // ---- shards ----
 
     /**
@@ -441,9 +372,7 @@ class ShardedVmapStore @JvmOverloads constructor(
 
     companion object {
         const val PALETTE_FILE = "palette.vpal"
-        private const val PALETTE_TMP = ".palette-"
-        private const val TMP_SUFFIX = ".tmp"
-        /** Exactly the temp names written by [VmapStore] (`createTempFile`), [writePalette] and the previous shard writer. */
+        /** Exactly the temp names written by [VmapStore], [ShardPalette] and the previous shard writer. */
         private val STALE_TMP = Regex("""\.vmap-\d+\.tmp|\.palette-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp|\.shard-[0-9A-Za-z_-]+\.tmp""")
         /** A temp file modified within this window may still be written by another (reloading) instance. */
         internal const val STALE_TMP_MILLIS = 15 * 60_000L
@@ -523,13 +452,3 @@ internal class WorldState(
     /** Null while the world exceeds [COMPAT_MAX_SUPER_CHUNKS]. */
     val layout: CompatLayout?,
 )
-
-internal class PaletteState(
-    val palette: VmapPalette, rawSize: Int, crc32: Int, packed: ByteArray, val fileSize: Long, val updatedAt: Long,
-) {
-    val frame: ByteArray = le(ByteArray(PALETTE_FRAME_PREFIX + packed.size)).putInt(rawSize).putInt(crc32).put(packed).array()
-    val etag: String = "\"" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(frame)) + "\""
-    val liveBytes = VMAP_HEADER_SIZE + packed.size.toLong()
-    val stateIds: Set<String> = HashSet(palette.blockStates)
-    val biomeIds: Set<String> = HashSet(palette.biomes)
-}

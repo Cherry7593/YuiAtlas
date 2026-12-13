@@ -4,6 +4,9 @@ import org.tsl.yuiatlas.core.extract.*
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CancellationException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 /**
@@ -255,13 +258,67 @@ class IncrementalWriteTest {
         assertContentEquals(shard, Files.readAllBytes(shardFile(dir, 0, 0)))
     }
 
+    @Test fun `cancellation either side of palette sync never writes a shard and retry reuses the seed`() = withDir { maps ->
+        val dir = maps.resolve("world"); val store = ShardedVmapStore(dir)
+        val a = sc(-1, 0); val before = store.view(); val initial = tree(dir)
+        val stop = CancellationException("cancelled")
+        fun cancelAt(step: Int) {
+            var checkpoint = 0
+            assertSame(stop, assertFailsWith<CancellationException> {
+                store.putAllChanges(listOf(a), 1, listOf("minecraft:ore")) {
+                    if (++checkpoint == step) throw stop
+                }
+            })
+        }
+        cancelAt(1)
+        assertSame(before, store.view()); assertEquals(initial, tree(dir))
+        cancelAt(2)
+        val paletteOnly = store.view()
+        assertEquals(before.generation + 1, paletteOnly.generation)
+        assertEquals(listOf("minecraft:stone", "minecraft:ore"), paletteOnly.palette.blockStates)
+        assertTrue(paletteOnly.shards.isEmpty()); assertTrue(Files.notExists(shardFile(dir, -1, 0)))
+        val retry = store.putAllChanges(listOf(a, a), 2, listOf("minecraft:ore"))
+        assertEquals(setOf(-1 to 0), retry.changed); assertTrue(retry.unchanged.isEmpty())
+        assertSame(paletteOnly.palette, store.view().palette)
+        assertChunk(a, ShardedVmapStore(dir).readSuperChunk(-1, 0))
+    }
+
+    @Test fun `late publication cannot roll back a newer shard or shorten its palette`() = withDir { maps ->
+        val dir = maps.resolve("world"); val store = ShardedVmapStore(dir)
+        val a = sc(0, 0); val b = sc(64, 0)
+        val newer = sc(0, 0, "minecraft:dirt", "minecraft:forest")
+        val neighbor = sc(65, 0, "minecraft:ice", "minecraft:frozen_ocean")
+        lateinit var ahead: WorldView
+        var checkpoint = 0
+        Executors.newSingleThreadExecutor().use { pool ->
+            store.putAllChanges(listOf(a, b), 1, emptyList()) {
+                if (++checkpoint == 3) { // first shard committed but not published; second still has the old seed
+                    ahead = pool.submit<WorldView> {
+                        val catchUp = store.putAllChanges(listOf(a), 2)
+                        assertTrue(catchUp.published); assertEquals(setOf(0 to 0), catchUp.unchanged)
+                        store.putAll(listOf(newer, neighbor), 3)
+                        store.view()
+                    }.get(10, TimeUnit.SECONDS)
+                }
+            }
+        }
+        val view = store.view()
+        assertEquals(ahead.generation + 1, view.generation)
+        assertEquals(ahead.shards.getValue(0 to 0), view.shards.getValue(0 to 0))
+        assertEquals(ahead.palette, VmapStore(shardFile(dir, 1, 0)).read { it.readPalette() })
+        assertEquals(3, view.totalSuperChunks)
+        store.read { r -> for (c in listOf(newer, b, neighbor)) assertChunk(c, r.readSuperChunk(c.scX, c.scZ)) }
+        val mixed = store.putAllChanges(listOf(newer, b, lod0Changed(b), lod0Changed(b)), 4)
+        assertEquals(setOf(64 to 0), mixed.changed); assertEquals(setOf(0 to 0), mixed.unchanged)
+    }
+
     @Test fun `cancellation between shard transactions publishes the durable prefix only`() = withDir { maps ->
         val dir = maps.resolve("world")
         val store = ShardedVmapStore(dir)
         val a = sc(0, 0); val b = sc(64, 0)
-        assertFailsWith<java.util.concurrent.CancellationException> {
+        assertFailsWith<CancellationException> {
             store.putAllChanges(listOf(a, b), 1, emptyList()) {
-                if (Files.exists(shardFile(dir, 0, 0))) throw java.util.concurrent.CancellationException()
+                if (Files.exists(shardFile(dir, 0, 0))) throw CancellationException()
             }
         }
         assertEquals(setOf(0 to 0), store.view().shards.keys)

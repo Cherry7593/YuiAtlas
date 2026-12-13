@@ -1,6 +1,8 @@
 package org.tsl.yuiatlas.core.vmap
 
 import org.tsl.yuiatlas.core.extract.*
+import java.io.IOException
+import java.nio.channels.ClosedChannelException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -103,6 +105,48 @@ class VmapStoreTest {
         }
         checkInvalid(entries.drop(1))
         checkInvalid(entries.toMutableList().also { it[1] = it[1].copy(dataOffset = it[0].dataOffset + 1) })
+    }
+
+    @Test fun `palette and stored bytes come from one CRC checked range`() = withMap { path ->
+        val store = VmapStore(path); store.put(chunk(0, "minecraft:stone"))
+        val expected = store.read { it.readPalette() }
+        store.snapshot { s ->
+            val h = s.header
+            var frameReads = 0
+            fun reader(damage: Boolean) = VmapReader(s.length) { off, size ->
+                s.read(off, size).also { bytes ->
+                    if (off == h.paletteOffset) {
+                        frameReads++
+                        if (damage) bytes[0]++
+                    }
+                }
+            }
+            val (palette, frame) = reader(false).readPaletteWithFrame()
+            assertEquals(expected, palette); assertEquals(1, frameReads)
+            assertContentEquals(s.read(h.paletteOffset, h.paletteSize), frame)
+            assertContains(assertFailsWith<IllegalArgumentException> { reader(true).readPaletteWithFrame() }.message!!, "CRC32")
+        }
+    }
+
+    @Test fun `failed callbacks release both pinned channels and preserve the caller error`() = withMap { path ->
+        val store = VmapStore(path); val a = chunk(0, "minecraft:stone"); store.put(a)
+        val error = IOException("callback failed")
+        lateinit var snapshot: VmapSnapshot
+        lateinit var reader: VmapReader
+        assertSame(error, assertFailsWith<IOException> { store.snapshot<Unit> { snapshot = it; throw error } })
+        assertSame(error, assertFailsWith<IOException> { store.read<Unit> { reader = it; throw error } })
+        assertFailsWith<ClosedChannelException> { snapshot.read(VMAP_HEADER_SIZE.toLong(), 1) }
+        assertFailsWith<ClosedChannelException> { reader.readDirectory() }
+        store.compact(); assertChunk(a, store.readSuperChunk(0, -1))
+    }
+
+    @Test fun `temp cleanup failure is suppressed on the original write error`() = withMap { path ->
+        val tmp = Files.createDirectory(path.resolveSibling("busy.tmp"))
+        Files.createFile(tmp.resolve("blocker"))
+        val error = IOException("write failed")
+        assertSame(error, assertFailsWith<IOException> { replaceVmap<Unit>(path, tmp) { throw error } })
+        assertIs<IOException>(error.suppressed.single())
+        assertTrue(Files.notExists(path))
     }
 
     @Test fun `a nested write from an input generator cannot overwrite an accepted commit`() = withMap { path ->
