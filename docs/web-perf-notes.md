@@ -8,18 +8,44 @@ real WebGL2 context (headless Chromium + SwiftShader) for shader compilation and
 synthetic value noise (sea level 62); a real world will differ, mostly with its share of water and plains.
 None of this was measured on a physical integrated GPU or phone: frame-rate effects are expected, not measured.
 
-## Shipped
+## Current frame and GPU policy
+
+`main.ts` advances input, camera and streaming on visible animation ticks. `render/adaptive.ts` budgets **WebGL draws**, not rAF callbacks. The rolling one-second count on `#map[data-draw-fps]` counts completed draws. A fractional deadline preserves the average cap on non-divisor refresh rates; missed frames are not banked.
+
+| State (highest priority first) | Target draws/s |
+| --- | ---: |
+| Hidden document or zero-sized canvas | 0 |
+| Visible but unfocused, if a draw is needed | ≤5 |
+| Camera moving or buffer resize/restore | Native refresh, ≤120; ≤60 with 节能锁帧 |
+| Streaming alone, visual changes, fades or pending renderer work | ≤30 |
+| Stationary with visible animated terrain | 5 |
+| Stationary with no animation and no work | 0 |
+
+- During 3D motion, `MotionResolution` uses 75% of the current linear render scale. It restores the full guard scale (normally 100%) after 140 ms without motion. Pure overview cancels that reduction immediately. `webgl2/shadows.ts` reuses a valid nearby shadow map during motion; a missing or too-distant map still needs a pass. The restore frame refreshes deferred shadows. Caster-only streaming changes are throttled to one pass per 150 ms.
+- WebGL2 uses the browser's `default` power preference, never a high-performance adapter request. Unknown, software, low-core (≤2), low-memory (≤2 GiB) and coarse-pointer devices start at `fast`; only recognized capable desktops default to `fancy`. A saved manual preset wins. MSAA is skipped at ≤4 GiB or on compact coarse-pointer screens. DPR caps for `fast` / `fancy` / `ultra` are 1 / 1.5 / 2 before scaling.
+- `PerformanceGuard` samples only continuous foreground motion, not intentional idle/loading gaps. Sustained <28 FPS for 2.5 s after warm-up trims scale to 0.8, then may lower an unpinned preset or trim scale to 0.75. Sustained ≥50 FPS for 5 s restores scale. A manual selection pins quality, not scale. One context loss saves the view for a reload on restoration; repeated loss within a minute stops automatic reloads and enables a tab-local `fast` fallback without overwriting saved quality.
+- `ext/overlay.ts` and `ui/places.ts` reproject only on a drawn camera/viewport change or dirty data. HUD telemetry can still refresh while the GPU sleeps. Road and POI culling share one clip projection. `ext/vectorLayer.ts` caps polygon base fills at 6%, multiplied by smoothstep from 800 to 2,000 blocks above the base; roofs use half that alpha. Outlines remain. HUD styles use flat fills, no live backdrop blur; `hudBase.css` owns the light extension tokens and `hud.css` orders the sections and responsive overrides.
+
+## Streaming and resource ownership
+
+- `stream/worldView.ts` coordinates first-view prefetch, 2D planning (100 ms minimum interval, 40 wanted tiles, six requests) and the 3D pause/blend. Overview supports a 100,000-block zoom ceiling; unsharded worlds or a missing overview route fall back to 3D and 6,000. `net/mapUpdates.ts` serializes publications and defers sharded deltas until the opening view settles. A 2D opening plan with only empty tiles or retries in backoff also releases the queue. `ext/markerSync.ts` coalesces marker updates per world. Switching worlds cancels the old work.
+- `net/vmapClient.ts` coordinates shard changes and frame requests. `vmapProtocol`, `vmapTransport`, `vmapSnapshot` and `vmapTiles` separate packet validation, bounded HTTP reads/retries, single-file handshake/directory recovery and version-pinned cache/prefetch. An ETag change cannot reuse stale bytes. The shared tile cache has a 48 MiB heap LRU and a 192 MiB disk target; pending disk writes are capped at 16 MiB (8 MiB on ≤4 GiB devices).
+- `stream/worldStream.ts` owns residency and invalidation; `streamPlanner` and `streamIndex` select candidates every 60 ms or on invalidation. Two `streamScheduler` queues (12 macro and 12 detail tasks) share palette recovery and a `streamSession` upload allowance of 2.5 ms / 10 uploads per update, macro first. The first upload is allowed even if it exhausts the time budget. `streamMemory` includes queued and recently retired meshes in pressure estimates. Pure overview drops unuploaded meshes but keeps resident geometry for the return to 3D.
+- `streamOptions` budgets in MiB (detail / macro / overview): `fast` 160 / 144 / 56, `fancy` 256 / 256 / 96, `ultra` 384 / 320 / 160. Wanted/visible tiles can exceed those budgets. The ready-queue high-water mark is 64 MiB, split evenly; all four budgets scale down on low-memory devices. The worker pool uses ¾ of logical cores, normally 2–8 workers, capped at 2 / 3 / 4 for ≤2 / 4 / 6 GiB, two jobs per worker. Shutdown rejects queued and posted jobs, detaches endpoints and releases palette/resource references.
+- `render/renderer.ts` orchestrates passes; `webgl2/drawLists.ts` owns culling, ordering, masks and fades, `resources.ts` owns programs and overview textures. Initialization failures roll back acquired resources. The overview closes decoded images even on cancellation or failed upload. `resources/baked.ts` compiles shared block and quad tables; `mesh/lod0*` and `mesh/lod*` share winding and tint through `mesh/surface.ts`.
+
+## Historical measurements (not re-benchmarked during cleanup)
 
 | Area | Change | Before → after |
 | --- | --- | --- |
 | Translucent sort (`render/webgl2/geometry.ts`) | One `SortScratch` per renderer instead of private `depths / bucketOf / order / elements` per layer; no page id per quad for single-page layers | 48.3 → 12.5 bytes of JS heap per translucent quad (64 chunks × 8 192 quads: 24.1 → 6.2 MiB) |
 | Far-field mesher (`mesh/lodn.ts`) | Flat aligned regions (quadtree inside each superchunk footprint) draw as one surface, watertight | LOD1 macro tile, quads: ocean 66 560 → 96; 46 % sea 76 628 → 42 636; 19 % sea 82 107 → 63 268; no sea 85 280 → 74 825 (80 bytes each) |
-| Opaque draw order (`render/renderer.ts`) | Detail and macro chunks drawn nearest first (stable insertion sort on the reused lists) | Early-Z can reject hidden fragments; overdraw not measured |
+| Opaque draw order (`render/webgl2/drawLists.ts`) | Detail and macro chunks drawn nearest first (stable insertion sort on the reused lists) | Early-Z can reject hidden fragments; overdraw not measured |
 | 2D overview (`stream/overviewLayer.ts`, server `/overview`) | Flat image-tile ground plane under the 3D terrain; 3D paused above 3 000 blocks, dithered in from 3 000 to 1 500; macro radius 3 200 while it is drawn; 12 macro tasks instead of 8 | Requests per view on a 100k-block world (`test/overview.test.ts`): 860 → 240 → 185; 2 000: 281 → 172; 6 000: 308 → 10; 100 000: (capped at 6 000 before) → 4. Headless Chromium, dev world, 300 ms RTT: start view settles 28 s → 11.5 s, 6 000-block view 163 requests / 29 s → 29 / 7 s |
 | Shadow map | `fancy` 1024², `ultra` 2048², `fast` / shadows off none (1×1 placeholder); allocated on first use | Shadow-pass fill 4.19 M → 1.05 M texels on `fancy`; depth storage 16 → 4 MiB (`fancy`), 16 → 0 MiB (`fast`) |
 | Anisotropic filtering | 8× / 4× / 2× for `ultra` / `fancy` / `fast`, switched with `texParameterf` | Was 8× everywhere |
 | Shaders | Solid shadow casters skip the uv decode (2 `texelFetch` per vertex); shadow projection only for shadowed detail vertices; bias scales with the texel | Pixel-identical at 2048² (0 of 480 000 pixels differ, 16 views × shadows off / 4-tap / 9-tap) |
-| Frame loop | No per-frame closures, `Array.sort`, signature strings, `length = 0` list resets or set rebuilds; camera / atmosphere / light matrix reuse | `renderer.draw` garbage 3 643 → 73 B/frame and 16.8 → 14.4 µs CPU (53 chunks, shadows on, silent GL stand-in, integer eye); with a fractional eye 3 866 → 1 042 B/frame, the rest being float arguments of GL calls boxed for the stand-in. `main` tick 1 017 → ~0 B/frame |
+| Frame loop | Steady terrain draws reuse lists and camera / atmosphere / light matrices; no signature strings or full visibility-set rebuilds | `renderer.draw` garbage 3 643 → 73 B/frame and 16.8 → 14.4 µs CPU (53 chunks, shadows on, silent GL stand-in, integer eye); with a fractional eye 3 866 → 1 042 B/frame, the rest being float arguments of GL calls boxed for the stand-in. `main` tick 1 017 → ~0 B/frame |
 | Low-memory devices | `deviceMemory` ≤ 4 GiB: tile LRU 48 → 24 MiB, mesh cache budgets × 0.6; ≤ 2 GiB: 16 MiB, × 0.4. Cache API untouched | — |
 | GPU byte accounting | Budget counts the index buffer of translucent layers (24 bytes per quad) | — |
 | Worker tables (`resources/baked.ts`, `mesh/palette.ts`) | Identical variant lists / multipart tables / block ids shared; one string per state in a worker | Synthetic 30 000 states over 6 000 models: 23.2 → 13.8 MiB heap per worker, init message 14.3 → 12.9 MiB |
@@ -59,10 +85,10 @@ None of this was measured on a physical integrated GPU or phone: frame-rate effe
 - `VertexWriter.take()` already returns a right-sized buffer; `Geometry.layer` keeps no CPU copy of opaque vertices.
 - `mesh/lod0.ts`: no redundant faces found that can be removed without evidence the neighbour is solid (unrecorded
   cells are unknown by design); water undersides and floating-build bottoms are intentional.
-- Per-frame strings of HUD place pins and extension pins remain (proportional to visible pins, not to chunks).
+- Reprojection still produces CSS transforms proportional to visible pins, not chunks. Planning, resource changes and telemetry updates are not allocation-free.
 
 ## Re-measuring
 
 The measurements were one-off harnesses and are not in the tree. The regression tests in `web/test/perf.test.ts`
 pin the outcomes (workspace size, draw order, shadow sizes, anisotropy, budgets, merge equivalence, T-junction
-freedom, shared tables). For shader changes, compile and compare in a real WebGL2 context before trusting them.
+freedom, shared tables). `adaptive.test.ts` simulates refresh rates through 240 Hz; `overview.test.ts`, `viewerLifecycle.test.ts`, `pool.test.ts`, `ext.test.ts` and `hudStyle.test.ts` cover transitions, cleanup, overlay alpha and style contracts. These are not physical GPU measurements. For shader changes, compile and compare in a real WebGL2 context before trusting them.

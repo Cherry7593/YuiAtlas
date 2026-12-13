@@ -102,10 +102,16 @@ export function invert(out: Mat4, m: ArrayLike<number>): Mat4 | null {
   return out;
 }
 
-export function transformPoint(m: ArrayLike<number>, p: Vec3): [number, number, number, number] {
-  const x = p[0];
-  const y = p[1];
-  const z = p[2];
+export function copyVec3(out: Vec3, source: Vec3): Vec3 {
+  out[0] = source[0]; out[1] = source[1]; out[2] = source[2];
+  return out;
+}
+
+/** Subtract the optional world origin in CPU doubles before projecting, without a temporary vector. */
+export function transformPoint(m: ArrayLike<number>, p: Vec3, origin?: Vec3): [number, number, number, number] {
+  const x = origin ? p[0] - origin[0] : p[0];
+  const y = origin ? p[1] - origin[1] : p[1];
+  const z = origin ? p[2] - origin[2] : p[2];
   return [
     m[0]! * x + m[4]! * y + m[8]! * z + m[12]!,
     m[1]! * x + m[5]! * y + m[9]! * z + m[13]!,

@@ -8,13 +8,13 @@ import { MAX_BLOCK } from './format';
 export const MACRO_MAGIC = 0x5243_4d59; // "YMCR" little-endian
 export const MACRO_VERSION = 1;
 export const MACRO_HEADER_SIZE = 18;
-export const MACRO_RECORD_HEADER_SIZE = 14;
+const MACRO_RECORD_HEADER_SIZE = 14;
 /** Response cap enforced by the server (header included). */
 export const MACRO_MAX_BYTES = 16 * 1024 * 1024;
 export const MACRO_LODS: readonly number[] = [1, 2, 3, 4];
 export const MACRO_SPANS: readonly number[] = [8, 16];
 
-export interface MacroRecord {
+interface MacroRecord {
   localX: number;
   localZ: number;
   compressedSize: number;
@@ -24,7 +24,7 @@ export interface MacroRecord {
   bytes: Uint8Array;
 }
 
-export interface MacroPacket {
+interface MacroPacket {
   lod: number;
   span: number;
   mx: number;
@@ -32,7 +32,7 @@ export interface MacroPacket {
   records: MacroRecord[];
 }
 
-export interface MacroExpect {
+interface MacroExpect {
   lod: number;
   span: number;
   mx: number;

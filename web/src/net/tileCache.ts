@@ -49,7 +49,7 @@ const TRIM_KEEP = 0.9;
 const QUOTA_DROP = 0.2;
 const IMMUTABLE_ROUTE = /\/(macro|frame|coords|palette)$/;
 
-export interface TileCacheOptions {
+interface TileCacheOptions {
   /** L1 byte budget (compressed payloads). */
   maxBytes?: number;
   /** L2 entry limit. */
@@ -66,7 +66,7 @@ export interface TileCacheOptions {
 }
 
 /** Bytes of a pinned response, as handed to `put`. */
-export interface PinnedResponse {
+interface PinnedResponse {
   status: number;
   /** Response ETag. */
   tag: string | null;

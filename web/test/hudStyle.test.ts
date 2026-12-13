@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
-const css = read('../src/ui/hud.css');
+// Expand in actual cascade order so splitting the stylesheet cannot bypass any guard.
+const css = read('../src/ui/hud.css').replace(/@import '\.\/(.+?\.css)';/g, (_, name: string) => read(`../src/ui/${name}`));
 const html = read('../index.html');
 
 /** Style-rule selectors (one entry per comma-separated selector), skipping at-rules and keyframe steps. */
@@ -59,6 +60,11 @@ describe('hud.css guard rails', () => {
     expect(root).toMatch(/--theme-bg-light:\s*#e4e7ec;/);
     expect(root).toMatch(/--theme-fg:\s*#14171a;/);
     expect(root).toMatch(/--theme-fg-light:\s*#5c646e;/);
+    for (const name of ['bg', 'bg-light', 'fg', 'fg-light']) {
+      expect(root).toContain(`--atlas-${name}: var(--theme-${name});`);
+    }
+    expect(root).toContain('--atlas-glass: var(--glass);');
+    expect(root).toContain('--surface: rgb(246 247 249 / 0.96);');
     expect(root).toMatch(/--glass:\s*var\(--surface\);/);
   });
 

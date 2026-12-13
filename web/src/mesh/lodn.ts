@@ -2,105 +2,21 @@
  * LOD1..4 far-field mesher: one top quad per grid cell (step 2/4/8/16) plus vertical skirts toward lower
  * neighbours and fixed-depth skirts on superchunk borders / beside empty cells, so mixed-LOD seams never
  * show background. Flat, uniform areas (oceans, plains, plateaus) collapse into aligned regions drawn as one
- * surface, without ever leaving a T-junction (see `regionLevel` in `meshCells`). Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
+ * surface, without ever leaving a T-junction (see `flatRegions` in `lodRegions.ts`). Opaque cubes keep their tiled top texture; plants, leaves and other cut-out tops
  * use the texture's average colour; biome tint and recorded lighting are preserved.
  */
-import { AFFINE_SIDE, AFFINE_TOP, DIR_AXIS, DIR_VEC, Fluid, QI, QI_EMISSION, QI_TEX, QI_TINT_KIND, QI_TINT_RGB, Track, WHITE_LAYER, tangentAxes } from '../resources/baked';
-import type { LodGrid, LodUnderlay } from '../vmap/format';
-import { RECT_ORDER, tintColor } from './lod0';
+import { DIR_AXIS, DIR_VEC, WHITE_LAYER, tangentAxes } from '../resources/baked';
+import type { LodGrid } from '../vmap/format';
+import { RECT_ORDER } from './surface';
+import { applyUnderlay, cellStyle, EMPTY_STYLE, type CellStyle, type Underlay } from './lodStyles';
+import { detectFloatingSpans } from './lodSpans';
+import { flatRegions, groundedTopAo, MERGE_BLOCKS, UNSHADED } from './lodRegions';
 import type { MeshResources, PaletteMapping } from './palette';
 import { FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, VertexWriter, emptyMesh, yBaseFor, type MeshResult } from './vertex';
 
-const LAVA_RGB = 0xd96415;
-/** Minimum height drop on both sides to classify a narrow linear ridge as a floating bridge/railway in LOD1..4. */
-const BRIDGE_DROP_MIN = 10;
-/** Opposite-side base elevation tolerance (blocks) so hillside cliffs never trigger bridge floating. */
-const BRIDGE_BASE_TOL = 8;
-/** Max per-step elevation change along a continuous bridge deck / ramp. */
-const BRIDGE_DECK_TOL = 5;
+export { MERGE_BLOCKS } from './lodRegions';
 
-/**
- * Identifies narrow elevated linear spans (e.g. floating railways / viaducts / bridges) in an LOD1..4
- * heightmap grid so they render as thin floating decks above continuous ground/water instead of solid
- * curtain walls reaching down to the ground. Wide buildings and isolated towers/pillars stay grounded.
- *
- * Returns a per-cell index into `styles` of the lower ground/water neighbour to infill underneath, or -1.
- */
-function detectFloatingSpans(w: number, step: number, styles: readonly CellStyle[]): Int32Array {
-  const baseOf = new Int32Array(w * w).fill(-1);
-  const maxWidth = Math.max(1, Math.ceil(6 / step));
-  const minLen = step >= 8 ? 3 : 4;
-  const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]] as const;
-
-  const crossBase = (gx: number, gz: number, top: number, dx: number, dz: number): number => {
-    let neg = 0;
-    while (neg < maxWidth) {
-      const nx = gx - dx * (neg + 1), nz = gz - dz * (neg + 1);
-      if (nx < 0 || nx >= w || nz < 0 || nz >= w) return -1;
-      const st = styles[nz * w + nx]!;
-      if (st.empty) return -1;
-      if (Math.abs(st.top - top) > BRIDGE_DECK_TOL) break;
-      neg++;
-    }
-    const ax = gx - dx * (neg + 1), az = gz - dz * (neg + 1);
-    if (ax < 0 || ax >= w || az < 0 || az >= w) return -1;
-    const sa = styles[az * w + ax]!;
-    if (sa.empty || top - sa.top < BRIDGE_DROP_MIN) return -1;
-
-    let pos = 0;
-    while (1 + neg + pos < maxWidth) {
-      const nx = gx + dx * (pos + 1), nz = gz + dz * (pos + 1);
-      if (nx < 0 || nx >= w || nz < 0 || nz >= w) return -1;
-      const st = styles[nz * w + nx]!;
-      if (st.empty) return -1;
-      if (Math.abs(st.top - top) > BRIDGE_DECK_TOL) break;
-      pos++;
-    }
-    if (1 + neg + pos > maxWidth) return -1;
-    const bx = gx + dx * (pos + 1), bz = gz + dz * (pos + 1);
-    if (bx < 0 || bx >= w || bz < 0 || bz >= w) return -1;
-    const sb = styles[bz * w + bx]!;
-    if (sb.empty || top - sb.top < BRIDGE_DROP_MIN) return -1;
-    if (Math.abs(sa.top - sb.top) > BRIDGE_BASE_TOL) return -1;
-    return sa.top <= sb.top ? az * w + ax : bz * w + bx;
-  };
-
-  const isElongated = (gx: number, gz: number, top: number, baseTop: number): boolean => {
-    const floorMin = baseTop + BRIDGE_DROP_MIN;
-    for (const [dx, dz] of dirs) {
-      let count = 1;
-      for (const sign of [-1, 1] as const) {
-        let prev = top;
-        for (let k = 1; k < minLen && count < minLen; k++) {
-          const nx = gx + dx * sign * k, nz = gz + dz * sign * k;
-          if (nx < 0 || nx >= w || nz < 0 || nz >= w) break;
-          const st = styles[nz * w + nx]!;
-          if (st.empty || st.top < floorMin || Math.abs(st.top - prev) > BRIDGE_DECK_TOL) break;
-          prev = st.top;
-          count++;
-        }
-      }
-      if (count >= minLen) return true;
-    }
-    return false;
-  };
-
-  for (let gz = 0; gz < w; gz++) {
-    for (let gx = 0; gx < w; gx++) {
-      const i = gz * w + gx;
-      const st = styles[i]!;
-      if (st.empty) continue;
-      let base = crossBase(gx, gz, st.top, 1, 0);
-      if (base < 0) base = crossBase(gx, gz, st.top, 0, 1);
-      if (base >= 0 && isElongated(gx, gz, st.top, styles[base]!.top)) {
-        baseOf[i] = base;
-      }
-    }
-  }
-  return baseOf;
-}
-
-export interface LodOptions {
+interface LodOptions {
   skyDefault: number;
   /**
    * false = one quad per cell, never a merged flat region: the reference output the merged mesh must cover
@@ -108,133 +24,6 @@ export interface LodOptions {
    */
   mergeFlat?: boolean;
 }
-
-function multiply(a: number, b: number): number {
-  const r = Math.round((((a >> 16) & 255) * ((b >> 16) & 255)) / 255);
-  const g = Math.round((((a >> 8) & 255) * ((b >> 8) & 255)) / 255);
-  const bl = Math.round(((a & 255) * (b & 255)) / 255);
-  return (r << 16) | (g << 8) | bl;
-}
-
-interface CellStyle {
-  empty: boolean;
-  top: number;
-  topLayer: number;
-  topRgb: number;
-  /** Interned tile affine id of the top texture, -1 = flat colour. */
-  topAffine: number;
-  sideLayer: number;
-  sideTint: number;
-  /** Interned tile affine id of the side texture for LOD1–2 step walls, -1 = flat colour. */
-  sideAffine: number;
-  sideRgb: number;
-  flags: number;
-  emission: number;
-}
-
-/** Visual style of one far-field cell (state + biome + height), shared by superchunk and macro meshes. */
-function cellStyle(state: number, biomeId: number, h: number, pal: PaletteMapping, res: MeshResources): CellStyle {
-  const Q = res.quads;
-  const qi = Q.i;
-  const b = pal.blocks[state]!;
-  const biome = pal.biomes[biomeId];
-  const st: CellStyle = { empty: false, top: h + 1, topLayer: WHITE_LAYER, topRgb: 0x808080, topAffine: -1, sideLayer: WHITE_LAYER, sideTint: 0xffffff, sideAffine: -1, sideRgb: 0x707070, flags: 0, emission: 0 };
-  if (b.track === Track.AIR && b.fluid === Fluid.NONE) {
-    st.empty = true;
-    return st;
-  }
-  if (b.track === Track.INVISIBLE && b.fluid === Fluid.NONE) {
-    // Fluid-free invisible state (baked or resource-less): LOD0 draws nothing, so baked ones stay empty here too.
-    // Resource-less barriers/lights draw nothing; plants read as low green ground cover.
-    if (!b.synthetic || /^minecraft:(barrier|light|structure_void)\b/.test(b.state)) {
-      st.empty = true;
-      return st;
-    }
-    st.top = h;
-    st.topRgb = 0x6b8f3f;
-    st.sideRgb = 0x5a7a35;
-    st.flags = FLAG_OPAQUE;
-    return st;
-  }
-  if (b.track === Track.FLUID || (b.fluid !== Fluid.NONE && b.track !== Track.CUBE)) {
-    const water = b.fluid === Fluid.WATER;
-    st.top = h + (b.track === Track.FLUID ? 0.875 : 1);
-    st.topLayer = water ? res.fluids.waterStill : res.fluids.lavaStill;
-    // Resource-less lava samples the white layer, so give it its own orange instead of white.
-    st.topRgb = water ? tintColor(4, 0, biome) : st.topLayer === WHITE_LAYER ? LAVA_RGB : 0xffffff;
-    st.topAffine = AFFINE_TOP;
-    st.sideRgb = water ? multiply(res.layerAvg[st.topLayer] ?? 0xffffff, st.topRgb) : LAVA_RGB;
-    st.flags = FLAG_TILE | FLAG_OPAQUE | (water ? FLAG_WATER : FLAG_EMISSIVE);
-    st.emission = water ? 0 : 15;
-    return st;
-  }
-  if (b.track === Track.CUSTOM && !b.opaque) st.top = h + 0.5;
-  const top = b.lodTop;
-  const side = b.lodSide >= 0 ? b.lodSide : top;
-  if (top >= 0) {
-    st.emission = qi[top * QI + QI_EMISSION]!;
-    const tex = qi[top * QI + QI_TEX]!;
-    const tint = tintColor(qi[top * QI + QI_TINT_KIND]!, qi[top * QI + QI_TINT_RGB]!, biome);
-    if (!b.lodFlat && Q.tileable[top]) {
-      st.topLayer = tex;
-      st.topRgb = tint;
-      st.topAffine = Q.affine[top]!;
-      st.flags = FLAG_TILE;
-    } else {
-      st.topRgb = multiply(res.layerAvg[tex] ?? 0xffffff, tint);
-      st.flags = FLAG_OPAQUE;
-    }
-  }
-  if (st.emission > 0) st.flags |= FLAG_EMISSIVE;
-  if (side >= 0) {
-    const tex = qi[side * QI + QI_TEX]!;
-    const tint = tintColor(qi[side * QI + QI_TINT_KIND]!, qi[side * QI + QI_TINT_RGB]!, biome);
-    st.sideRgb = multiply(res.layerAvg[tex] ?? 0xffffff, tint);
-    if (!b.lodFlat && Q.tileable[side]) {
-      st.sideLayer = tex;
-      st.sideTint = tint;
-      st.sideAffine = AFFINE_SIDE;
-    }
-  } else st.sideRgb = st.topRgb;
-  return st;
-}
-
-const EMPTY_STYLE: CellStyle = { empty: true, top: 0, topLayer: WHITE_LAYER, topRgb: 0, topAffine: -1, sideLayer: WHITE_LAYER, sideTint: 0xffffff, sideAffine: -1, sideRgb: 0, flags: 0, emission: 0 };
-
-/** Floating cell: a deck spanning `[deck, style.top]` above an optional real ground / sea surface. */
-interface Underlay {
-  deck: number;
-  /** Null when the ground block renders nothing (barrier, structure void, ...). */
-  ground: CellStyle | null;
-  groundLight: number;
-}
-
-function underlayOf(u: LodUnderlay, pal: PaletteMapping, res: MeshResources): Underlay {
-  const ground = cellStyle(u.groundState, u.groundBiome, u.groundY, pal, res);
-  return { deck: u.deckBottom, ground: ground.empty ? null : ground, groundLight: u.groundLight };
-}
-
-/**
- * Attaches underlay record `u` to field cell `at`. A deck that renders nothing (barrier, structure void, ...)
- * must not hide the real ground beneath it: the visible ground then becomes the cell's ordinary surface.
- */
-function applyUnderlay(
-  u: LodUnderlay, at: number, styles: CellStyle[], lights: Uint8Array, under: (Underlay | undefined)[],
-  pal: PaletteMapping, res: MeshResources,
-): void {
-  const ul = underlayOf(u, pal, res);
-  if (!styles[at]!.empty) under[at] = ul;
-  else if (ul.ground) {
-    styles[at] = ul.ground;
-    lights[at] = u.groundLight;
-  }
-}
-
-/**
- * Largest merged far-field region (blocks per side): one superchunk footprint. The packed tile (s, t) of a quad
- * spans at most 127.9 blocks, and aligned 64-block regions never straddle a superchunk.
- */
-export const MERGE_BLOCKS = 64;
 
 /** Packed vertex y covers `[yBase - 2048, yBase + 2048)` blocks (`Y_BIAS` in vertex.ts). */
 const VERTEX_Y_HALF = 2048;
@@ -296,7 +85,6 @@ function meshCells(
   let maxY = -Infinity;
   const inv = 1 / scale, p = [0, 0, 0];
 
-  const topAoCurve = [255, 222, 196, 176];
   const cornerAo = [255, 255, 255, 255];
   const rect = (
     dir: number,
@@ -394,88 +182,11 @@ function meshCells(
     }
     if (!done && cur < b) emit(cur, b);
   };
-  const computeTopAo = (gx: number, gz: number, top: number): readonly number[] | undefined => {
-    if (lod > 3) return undefined;
-    const higher = (x: number, z: number): number => {
-      if (x < 0 || x >= w || z < 0 || z >= w) return 0;
-      const j = z * w + x;
-      const nb = styles[j]!;
-      if (nb.empty) return 0;
-      const u = under[j];
-      const h = u ? (u.ground ? u.ground.top : -Infinity) : nb.top;
-      return h > top + 0.5 ? 1 : 0;
-    };
-    // Corner order for dir=1 (UP, tangents x,z): 0=(x0,z0) 1=(x1,z0) 2=(x1,z1) 3=(x0,z1)
-    const xm = higher(gx - 1, gz), xp = higher(gx + 1, gz), zm = higher(gx, gz - 1), zp = higher(gx, gz + 1);
-    cornerAo[0] = topAoCurve[xm + zm + (xm && zm ? 1 : higher(gx - 1, gz - 1))]!;
-    cornerAo[1] = topAoCurve[xp + zm + (xp && zm ? 1 : higher(gx + 1, gz - 1))]!;
-    cornerAo[2] = topAoCurve[xp + zp + (xp && zp ? 1 : higher(gx + 1, gz + 1))]!;
-    cornerAo[3] = topAoCurve[xm + zp + (xm && zp ? 1 : higher(gx - 1, gz + 1))]!;
-    return cornerAo;
-  };
 
-  // ---------------------------------------------------------------- flat regions (watertight merge)
-  // Packed corner AO of every grounded top; UNSHADED (all four corners 255) tops are the only ones that may merge.
-  const UNSHADED = 0xffffffff;
-  const topAo = new Uint32Array(w * w).fill(UNSHADED);
-  if (lod <= 3) {
-    for (let gz = 0; gz < w; gz++) {
-      for (let gx = 0; gx < w; gx++) {
-        const i = gz * w + gx;
-        if (styles[i]!.empty || under[i]) continue;
-        const ao = computeTopAo(gx, gz, styles[i]!.top)!;
-        topAo[i] = (ao[0]! | (ao[1]! << 8) | (ao[2]! << 16) | (ao[3]! << 24)) >>> 0;
-      }
-    }
-  }
-  /** Same surface: two grounded cells that draw identical tops and identical walls. */
-  const sameSurface = (i: number, j: number): boolean => {
-    const a = styles[i]!, b = styles[j]!;
-    return lights[i] === lights[j] && a.top === b.top && a.topLayer === b.topLayer && a.topRgb === b.topRgb &&
-      a.topAffine === b.topAffine && a.flags === b.flags && a.emission === b.emission && a.sideLayer === b.sideLayer &&
-      a.sideTint === b.sideTint && a.sideAffine === b.sideAffine && a.sideRgb === b.sideRgb;
-  };
-  /**
-   * `regionLevel[cell]` = L > 0 when the cell belongs to a flat region: an aligned 2^L × 2^L block (quadtree inside
-   * each superchunk footprint, at most `MERGE_BLOCKS` per side) whose cells all show the same unshaded surface.
-   * A region draws as ONE surface instead of one quad per cell. Unlike a plain greedy merge it stays watertight:
-   * a region edge is a single segment only where everything across it shares that exact segment (a region of
-   * the same level, or the tile border and its skirt); elsewhere the edge keeps a vertex at every cell corner, so
-   * no long edge ever runs past a neighbour's vertices (no T-junctions, hence no see-through pixels).
-   */
-  const regionLevel = new Uint8Array(w * w);
+  const topAo = groundedTopAo(w, lod, styles, under, cornerAo);
   const maxCells = Math.min(w, Math.floor(MERGE_BLOCKS / step));
-  const maxLevel = mergeFlat && maxCells >= 2 && (maxCells & (maxCells - 1)) === 0 && w % maxCells === 0 ? Math.log2(maxCells) : 0;
-  if (maxLevel > 0) {
-    let prev = new Uint8Array(w * w);
-    for (let i = 0; i < w * w; i++) prev[i] = !styles[i]!.empty && !under[i] && topAo[i] === UNSHADED ? 1 : 0;
-    const flat: Uint8Array[] = [prev];
-    for (let k = 1; k <= maxLevel; k++) {
-      const half = 1 << (k - 1), n = w >> k, pn = w >> (k - 1);
-      const cur = new Uint8Array(n * n);
-      for (let bz = 0; bz < n; bz++) {
-        for (let bx = 0; bx < n; bx++) {
-          const c = bz * 2 * pn + bx * 2;
-          if (!(prev[c]! & prev[c + 1]! & prev[c + pn]! & prev[c + pn + 1]!)) continue;
-          const o = (bz << k) * w + (bx << k);
-          if (sameSurface(o, o + half) && sameSurface(o, o + half * w) && sameSurface(o, o + half * w + half)) cur[bz * n + bx] = 1;
-        }
-      }
-      flat.push(prev = cur);
-    }
-    // Largest blocks first: a cell belongs to the biggest flat block around it.
-    for (let k = maxLevel; k >= 1; k--) {
-      const n = w >> k, size = 1 << k, f = flat[k]!;
-      for (let bz = 0; bz < n; bz++) {
-        for (let bx = 0; bx < n; bx++) {
-          if (!f[bz * n + bx]) continue;
-          const o = (bz << k) * w + (bx << k);
-          if (regionLevel[o]) continue;
-          for (let r = 0; r < size; r++) regionLevel.fill(k, o + r * w, o + r * w + size);
-        }
-      }
-    }
-  }
+  const regionLevel = flatRegions(w, maxCells, mergeFlat, styles, lights, under, topAo);
+
   /** Boundary of the region being drawn, in drawing order (x, z pairs, closed). */
   const ring = new Float64Array((4 * Math.max(1, maxCells) + 1) * 2);
   /** Draws the flat region of `n × n` cells whose first cell is (gx, gz): its top and its four sides. */

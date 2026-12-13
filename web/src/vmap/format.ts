@@ -2,15 +2,15 @@
 import { Decompress } from 'fzstd';
 import { ByteReader, VmapError, crc32 } from './codec';
 
-export const MAGIC = 0x50414d56; // "VMAP" little-endian
+const MAGIC = 0x50414d56; // "VMAP" little-endian
 export const HEADER_SIZE = 128;
-export const SLOT_SIZE = 64;
-export const ENTRY_SIZE = 40;
+const SLOT_SIZE = 64;
+const ENTRY_SIZE = 40;
 export const MAX_BLOCK = 64 * 1024 * 1024;
-export const MAX_ENTRIES = 1_000_000;
+const MAX_ENTRIES = 1_000_000;
 export const LOD_LEVELS = 5;
 
-export type DimensionId = 0 | 1 | 2;
+type DimensionId = 0 | 1 | 2;
 
 export interface VmapHeader {
   slot: 0 | 1;
@@ -371,10 +371,10 @@ export interface LodGrid {
 }
 
 /** ASCII `U`: start of the optional LOD1..4 sparse underlay trailer. */
-export const UNDERLAY_MAGIC = 0x55;
+const UNDERLAY_MAGIC = 0x55;
 
-export const HEIGHT_MIN = -524288;
-export const HEIGHT_MAX = 524287;
+const HEIGHT_MIN = -524288;
+const HEIGHT_MAX = 524287;
 
 export function decodeLodGrid(raw: Uint8Array, lod: number, stateCount: number, biomeCount: number): LodGrid {
   if (!Number.isInteger(lod) || lod < 1 || lod > 4) throw new VmapError('LOD grid level must be 1..4');

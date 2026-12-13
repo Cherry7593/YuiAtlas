@@ -28,9 +28,6 @@ export const FLAG_TILE = 8;
 export const FLAG_WATER = 16;
 export const FLAG_EMISSIVE = 32;
 export const FLAG_OPAQUE = 64;
-export const FLAG_NO_SHADE = 128;
-/** Shade direction code meaning "no directional shading" (fits bits 0-2). */
-export const SHADE_NONE = 7;
 
 const XZ_BIAS = 32;
 const Y_BIAS = 2048;
@@ -42,7 +39,7 @@ const Y_MAX = (1 << 20) - 1;
 
 const clampInt = (v: number, max: number) => (v < 0 ? 0 : v > max ? max : v);
 
-export interface DecodedVertex {
+interface DecodedVertex {
   x: number; y: number; z: number;
   /** Direct sprite uv (non-tiled vertices) or rebased tangent (s, t) when the TILE flag is set. */
   u: number; v: number;

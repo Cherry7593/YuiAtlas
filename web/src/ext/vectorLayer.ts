@@ -20,16 +20,12 @@
  *
  * Markers of a few vertices take the same path and come out vertex for vertex as before.
  */
-import type { Vec3 } from '../render/math';
+import { smoothstep, type Vec3 } from '../render/math';
 import { PATH_LEVELS, PATH_SEGMENT_EDGES, pathIndexOf, type PathIndex, type VectorMarker } from './markerSets';
+import { LIMIT, clipView, projectPolygon, projectPolyline, type Clip, type ClipView, type Pt } from './vectorProjection';
 
-/** Clip-space position of a world point; must be an affine map of the point (a view-projection), or null. */
-export type Clip = (p: Vec3) => readonly [number, number, number, number] | null;
-type C4 = readonly [number, number, number, number];
-export type Pt = [number, number];
+export { clipView, projectPolygon, projectPolyline, type Clip, type Pt } from './vectorProjection';
 
-/** Keeps canvas coordinates sane for points just in front of the near plane. */
-const LIMIT = 1e6;
 /** Screen error (CSS px) allowed for skipping vertices of a far segment, and for dropping crowded ones. */
 export const STRIDE_TOLERANCE_PX = 0.5;
 export const CROWD_TOLERANCE_PX = 0.5;
@@ -54,90 +50,6 @@ export interface VectorContext {
   fill(): void;
 }
 
-function screen(c: C4, w: number, h: number): Pt {
-  const x = (c[0] / c[3] + 1) * w / 2, y = (1 - c[1] / c[3]) * h / 2;
-  return [Math.max(-LIMIT, Math.min(LIMIT, x)), Math.max(-LIMIT, Math.min(LIMIT, y))];
-}
-
-/** Signed distance to the near clip plane; ≥ 0 means in front (OpenGL/WebGL: -w ≤ z). */
-const near = (c: C4) => c[2] + c[3];
-const front = (c: C4) => near(c) >= 0 && c[3] > 0;
-
-function cut(a: C4, b: C4): C4 {
-  const t = near(a) / (near(a) - near(b));
-  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t];
-}
-
-/** Visible screen runs (CSS px) of a world polyline; empty when entirely behind the camera. */
-export function projectPolyline(points: readonly Vec3[], clip: Clip, w: number, h: number, closed = false): Pt[][] {
-  const cs: (C4 | null)[] = points.map(clip);
-  if (closed && cs.length > 2) cs.push(cs[0]!);
-  const runs: Pt[][] = [];
-  let run: Pt[] | null = null;
-  for (let i = 0; i + 1 < cs.length; i++) {
-    const a = cs[i], b = cs[i + 1];
-    if (!a || !b) { run = null; continue; }
-    const av = front(a), bv = front(b);
-    if (!av && !bv) { run = null; continue; }
-    if (!run || !av) { run = [screen(av ? a : cut(a, b), w, h)]; runs.push(run); }
-    run.push(screen(bv ? b : cut(a, b), w, h));
-    if (!bv) run = null;
-  }
-  return runs;
-}
-
-/** Screen polygon (CSS px) of a world polygon clipped to the near plane (Sutherland–Hodgman); null when fully behind. */
-export function projectPolygon(points: readonly Vec3[], clip: Clip, w: number, h: number): Pt[] | null {
-  const cs = points.map(clip);
-  if (cs.some(c => !c)) return null;
-  const out: Pt[] = [];
-  for (let i = 0; i < cs.length; i++) {
-    const a = cs[i]!, b = cs[(i + 1) % cs.length]!;
-    const av = front(a), bv = front(b);
-    if (av) out.push(screen(a, w, h));
-    if (av !== bv) out.push(screen(cut(a, b), w, h));
-  }
-  return out.length >= 3 ? out : null;
-}
-
-/**
- * The view-projection behind a `Clip`, read out once: `clip(p) = m[0..3] + m[4..7]·dx + m[8..11]·dy + m[12..15]·dz`
- * with `d = p - origin`. `gain` bounds how many CSS px a point moves per block of world displacement, times its
- * clip w (a displacement δ at depth w moves the point at most `δ · gain / w` px while it is on screen).
- */
-export interface ClipView {
-  ox: number; oy: number; oz: number;
-  m: Float64Array;
-  w: number; h: number;
-  gain: number;
-}
-
-/**
- * Reads the affine map out of `clip` around `origin` (pass the camera eye: the map is then exact where it
- * matters). Null when `clip` has no frame yet, or does not behave like a view-projection (callers fall back to
- * calling it per vertex).
- */
-export function clipView(clip: Clip, w: number, h: number, origin: Vec3): ClipView | null {
-  const [ox, oy, oz] = origin;
-  const c0 = clip([ox, oy, oz]), cx = clip([ox + 1, oy, oz]), cy = clip([ox, oy + 1, oz]), cz = clip([ox, oy, oz + 1]);
-  if (!c0 || !cx || !cy || !cz) return null;
-  const m = new Float64Array(16);
-  for (let i = 0; i < 4; i++) {
-    m[i] = c0[i]!; m[4 + i] = cx[i]! - c0[i]!; m[8 + i] = cy[i]! - c0[i]!; m[12 + i] = cz[i]! - c0[i]!;
-  }
-  if (!m.every(Number.isFinite)) return null;
-  // One probe off the axes: a clip that is not affine would give wrong pictures silently.
-  const probe = clip([ox + 3, oy - 2, oz + 5]);
-  if (!probe) return null;
-  for (let i = 0; i < 4; i++) {
-    const want = m[i]! + 3 * m[4 + i]! - 2 * m[8 + i]! + 5 * m[12 + i]!;
-    if (!(Math.abs(want - probe[i]!) <= 1e-6 * (1 + Math.abs(want) + Math.abs(probe[i]!)))) return null;
-  }
-  const row = (i: number) => Math.hypot(m[4 + i]!, m[8 + i]!, m[12 + i]!);
-  // d(screen x) = (w/2)/cw · (d cx − (cx/cw) · d cw), with |cx/cw| ≤ ~1 on screen: both terms bounded by the row norms.
-  const gain = Math.hypot(w / 2 * (row(0) + 1.25 * row(3)), h / 2 * (row(1) + 1.25 * row(3)));
-  return { ox, oy, oz, m, w, h, gain };
-}
 
 /** Clip coordinates of the last transformed point (scratch: the draw loops allocate nothing per vertex). */
 let CX = 0, CY = 0, CZ = 0, CW = 0;
@@ -191,14 +103,14 @@ export function mayShow(v: ClipView, x: number, y: number, z: number): boolean {
 
 // ---- path sink: near clipping, crowding filter and canvas calls, shared by every path of a repaint.
 
-let sink: VectorContext, sinkW = 0, sinkH = 0;
+let sink: VectorContext | undefined, sinkW = 0, sinkH = 0;
 /** A run is open; last drawn point; a skipped point waiting to become the run's end. */
 let runOpen = false, lastX = 0, lastY = 0, held = false, heldX = 0, heldY = 0, drew = false;
 /** Previous vertex in clip space. */
 let PX = 0, PY = 0, PZ = 0, PW = 0, havePrev = false;
 
 function endRun(): void {
-  if (runOpen && held) { sink.lineTo(heldX, heldY); drew = true; }
+  if (runOpen && held) { sink!.lineTo(heldX, heldY); drew = true; }
   runOpen = false; held = false;
 }
 function sx(x: number, w: number): number {
@@ -211,13 +123,13 @@ function sy(y: number, w: number): number {
 }
 function startRun(x: number, y: number): void {
   endRun();
-  sink.moveTo(x, y);
+  sink!.moveTo(x, y);
   runOpen = true; lastX = x; lastY = y;
 }
 function addPoint(x: number, y: number): void {
   const dx = x - lastX, dy = y - lastY;
   if (dx * dx + dy * dy < CROWD_TOLERANCE_PX * CROWD_TOLERANCE_PX) { held = true; heldX = x; heldY = y; return; }
-  sink.lineTo(x, y);
+  sink!.lineTo(x, y);
   lastX = x; lastY = y; held = false; drew = true;
 }
 /** Edge from the previous vertex to the one in `C*`, cut at the near plane; then the current vertex becomes the previous. */
@@ -366,7 +278,7 @@ function wallPath(v: ClipView, idx: PathIndex, minY: number, maxY: number): bool
     const x0 = av ? sx(lx, lw) : sx(ix, iw), y0 = av ? sy(ly, lw) : sy(iy, iw);
     const x1 = bv ? sx(CX, CW) : sx(ix, iw), y1 = bv ? sy(CY, CW) : sy(iy, iw);
     if ((x0 - ax) ** 2 + (y0 - ay) ** 2 < tol && (x1 - bx) ** 2 + (y1 - by) ** 2 < tol) continue;
-    sink.moveTo(x0, y0); sink.lineTo(x1, y1);
+    sink!.moveTo(x0, y0); sink!.lineTo(x1, y1);
     ax = x0; ay = y0; bx = x1; by = y1; any = true;
   }
   return any;
@@ -397,11 +309,7 @@ export const SHAPE_FILL_FADE_END = 2000;
 export function shapeFillAlpha(rawAlpha: number, altitude: number | null): number {
   if (!(rawAlpha > 0)) return 0;
   const capped = Math.min(rawAlpha, SHAPE_FILL_MAX_ALPHA);
-  if (altitude === null) return capped;
-  if (altitude <= SHAPE_FILL_FADE_START) return 0;
-  if (altitude >= SHAPE_FILL_FADE_END) return capped;
-  const t = (altitude - SHAPE_FILL_FADE_START) / (SHAPE_FILL_FADE_END - SHAPE_FILL_FADE_START);
-  return capped * t * t * (3 - 2 * t);
+  return altitude === null ? capped : capped * smoothstep(SHAPE_FILL_FADE_START, SHAPE_FILL_FADE_END, altitude);
 }
 
 function polygon(ctx: VectorContext, poly: Pt[], fill: string, fillAlpha: number, line: string, lineWidth: number): void {
@@ -464,15 +372,20 @@ function drawFast(ctx: VectorContext, m: VectorMarker, v: ClipView, eye?: Vec3):
  * the read-out of the view-projection; without it the first marker's position does.
  */
 export function drawVectors(ctx: VectorContext, markers: readonly VectorMarker[], clip: Clip, w: number, h: number, dpr: number,
-  eye?: Vec3): number {
+  eye?: Vec3, projection?: ClipView | null): number {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   ctx.lineJoin = 'round'; ctx.lineCap = 'round';
   let drawn = 0;
   const first = markers[0];
-  const view = first ? clipView(clip, w, h, eye ?? [first.box[0]!, first.box[1]!, first.box[2]!]) : null;
+  const view = projection !== undefined ? projection
+    : first ? clipView(clip, w, h, eye ?? [first.box[0]!, first.box[1]!, first.box[2]!]) : null;
   sink = ctx; sinkW = w; sinkH = h;
-  for (const m of markers) if (view ? drawFast(ctx, m, view, eye) : drawSlow(ctx, m, clip, w, h, eye)) drawn++;
-  ctx.globalAlpha = 1;
-  return drawn;
+  try {
+    for (const m of markers) if (view ? drawFast(ctx, m, view, eye) : drawSlow(ctx, m, clip, w, h, eye)) drawn++;
+    return drawn;
+  } finally {
+    sink = undefined;
+    ctx.globalAlpha = 1;
+  }
 }

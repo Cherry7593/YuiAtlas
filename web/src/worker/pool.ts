@@ -7,7 +7,7 @@
  */
 import type { CompiledResources } from '../resources/baked';
 import type { MeshResult } from '../mesh/vertex';
-import { CancelledError } from '../net/vmapClient';
+import { CancelledError } from '../net/vmapProtocol';
 import { MeshHandler, type WorkerRequest, type WorkerResponse } from './handler';
 
 /** Jobs posted to one worker at a time: one running, one ready in its mailbox. */
@@ -87,12 +87,13 @@ class WorkerEndpoint implements Endpoint {
   }
 
   terminate(): void {
+    this.worker.onmessage = this.worker.onmessageerror = this.worker.onerror = null;
     this.worker.terminate();
   }
 }
 
 /** Synchronous endpoint (responses delivered on a microtask to keep async semantics). */
-export class InlineEndpoint implements Endpoint {
+class InlineEndpoint implements Endpoint {
   busy = 0;
   onmessage: ((r: WorkerResponse) => void) | null = null;
   onfail: ((e: Error) => void) | null = null;
@@ -106,7 +107,7 @@ export class InlineEndpoint implements Endpoint {
   terminate(): void {}
 }
 
-export type WorkerFactory = () => Worker;
+type WorkerFactory = () => Worker;
 
 /** ¾ of the logical cores (2..8), additionally capped on low-RAM devices (<= 6 GB) to avoid memory pressure. */
 export function defaultWorkerCount(): number {
@@ -130,8 +131,6 @@ export class MeshWorkerPool {
   private nextJob = 1;
   private readonly palettes = new Map<string, { blockStates: string[]; biomes: string[] }>();
   private resources: CompiledResources | null = null;
-  /** Rolling mean job time (ms) for the HUD. */
-  meanMs = 0;
 
   constructor(factory: WorkerFactory | null, count = defaultWorkerCount()) {
     for (let i = 0; i < count; i++) {
@@ -222,6 +221,7 @@ export class MeshWorkerPool {
   }
 
   setResources(res: CompiledResources): void {
+    if (this.disposed) return;
     this.resources = res;
     this.broadcast({ type: 'init', resources: res });
   }
@@ -231,6 +231,7 @@ export class MeshWorkerPool {
   }
 
   setPalette(key: string, blockStates: string[], biomes: string[]): void {
+    if (this.disposed) return;
     this.pendingDrops.delete(key);
     this.palettes.set(key, { blockStates, biomes });
     this.broadcast({ type: 'palette', key, blockStates, biomes });
@@ -349,22 +350,24 @@ export class MeshWorkerPool {
     if (!p) return;
     this.pending.delete(r.job);
     ep.busy = Math.max(0, ep.busy - 1);
-    if (r.type === 'mesh') {
-      this.meanMs = this.meanMs ? this.meanMs * 0.9 + r.ms * 0.1 : r.ms;
-      p.resolve(r.result);
-    } else p.reject(new MeshJobError(r.message, r.data === true));
+    if (r.type === 'mesh') p.resolve(r.result);
+    else p.reject(new MeshJobError(r.message, r.data === true));
     this.flush();
   }
 
   private disposed = false;
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    this.resources = null;
+    this.palettes.clear();
     for (const ep of this.endpoints) {
       ep.onmessage = null;
       ep.onfail = null;
-      ep.terminate();
+      try { ep.terminate(); } catch { /* still drain all other endpoints and promises */ }
     }
+    this.endpoints.length = 0;
     for (const p of this.pending.values()) p.reject(new Error('pool disposed'));
     this.pending.clear();
     for (const w of this.waiting.splice(0)) {

@@ -13,7 +13,7 @@ export interface PendingUpdate {
   paletteEtag?: string;
 }
 
-export type UpdatePlan =
+type UpdatePlan =
   | { kind: 'shards'; etag: string; shards: ShardMeta[]; paletteEtag?: string }
   | { kind: 'coords'; etag: string; coords: [number, number][]; tags: Set<string> }
   | { kind: 'reset'; etag: string; tags: Set<string> };

@@ -19,7 +19,7 @@ export interface Place {
 }
 
 /** Stable per-player colour so the avatar block, pin and list row agree across reconnects. */
-export function avatarColor(id: string): string {
+function avatarColor(id: string): string {
   let h = 2166136261;
   for (let i = 0; i < id.length; i++) { h ^= id.charCodeAt(i); h = Math.imul(h, 16777619); }
   return `hsl(${(h >>> 0) % 360} 46% 40%)`;
@@ -27,7 +27,7 @@ export function avatarColor(id: string): string {
 
 const finite = (x: number, y: number, z: number) => Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z);
 /** Default `listed`: one shared array, so leaving it out does not look like new markers on every call. */
-export const NO_LISTED: readonly Marker[] = Object.freeze([]);
+const NO_LISTED: readonly Marker[] = Object.freeze([]);
 
 export class PlaceIndex {
   readonly groups: Record<PlaceKind, Place[]> = { player: [], marker: [] };

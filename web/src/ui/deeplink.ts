@@ -3,7 +3,7 @@
  * The legacy hash form `#world=…&x=…` is still accepted when the query carries no world.
  */
 
-export interface DeepLink {
+interface DeepLink {
   world: string | null;
   x: number | null;
   y: number | null;

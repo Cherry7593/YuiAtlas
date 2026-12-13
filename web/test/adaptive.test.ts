@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   detectInitialQuality, GUARD_RECOVER_MS, GUARD_SCALE_FLOOR, GUARD_SCALE_STEP1, GUARD_WARMUP_MS,
-  IdleThrottle, MotionResolution, PerformanceGuard, type DeviceEnv,
+  FramePacer, IdleThrottle, MotionResolution, PerformanceGuard, type DeviceEnv,
 } from '../src/render/adaptive';
 
 const desktop = (over: Partial<DeviceEnv> = {}): DeviceEnv => ({
@@ -114,6 +114,16 @@ describe('IdleThrottle', () => {
     expect(count(false, false, false, false)).toBe(0);
   });
 
+  it('counts actual draws across multiple ring wraps and decays to zero at rest', () => {
+    const idle = new IdleThrottle();
+    for (let tick = 0; tick < 2400; tick++) {
+      const now = tick * 1000 / 240;
+      const fps = idle.drawFps(now, idle.shouldDraw(now, true, false, false, true));
+      if (tick % 240 === 0 && tick > 0) expect(fps).toBe(120);
+    }
+    expect(idle.drawFps(11_000, false)).toBe(0);
+  });
+
   it('draws every other tick at 240 Hz', () => {
     const idle = new IdleThrottle();
     for (let i = 0; i < 240; i++) {
@@ -148,8 +158,45 @@ describe('IdleThrottle', () => {
   });
 });
 
+it('reprojects only on drawn motion or resize and never counts a collapsed viewport as drawn', () => {
+  const pacer = new FramePacer();
+  const frame = { drawable: true, motion: true, resized: false, alpha: 1, loading: false, animated: false, focused: true, powerSave: false };
+  const check = (now: number, drew: boolean, projected: boolean) => {
+    expect(pacer.shouldDraw(now, frame)).toBe(drew);
+    expect(pacer.projectionChanged).toBe(projected);
+  };
+  check(0, true, true);
+  check(4, false, false);
+  check(9, true, true);
+  frame.motion = false;
+  check(149, true, false); // restore sharpness without moving pins
+  check(160, false, false);
+  frame.loading = true;
+  check(200, true, false);
+  frame.loading = false;
+  frame.resized = true;
+  check(210, true, true);
+  frame.resized = false;
+  frame.drawable = false;
+  check(300, false, false);
+  frame.drawable = true;
+  check(301, true, true); // same size as before the collapse
+  check(330, false, false);
+  frame.alpha = 0;
+  frame.animated = true;
+  check(600, false, false);
+  frame.motion = true;
+  check(601, true, true);
+  expect(pacer.resolution.scale(1)).toBe(1);
+});
+
 it('avoids live backdrop compositing over the map at every quality', () => {
-  expect(readFileSync(new URL('../src/ui/hud.css', import.meta.url), 'utf8')).not.toMatch(/backdrop-filter/i);
+  const src = new URL('../src/', import.meta.url);
+  for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' })) {
+    if (/\.(css|ts)$/.test(file) && !file.endsWith('.test.ts')) {
+      expect(readFileSync(new URL(file, src), 'utf8'), file).not.toMatch(/backdrop-filter|backdropFilter/i);
+    }
+  }
 });
 
 describe('MotionResolution', () => {

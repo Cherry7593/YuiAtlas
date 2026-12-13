@@ -19,10 +19,9 @@ export class LayerStore {
   constructor(private readonly base: string) {}
 
   /** Switch worlds: server sets of the old world are dropped until the new ones arrive. */
-  setWorld(world: string | null): boolean {
-    if (world === this.world) return false;
+  setWorld(world: string | null): void {
+    if (world === this.world) return;
     this.world = world; this.server = []; this.changed();
-    return true;
   }
 
   /** Apply a `/marker-sets` response; ignored when it belongs to another world. */

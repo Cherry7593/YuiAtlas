@@ -37,7 +37,7 @@ export type WorkerRequest =
     };
 
 export type WorkerResponse =
-  | { type: 'mesh'; job: number; result: MeshResult; ms: number }
+  | { type: 'mesh'; job: number; result: MeshResult }
   /** `data`: the job's own bytes were refused (CRC, Zstd, format), not the worker state (resources, palette). */
   | { type: 'error'; job: number; message: string; data?: boolean };
 
@@ -60,7 +60,6 @@ export class MeshHandler {
         return null;
       case 'macro':
       case 'mesh': {
-        const t0 = now();
         let decoding = false;
         try {
           if (!this.res) throw new Error('resources not initialised');
@@ -85,15 +84,12 @@ export class MeshHandler {
               ? meshLod0(msg.scX, msg.scZ, decodeLod0(raw, p.blockStates.length, p.biomes.length), p.mapped, this.res, opts)
               : meshLodGrid(msg.scX, msg.scZ, decodeLodGrid(raw, msg.lod, p.blockStates.length, p.biomes.length), p.mapped, this.res, opts);
           }
-          return { response: { type: 'mesh', job: msg.job, result, ms: now() - t0 }, transfer: transferables(result) };
+          return { response: { type: 'mesh', job: msg.job, result }, transfer: transferables(result) };
         } catch (e) {
-          return { response: { type: 'error', job: msg.job, message: (e as Error).message ?? String(e), data: decoding }, transfer: [] };
+          const message = e && typeof e === 'object' && 'message' in e && typeof e.message === 'string' ? e.message : String(e);
+          return { response: { type: 'error', job: msg.job, message, data: decoding }, transfer: [] };
         }
       }
     }
   }
-}
-
-function now(): number {
-  return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }

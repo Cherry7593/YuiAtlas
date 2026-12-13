@@ -1,8 +1,7 @@
 import type { Marker, Player } from '../net/api';
 import type { Vec3 } from '../render/math';
-import { avatarColor, PlaceIndex, type Place, type PlaceKind as Kind } from './placeIndex';
+import { PlaceIndex, type Place, type PlaceKind as Kind } from './placeIndex';
 
-export { avatarColor };
 type Pin = { el: HTMLSpanElement; name: HTMLSpanElement; dir: HTMLElement | null };
 const PAGE = 50, MAX_PINS = 120, DEG = Math.PI / 180;
 const EMPTY: Record<Kind, string> = { player: '当前暂无在线玩家', marker: '当前世界还没有地标' };
@@ -16,7 +15,7 @@ function setText(node: Element, text: string): void { if (node.textContent !== t
 function initial(name: string): string { return (Array.from(name.trim())[0] ?? '?').toUpperCase(); }
 
 /** Screen rotation (deg, clockwise from up) of a Minecraft facing, relative to the camera heading. */
-export function headingOnScreen(playerYawDeg: number, cameraYaw: number): number {
+function headingOnScreen(playerYawDeg: number, cameraYaw: number): number {
   const deg = (Math.PI - cameraYaw + playerYawDeg * DEG) / DEG;
   return Math.round(((deg % 360) + 360) % 360);
 }
@@ -42,6 +41,7 @@ export class Places {
   private markers = document.getElementById('markers-tab')!;
   private search = document.getElementById('places-search') as HTMLInputElement;
   private pins = new Map<string, Pin>();
+  private readonly point: Vec3 = [0, 0, 0];
   private candidates: Place[] = [];
   get needsProjection(): boolean { return this.dirty; }
 
@@ -53,17 +53,28 @@ export class Places {
   private showPlayers = document.getElementById('show-players') as HTMLInputElement;
   private showMarkers = document.getElementById('show-markers') as HTMLInputElement;
 
-  constructor(private go: (p: Vec3) => void) {
+  constructor(private go: (p: Vec3) => void, signal?: AbortSignal) {
     this.more.onclick = () => { this.limit += PAGE; this.renderList(); };
     this.players.onclick = () => this.select('player'); this.markers.onclick = () => this.select('marker');
     this.showPlayers.onchange = this.showMarkers.onchange = () => { this.dirty = true; };
     this.search.addEventListener('input', () => {
       this.query = this.search.value.trim().toLocaleLowerCase(); this.limit = PAGE; this.list.scrollTop = 0; this.renderList();
-    });
+    }, { signal });
     this.search.addEventListener('keydown', e => {
       // Enter jumps to the first match, the fastest path from "type a name" to "look at it".
       if (e.key === 'Enter') { const first = this.filtered()[0]; if (first) { e.preventDefault(); this.go(first.point); } }
-    });
+    }, { signal });
+  }
+
+  dispose(): void {
+    this.players.onclick = this.markers.onclick = this.more.onclick = null;
+    this.showPlayers.onchange = this.showMarkers.onchange = null;
+    for (const node of [this.list, this.layer]) {
+      for (const img of node.querySelectorAll('img')) img.onload = img.onerror = null;
+      node.replaceChildren();
+    }
+    this.pins.clear();
+    this.rows.clear();
   }
 
   private get open(): boolean { return this.panel.dataset.open !== 'false'; }
@@ -174,7 +185,9 @@ export class Places {
       for (const [key, pin] of this.pins) if (!keys.has(key)) { pin.el.remove(); this.pins.delete(key); }
     }
     for (const p of this.candidates) {
-      const pos = project([p.point[0], p.point[1] + (p.kind === 'player' ? 2.3 : .8), p.point[2]]);
+      const point = this.point;
+      point[0] = p.point[0]; point[1] = p.point[1] + (p.kind === 'player' ? 2.3 : .8); point[2] = p.point[2];
+      const pos = project(point);
       let pin = this.pins.get(p.key);
       if (!pos || !(pos[0] >= 0 && pos[1] >= 0 && pos[0] <= window.innerWidth && pos[1] <= window.innerHeight)) {
         if (pin && !pin.el.hidden) pin.el.hidden = true; continue;

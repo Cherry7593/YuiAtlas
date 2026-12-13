@@ -101,6 +101,15 @@ describe('MeshWorkerPool failure handling', () => {
     pool.dispose();
     await expect(p).rejects.toThrow('pool disposed');
     expect(w.terminated).toBe(true);
+    expect([w.onmessage, w.onerror, w.onmessageerror]).toEqual([null, null, null]);
+    const sent = w.posted.length;
+    pool.dispose();
+    pool.setResources(res);
+    pool.setPalette('p', [], []);
+    pool.dropPalette('p');
+    expect(w.posted).toHaveLength(sent);
+    expect(pool.hasPalette('p')).toBe(false);
+    expect(pool.size).toBe(0);
     w.onerror?.({ message: 'late' });
     await expect(pool.mesh(job())).rejects.toThrow('pool disposed');
   });
@@ -113,7 +122,7 @@ const tagged = (scX: number): MeshJob => ({ ...job(), scX });
 function answer(w: FakeWorker, done: Set<number>): number {
   const m = jobsOf(w).find(j => !done.has(j.job!))!;
   done.add(m.job!);
-  w.onmessage!({ data: { type: 'mesh', job: m.job, result: emptyMesh(0, 0, 0), ms: 1 } });
+  w.onmessage!({ data: { type: 'mesh', job: m.job, result: emptyMesh(0, 0, 0) } });
   return m.scX ?? m.mx!;
 }
 

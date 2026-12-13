@@ -11,8 +11,8 @@ import { clamp, type Vec3 } from '../render/math';
  *
  * All positions are CSS pixels relative to the viewport's top-left corner.
  */
-export type DragAction = 'pan' | 'rotate' | 'look';
-export interface PointerSample {
+type DragAction = 'pan' | 'rotate' | 'look';
+interface PointerSample {
   id: number;
   x: number;
   y: number;
@@ -218,14 +218,15 @@ export class MapInput {
   private boost = false;
   private clickOrigin: [number, number] | null = null;
 
-  constructor(canvas: HTMLCanvasElement, camera: Camera, private setMode: (mode: ViewMode) => void) {
+  constructor(canvas: HTMLCanvasElement, camera: Camera, setMode: (mode: ViewMode) => void, signal: AbortSignal) {
+    const events = { signal };
     const g = this.gestures = new Gestures(camera, () => ({ width: canvas.clientWidth, height: canvas.clientHeight }));
     const local = (e: { clientX: number; clientY: number }) => {
       const r = canvas.getBoundingClientRect();
       return { x: e.clientX - r.left, y: e.clientY - r.top };
     };
     const sample = (e: PointerEvent) => ({ id: e.pointerId, ...local(e), button: e.button, type: e.pointerType, shift: e.shiftKey, ctrl: e.ctrlKey });
-    canvas.addEventListener('contextmenu', e => e.preventDefault());
+    canvas.addEventListener('contextmenu', e => e.preventDefault(), events);
     canvas.addEventListener('pointerdown', e => {
       if (e.button > 2 || document.pointerLockElement === canvas) return;
       if (e.button === 1) e.preventDefault(); // no middle-click autoscroll
@@ -233,12 +234,12 @@ export class MapInput {
       canvas.setPointerCapture(e.pointerId);
       g.down(sample(e));
       this.clickOrigin = e.pointerType === 'mouse' && e.button === 0 && camera.mode === 'fly' ? [e.clientX, e.clientY] : null;
-    });
+    }, events);
     canvas.addEventListener('pointermove', e => {
       if (document.pointerLockElement === canvas) return;
       if (this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) >= 4) this.clickOrigin = null;
       g.move(sample(e));
-    });
+    }, events);
     canvas.addEventListener('pointerup', e => {
       const click = this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) < 4;
       g.up(e.pointerId);
@@ -247,26 +248,26 @@ export class MapInput {
         // Browsers/embedded viewers may refuse locking; drag-to-look stays available.
         try { Promise.resolve(canvas.requestPointerLock()).catch(() => {}); } catch { /* unsupported */ }
       }
-    });
+    }, events);
     const cancel = (e: PointerEvent) => { g.cancel(e.pointerId); this.clickOrigin = null; };
-    canvas.addEventListener('pointercancel', cancel);
-    canvas.addEventListener('lostpointercapture', cancel);
+    canvas.addEventListener('pointercancel', cancel, events);
+    canvas.addEventListener('lostpointercapture', cancel, events);
     canvas.addEventListener('dblclick', e => {
       if (e.button !== 0 || camera.mode === 'fly') return;
       e.preventDefault();
       const p = local(e);
       g.doubleClick(p.x, p.y);
-    });
+    }, events);
     document.addEventListener('mousemove', e => {
       if (document.pointerLockElement === canvas && camera.mode === 'fly') camera.rotate(e.movementX, e.movementY);
-    });
-    document.addEventListener('pointerlockchange', () => this.reset());
+    }, events);
+    document.addEventListener('pointerlockchange', () => this.reset(), events);
     canvas.addEventListener('wheel', e => {
       e.preventDefault();
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
       const p = local(e);
       g.wheel(e.deltaY * unit, p.x, p.y);
-    }, { passive: false });
+    }, { passive: false, signal });
 
     document.addEventListener('keydown', e => {
       // Modifier state comes from the event itself so a Ctrl released outside the page never sticks.
@@ -279,7 +280,7 @@ export class MapInput {
       if (e.code === 'ControlLeft' || e.code === 'ControlRight') return;
       if (!e.ctrlKey) {
         const mode = MODES[e.code];
-        if (mode) { e.preventDefault(); if (!e.repeat) this.setMode(mode); return; }
+        if (mode) { e.preventDefault(); if (!e.repeat) setMode(mode); return; }
         if (ZOOM_IN.has(e.code) || ZOOM_OUT.has(e.code)) {
           e.preventDefault(); camera.zoom(ZOOM_OUT.has(e.code) ? 1.24 : 1 / 1.24, null); return;
         }
@@ -288,45 +289,49 @@ export class MapInput {
       // like stay with the browser. Chromium reserves Ctrl+W outside fullscreen and may still close the tab.
       if (!MOVE.has(e.code)) return;
       e.preventDefault(); this.keys.add(e.code);
-    });
+    }, events);
     window.addEventListener('keyup', e => {
       this.boost = e.ctrlKey;
       this.keys.delete(e.code);
       if (!e.shiftKey) for (const k of SHIFT) this.keys.delete(k);
       if (e.key === 'Meta') this.keys.clear();
-    });
-    canvas.addEventListener('blur', () => { this.keys.clear(); this.boost = false; });
-    window.addEventListener('blur', () => this.reset());
-    document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); });
+    }, events);
+    canvas.addEventListener('blur', () => { this.keys.clear(); this.boost = false; }, events);
+    window.addEventListener('blur', () => this.reset(), events);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); }, events);
 
     for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>('#flight [data-key]'))) {
       button.addEventListener('pointerdown', e => {
         e.preventDefault(); button.setPointerCapture(e.pointerId); this.pad.set(e.pointerId, button.dataset.key!);
-      });
+      }, events);
       const release = (e: PointerEvent) => this.pad.delete(e.pointerId);
-      button.addEventListener('pointerup', release);
-      button.addEventListener('pointercancel', release);
-      button.addEventListener('lostpointercapture', release);
+      button.addEventListener('pointerup', release, events);
+      button.addEventListener('pointercancel', release, events);
+      button.addEventListener('lostpointercapture', release, events);
       button.addEventListener('click', e => {
         // Non-pointer activation (keyboard or assistive technology) moves one step.
         if (e.detail === 0 && camera.mode === 'fly') {
           const key = button.dataset.key!;
           camera.move(key === 'KeyW' ? 4 : key === 'KeyS' ? -4 : 0, key === 'KeyD' ? 4 : key === 'KeyA' ? -4 : 0, key === 'Space' ? 4 : SHIFT.includes(key) ? -4 : 0);
         }
-      });
+      }, events);
     }
   }
 
   reset(): void { this.gestures.reset(); this.keys.clear(); this.pad.clear(); this.boost = false; this.clickOrigin = null; }
 
+  private held(a: string, b: string, c?: string): number {
+    if (this.keys.has(a) || this.keys.has(b) || (c && this.keys.has(c))) return 1;
+    if (this.pad.size) for (const key of this.pad.values()) if (key === a || key === b || key === c) return 1;
+    return 0;
+  }
+
   /** dt is elapsed seconds. Clamp long background-tab intervals before integrating motion. */
   update(dt: number): void {
     if (!this.keys.size && !this.pad.size) return;
-    const padKeys = Array.from(this.pad.values());
-    const held = (...keys: string[]) => Number(keys.some(k => this.keys.has(k) || padKeys.includes(k)));
-    const f = held('KeyW', 'ArrowUp') - held('KeyS', 'ArrowDown');
-    const r = held('KeyD', 'ArrowRight') - held('KeyA', 'ArrowLeft');
-    const u = held('Space', 'KeyE') - held('ShiftLeft', 'ShiftRight', 'KeyQ');
+    const f = this.held('KeyW', 'ArrowUp') - this.held('KeyS', 'ArrowDown');
+    const r = this.held('KeyD', 'ArrowRight') - this.held('KeyA', 'ArrowLeft');
+    const u = this.held('Space', 'KeyE') - this.held('ShiftLeft', 'ShiftRight', 'KeyQ');
     this.gestures.keys(f, r, u, dt, this.boost ? BOOST : 1);
   }
 }

@@ -321,6 +321,23 @@ describe('upload queue byte bound', () => {
     expect(streamPresetFor('fancy', 8).readyBudgetBytes).toBeUndefined(); // the default applies
   });
 
+  it('drops staged uploads in pure 2D but keeps residents and replans on descent', async () => {
+    const s = setup(grid(-24, 23, -24, 23), { uploadsPerFrame: 1 });
+    const camera = orbit(0, 0, 860);
+    s.stream.update(camera, 0);
+    s.client.answer(); await flush(); s.pool.finishAll(); await flush();
+    expect(s.stream.memoryStats.readyBytes).toBeGreaterThan(0);
+    const loaded = s.stream.macroLoaded;
+    expect(loaded).toBeGreaterThan(0);
+    s.stream.setPaused(true);
+    expect(s.stream.memoryStats.readyBytes).toBe(0);
+    expect(s.stream.macroLoaded).toBe(loaded);
+    s.stream.setPaused(false);
+    await settle(s, camera, 100);
+    expect(s.stream.macroLoaded).toBeGreaterThan(loaded);
+    s.stream.dispose();
+  });
+
   it('starts no new fetch while the queued meshes are above the high-water mark', async () => {
     const coords = grid(-48, 47, -48, 47);
     // One upload a frame, macro tiles of 800 bytes, 4,000 bytes of queue: 2,000 for the macro layer.
