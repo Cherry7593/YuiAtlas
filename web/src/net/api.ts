@@ -19,6 +19,7 @@ export interface WorldMeta {
 export interface Meta {
   version: string;
   serverName: string;
+  avatarUrl?: string;
   resourcesHash: string;
   onlinePlayers: number;
   timeMs: number;

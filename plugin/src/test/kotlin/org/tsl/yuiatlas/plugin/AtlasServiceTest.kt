@@ -71,6 +71,7 @@ class AtlasServiceTest {
         val meta = http.exchange("GET", "/api/v1/meta")
         assertEquals(200, meta.statusCode())
         assertTrue(version in meta.text() && serverName in meta.text() && worldId in meta.text(), meta.text())
+        assertEquals("https://example.org/{uuid}", JsonParser.parseString(meta.text()).asJsonObject.get("avatarUrl").asString)
         assertRedacted(meta)
 
         assertEquals(200, http.exchange("GET", "/api/v1/players").statusCode())
@@ -332,6 +333,7 @@ class AtlasServiceTest {
             vanilla = null,
             packs = emptyList(),
             warn = { warnings += it },
+            avatarUrl = "https://example.org/{uuid}",
         )
         rt.start("127.0.0.1", 0, listOf(origin), token, null, true)
         assertTrue(rt.localPort > 0)

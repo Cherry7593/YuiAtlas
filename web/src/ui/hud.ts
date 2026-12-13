@@ -135,6 +135,8 @@ export class Hud {
     if (el.textContent !== text) el.textContent = text;
   }
 
+  setAvatarUrl(template: string): void { this.places.avatarUrl = template; }
+
   live(players: readonly Player[], markers: readonly Marker[], world: string, listed?: readonly Marker[]): void { this.places.live(players, markers, world, listed); }
 
   notice(kind: string, text: string): void {

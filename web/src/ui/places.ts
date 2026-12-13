@@ -21,12 +21,16 @@ export function headingOnScreen(playerYawDeg: number, cameraYaw: number): number
   return Math.round(((deg % 360) + 360) % 360);
 }
 
-function avatar(p: Place): HTMLElement {
-  const a = el('i', 'avatar', initial(p.name)); a.style.background = p.color; return a;
+export function avatarSrc(template: string, uuid: string, name: string): string {
+  const compact = uuid.replaceAll('-', '');
+  const dashed = compact.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+  return template.replaceAll('{uuid}', compact).replaceAll('{uuid-dashed}', dashed).replaceAll('{name}', encodeURIComponent(name));
 }
 
 /** Both the accessible index and the lightweight visual labels use the same current-world snapshot. */
 export class Places {
+  avatarUrl = '';
+  private failedAvatars = new Set<string>();
   private index = new PlaceIndex();
   private tab: Kind = 'player';
   private limit = PAGE;
@@ -86,6 +90,31 @@ export class Places {
     return this.index.filtered(this.tab, this.query);
   }
 
+  // Rows and pins are keyed by player UUID. Set src only when creating the node.
+  private avatar(p: Place): HTMLElement {
+    const a = el('i', 'avatar'); a.style.background = p.color;
+    const fallback = el('span', 'initial', initial(p.name)); a.append(fallback);
+    const key = p.key;
+    if (!this.avatarUrl || this.failedAvatars.has(key)) return a;
+    const img = el('img', 'face');
+    img.loading = 'lazy'; img.decoding = 'async'; img.alt = ''; img.referrerPolicy = 'no-referrer';
+    img.onload = () => { fallback.hidden = true; };
+    img.onerror = () => {
+      this.failedAvatars.add(key);
+      // The other copy may still be waiting for lazy loading.
+      for (const node of [this.rows.get(key), this.pins.get(key)?.el]) {
+        const face = node?.querySelector('img');
+        if (!face) continue;
+        face.onload = face.onerror = null;
+        face.removeAttribute('src'); face.remove();
+        node!.querySelector<HTMLElement>('.initial')!.hidden = false;
+      }
+    };
+    img.src = avatarSrc(this.avatarUrl, key.slice('player:'.length), p.name);
+    a.append(img);
+    return a;
+  }
+
   // Keyed rows preserve keyboard focus and scroll position during player position updates.
   renderList(): void {
     const places = this.filtered();
@@ -97,12 +126,12 @@ export class Places {
       if (!row) {
         row = el('button', `place-row ${p.kind}`);
         const text = el('span', 'name'); text.append(el('span', 'label'), el('small', 'xyz'));
-        row.append(p.kind === 'player' ? avatar(p) : el('i', 'avatar marker', '◆'), text);
+        row.append(p.kind === 'player' ? this.avatar(p) : el('i', 'avatar marker', '◆'), text);
         const key = p.key;
         row.onclick = () => { const place = this.index.get(key); if (place) this.go(place.point); };
         this.rows.set(key, row);
       }
-      if (p.kind === 'player') setText(row.firstElementChild!, initial(p.name));
+      if (p.kind === 'player') setText(row.firstElementChild!.firstElementChild!, initial(p.name));
       const name = row.lastElementChild!;
       setText(name.firstElementChild!, p.name);
       setText(name.lastElementChild!, p.point.map(Math.floor).join(' / '));
@@ -119,7 +148,7 @@ export class Places {
     const node = el('span', `pin ${p.kind}`), name = el('span', 'pin-name');
     let dir: HTMLElement | null = null;
     if (p.kind === 'player') {
-      const a = avatar(p); dir = el('i', 'dir'); a.append(dir); node.append(a);
+      const a = this.avatar(p); dir = el('i', 'dir'); a.append(dir); node.append(a);
     }
     node.append(name); this.layer.append(node);
     const key = p.key;
@@ -146,7 +175,10 @@ export class Places {
       }
       if (!pin) { pin = this.pin(p); this.pins.set(p.key, pin); }
       if (pin.el.hidden) pin.el.hidden = false;
-      setText(pin.name, p.name);
+      if (pin.name.textContent !== p.name) {
+        pin.name.textContent = p.name;
+        if (pin.dir) setText(pin.el.firstElementChild!.firstElementChild!, initial(p.name));
+      }
       if (pin.dir) {
         if (p.yaw === null) { if (!pin.dir.hidden) pin.dir.hidden = true; }
         else {
