@@ -441,6 +441,7 @@ class AtlasHttpServer(
             "frame" -> serveFrame(ex, world)
             "shards" -> serveManifest(ex, world)
             "palette" -> servePalette(ex, world)
+            "overview" -> serveOverview(ex, world)
             "marker-sets" -> serveMarkerSets(ex, world)
             else -> sendError(ex, 404)
         }
@@ -1024,6 +1025,39 @@ class AtlasHttpServer(
         send(ex, v.head(200).set("Content-Type", OCTET), view.paletteFrame)
     }
 
+    /** 2D 俯视瓦片的最长同步等待；超出回 503 + Retry-After，后台继续生成（测试可调） */
+    @Volatile internal var overviewWaitMillis: Long = OVERVIEW_WAIT_MILLIS
+
+    /**
+     * 2D 俯视瓦片 `GET /api/v1/worlds/{world}/overview?level=&x=&z=`（见 [OverviewTiles]）：JPEG/PNG，强 ETag 为所含分片
+     * ETag 与 resourcesHash 的复合摘要，条件请求与 `v=`/`if-match=v` 同其它快照派生路由；没有所含分片回 204。
+     * 生成在 [OverviewService] 的后台线程，本请求（含分片换代重试）合计至多等 [overviewWaitMillis]。未分片世界或未启用 404。
+     */
+    private fun serveOverview(ex: Exchange, world: String) {
+        val store = api.map(world) as? ShardedVmapStore ?: return sendError(ex, 404)
+        val service = api.overview() ?: return sendError(ex, 404)
+        val tile = OverviewTiles.parse(ex.req!!.query) ?: return sendError(ex, 400)
+        // One wait budget for the whole request, even when a shard changes mid-build and the tile is retried.
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(overviewWaitMillis)
+        repeat(SHARD_ATTEMPTS) {
+            val baked = api.baked()
+            val colors = baked.overview ?: return unavailable(ex, 2)
+            val view = store.view()
+            val members = OverviewTiles.members(view, tile)
+            val etag = OverviewTiles.etag(baked.hash, tile, members)
+            val v = validate(ex, listOf(etag), CACHE_REVALIDATE, identity = false) ?: return
+            if (members.isEmpty()) return send(ex, v.head(204), null)
+            val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (left <= 0) return unavailable(ex, 1)
+            when (val r = service.image(world, store, view, tile, etag, OverviewService.Colors(baked.hash, colors), left)) {
+                is OverviewService.Result.Ready -> return send(ex, v.head(200).set("Content-Type", r.image.contentType), r.image.bytes)
+                OverviewService.Result.Busy -> return unavailable(ex, 1)
+                OverviewService.Result.Stale -> {}
+            }
+        }
+        unavailable(ex, 1)
+    }
+
     private fun acceptsGzip(ex: Exchange) = HttpEncoding.acceptsGzip(ex.req!!.header("accept-encoding"))
 
     private fun bytesWeight(b: ByteArray): Long = b.size + 64L
@@ -1290,6 +1324,7 @@ class AtlasHttpServer(
         const val COLD_INDEX_PERMITS = 2
         const val COLD_INDEX_WAIT_MILLIS = 5_000L
         const val GATE_POLL_NANOS = 50_000_000L
+        const val OVERVIEW_WAIT_MILLIS = 1_500L
         const val CACHE_NONE = "no-store"
         const val CACHE_REVALIDATE = "no-cache"
         const val CACHE_IMMUTABLE = "public, max-age=31536000, immutable"

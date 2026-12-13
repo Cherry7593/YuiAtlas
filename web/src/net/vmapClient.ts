@@ -13,6 +13,7 @@ import {
   type VmapEntry, type VmapHeader, type VmapPalette,
 } from '../vmap/format';
 import { MACRO_MAX_BYTES, decodeMacro } from '../vmap/macro';
+import { tileShards, type OverviewMember } from './overview';
 import type { TileCache } from './tileCache';
 
 /** Default concurrent frame requests: HTTP/2 multiplexes them over one connection. */
@@ -35,6 +36,9 @@ export class CancelledError extends Error {
 }
 
 /** One `/macro` response (YMCR v1 bytes, decoded and meshed in a worker). */
+/** One `/overview` answer: the image (null = empty tile) and the version the server served. */
+export interface OverviewTileBody { body: Blob | null; etag: string }
+
 export interface MacroData {
   lod: number;
   span: number;
@@ -117,6 +121,8 @@ export interface VmapClientOptions {
   shardsUrl?: string | null;
   /** Shared palette route of sharded worlds (§5.7.2). Default: `…/palette` next to a `…/map.vmap` URL. */
   paletteUrl?: string | null;
+  /** 2D overview tile route (§5.8). Default: `…/overview` next to a `…/map.vmap` URL; null disables it. */
+  overviewUrl?: string | null;
   /** Dimension id (0 overworld, 1 nether, 2 end) from `/meta`; sharded worlds have no VMAP header to read it from. */
   dimension?: number;
   /** Concurrent shard coordinate loads (default 8). */
@@ -385,7 +391,7 @@ export class VmapClient {
   readonly stats = {
     header: 0, directory: 0, index: 0, palette: 0, frames: 0, stale: 0, macro: 0, coords: 0, manifest: 0, shardCoords: 0,
     /** First-view prefetches started / regular requests answered by one. */
-    prefetch: 0, prefetchHits: 0,
+    prefetch: 0, prefetchHits: 0, overview: 0,
   };
   readonly indexUrl: string | null;
   readonly macroUrl: string | null;
@@ -393,6 +399,11 @@ export class VmapClient {
   readonly frameUrl: string | null;
   readonly shardsUrl: string | null;
   readonly paletteUrl: string | null;
+  readonly overviewUrl: string | null;
+  /** `/overview` availability: null = not tried yet, false after a 404 (old server, unsharded world, static hosting). */
+  overviewSupported: boolean | null = null;
+  /** Bumped whenever a new shard table is pinned (its `seq` restarts). */
+  private tableGen = 0;
   /** `/shards` availability: null = not tried yet, false after a 404 or an unusable answer (unsharded world, old server). */
   shardsSupported: boolean | null = null;
   /** Installed palette ETag of a sharded world (null for single-file snapshots, whose palette is pinned by `etag`). */
@@ -451,6 +462,8 @@ export class VmapClient {
     this.frameUrl = opts.frameUrl !== undefined ? opts.frameUrl : sibling('frame');
     this.shardsUrl = opts.shardsUrl !== undefined ? opts.shardsUrl : sibling('shards');
     this.paletteUrl = opts.paletteUrl !== undefined ? opts.paletteUrl : sibling('palette');
+    this.overviewUrl = opts.overviewUrl !== undefined ? opts.overviewUrl : sibling('overview');
+    if (!this.overviewUrl) this.overviewSupported = false;
     if (!this.macroUrl) this.macroSupported = false;
     if (!this.frameUrl) this.frameSupported = false;
     // Sharded reads need the manifest, the palette, per-shard coordinates and direct frames.
@@ -500,6 +513,51 @@ export class VmapClient {
    */
   shardCoords(x: number, z: number): Int32Array | undefined {
     return this.table?.at(x, z)?.coords ?? undefined;
+  }
+
+  /**
+   * Version of the shard table (manifest + WebSocket deltas): changes whenever any shard ETag may have changed.
+   * Null while no sharded snapshot is pinned.
+   */
+  get shardVersion(): string | null {
+    return this.table ? `${this.tableGen}:${this.table.seq}` : null;
+  }
+
+  /** Shards (with their ETags) inside overview tile (level, x, z), in (x, z) order; null while not sharded. */
+  overviewMembers(level: number, x: number, z: number): OverviewMember[] | null {
+    const table = this.table;
+    if (!table) return null;
+    const { sx, sz, n } = tileShards(level, x, z);
+    const out: OverviewMember[] = [];
+    for (let dx = 0; dx < n; dx++) {
+      for (let dz = 0; dz < n; dz++) {
+        const s = table.at(sx + dx, sz + dz);
+        if (s) out.push({ x: s.x, z: s.z, etag: s.etag });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * One overview tile image (§5.8), version-pinned by `v=<etag>` (an immutable HTTP-cache hit once fetched).
+   * Resolves the image bytes (null for an empty tile, 204) with the ETag the server answered for: a different one
+   * means it served a newer version than the URL names. Undefined when the server has no `/overview` (404:
+   * `overviewSupported` turns false and the caller falls back to 3D only). Other statuses throw `HttpError`, with
+   * `retryAfterMs` from `Retry-After` when present (503 while a tile is still being generated).
+   */
+  async fetchOverview(level: number, x: number, z: number, etag: string, signal?: AbortSignal): Promise<OverviewTileBody | undefined> {
+    if (!this.overviewUrl || this.overviewSupported === false) return undefined;
+    const url = versioned(`${this.overviewUrl}?level=${level}&x=${x}&z=${z}`, etag);
+    const res = await this.fetchFn(url, { signal });
+    if (res.status === 404) { this.overviewSupported = false; return undefined; }
+    if (res.status !== 200 && res.status !== 204) {
+      const retry = Number(res.headers.get('Retry-After'));
+      throw Object.assign(new HttpError(res.status, `overview ${res.status}`), Number.isFinite(retry) && retry > 0 ? { retryAfterMs: retry * 1000 } : {});
+    }
+    this.overviewSupported = true;
+    this.stats.overview++;
+    const served = res.headers.get('ETag') ?? etag;
+    return { body: res.status === 204 ? null : await res.blob(), etag: served };
   }
 
   /** Number of superchunks in the pinned snapshot (0 while not ready); sharded worlds: the manifest total. */
@@ -825,6 +883,7 @@ export class VmapClient {
       }
     }
     this.table = new ShardTable(manifest.shards);
+    this.tableGen++;
     this.etag = manifest.worldEtag;
     this.paletteEtag = manifest.paletteEtag;
     this.palette = palette;

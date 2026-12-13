@@ -47,6 +47,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     private val shardMetas = ConcurrentHashMap<String, Map<Pair<Int, Int>, ShardMeta>>()
     @Volatile private var online: List<LivePlayer> = emptyList()
     @Volatile private var http: AtlasHttpServer? = null
+    /** 2D 俯视瓦片：后台低优先级线程生成，缓存落在 `data/overview/<world>/` */
+    private val overviewTiles = OverviewService(data.resolve("overview"), warn = warn)
     private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("YuiAtlas-resources").factory())
     val markerStore: MarkerStore = MarkerStore(data.resolve("markers.json"), ::markersChanged)
     val pipeline = MapPipeline(worlds, threads, flushSeconds, compactRatio, capture, ::published, warn)
@@ -83,6 +85,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         checkLive("starting the pipeline")
         extensions.attach(onMarkerSets)
         pipeline.start()
+        if (enabled) for (w in worlds.values) (w.store as? ShardedVmapStore)?.let { overviewTiles.warm(w.id, it) }
         packWatch.scheduleWithFixedDelay({
             if (stale()) return@scheduleWithFixedDelay
             try { resources.refresh(states.toSet()) } catch (e: Exception) { warn("Resource refresh failed: ${e.javaClass.simpleName}") }
@@ -169,6 +172,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     override fun markerSets(world: String) = if (world in worlds) extensions.markerSets.body(world) else null
     override fun extManifest() = extensions.web.manifest()
     override fun extAsset(namespace: String, path: String) = extensions.web.asset(namespace, path)
+    override fun overview() = overviewTiles
     override fun players(): String = json.toJson(online)
     override fun meta(): String = json.toJson(mapOf("version" to version, "serverName" to serverName,
         "resourcesHash" to baked().hash, "worlds" to worldStats(), "onlinePlayers" to online.size,
@@ -192,6 +196,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
             ShutdownSteps.Step("stop refresh") { packWatch.shutdown() },
             ShutdownSteps.Step("HTTP") { try { http?.close() } finally { http = null } },
             ShutdownSteps.Step("pipeline") { pipeline.close() },
+            ShutdownSteps.Step("overview") { overviewTiles.close() },
             ShutdownSteps.Step("refresh drain") {
                 try {
                     if (!packWatch.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas resources: a refresh is still running at shutdown")

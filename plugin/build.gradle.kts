@@ -99,6 +99,7 @@ tasks.register<JavaExec>("devServer") {
     workingDir = rootProject.projectDir
     maxHeapSize = "2g"
     systemProperty("yuiatlas.devRoot", rootProject.layout.buildDirectory.dir("dev-server").get().asFile.absolutePath)
+    systemProperty("yuiatlas.devSynthetic", (findProperty("devSynthetic") ?: "0").toString())
     val scratch = rootProject.layout.buildDirectory.dir("tmp").get().asFile
     systemProperty("java.io.tmpdir", scratch.absolutePath)
     args(

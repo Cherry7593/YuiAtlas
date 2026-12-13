@@ -7,7 +7,8 @@ import { TileCache, tileCacheBytesFor, tileCachePendingBytesFor } from './net/ti
 import { currentDeviceEnv, detectInitialQuality, IdleThrottle, PerformanceGuard } from './render/adaptive';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer, type RenderSettings } from './render/renderer';
-import { firstViewMoved, firstViewPlan, streamPresetFor, WorldStream, type FirstViewPlan } from './stream/worldStream';
+import { firstViewMoved, firstViewPlan, MACRO_MAX_RADIUS, OVERVIEW_MACRO_RADIUS, streamPresetFor, WorldStream, type FirstViewPlan } from './stream/worldStream';
+import { OVERVIEW_ONLY_HEIGHT, OVERVIEW_PLANE_Y, OverviewLayer, terrainAlpha, viewOfCamera } from './stream/overviewLayer';
 import { MeshWorkerPool } from './worker/pool';
 import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, takeSavedPose } from './ui/contextRecovery';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
@@ -61,6 +62,12 @@ async function start() {
   });
   const streamPreset = (q: Parameters<typeof streamPresetFor>[0]) => streamPresetFor(q, device.memoryGb);
   const camera = new Camera();
+  const lens: [number, number, number] = [0, 0, 0];
+  /** Camera height above its ground reference (the HUD «镜头高»). */
+  const heightOf = () => {
+    camera.eye(lens);
+    return Math.max(0, lens[1] - (camera.mode === 'fly' ? Math.min(lens[1], 64) : camera.target[1]));
+  };
   const empty = new Set<string>();
   const settings: RenderSettings = { time: 6000, dimension: 'overworld', shadows: defaultQuality !== 'fast', raining: false, quality: defaultQuality, renderScale: 1 };
   // Paint the sky dome immediately so the WebGL canvas never sits on its default black framebuffer during startup.
@@ -76,6 +83,10 @@ async function start() {
   let world: WorldMeta | undefined;
   let client: VmapClient | undefined;
   let stream: WorldStream | undefined;
+  /** 2D overview under the 3D terrain (null mode: not known yet whether the server serves `/overview`). */
+  let overview: OverviewLayer | undefined;
+  let overviewMode: boolean | null = null;
+  let resourcesHash = '';
   let worlds: WorldMeta[] = [], havePack = false, hash: string | null = null;
   let stopped = false, frame = 0, message = '';
   let lastNotice: string | null = null;
@@ -96,9 +107,15 @@ async function start() {
     defaultQuality,
     quality: (q, manual) => {
       if (manual) { guard.onManualQuality(performance.now()); clearContextFallback(contextStore); }
-      stream?.setOptions(streamPreset(q));
+      applyQuality(q);
     },
   });
+  /** Stream LOD/budget preset and the 2D texture budget of a quality chip (manual or automatic switch). */
+  function applyQuality(q: Parameters<typeof streamPreset>[0]) {
+    const preset = streamPreset(q);
+    stream?.setOptions(preset);
+    overview?.setBudget(preset.overviewBudgetBytes ?? 0);
+  }
   // The graphics device gave up twice in a row in this tab: stay on the light preset until the player picks one.
   if (contextFallback(contextStore) && hud.quality !== 'fast') hud.setQuality('fast', false, false);
   let pendingUpdate: PendingUpdate | null = null;
@@ -215,7 +232,8 @@ async function start() {
     clearPendingUpdate(); applying = null; firstView = true; prefetchPlan = null;
     worldAbort.abort(); worldAbort = new AbortController();
     guard.resetWindow(performance.now());
-    stream?.dispose(); client?.dispose(); stream = undefined; client = undefined;
+    stream?.dispose(); overview?.dispose(); client?.dispose(); stream = undefined; overview = undefined; client = undefined;
+    overviewMode = null;
     world = worlds.find(w => w.id === id) ?? worlds[0];
     hud.worlds(worlds, world?.id ?? '');
     if (layers.setWorld(world?.id ?? null)) setsRetry = 0;
@@ -234,11 +252,14 @@ async function start() {
     const current = client = new VmapClient(api.mapUrl(world.id), api.fetchFn, { dimension: DIMENSION_ID[world.dimension] ?? 0, tileCache });
     // As soon as the versions are known the centre coordinate lists and macro tiles are fetched, next to the palette
     // and the resource pack, instead of after the first frame: the first plan then finds them in the tile cache.
-    current.setFirstView(() => client === current ? prefetchPlan = firstViewPlan(camera, streamPreset(hud.quality)) : null);
+    // A view opening above the 2D-only height needs no 3D tiles ahead (the 2D overview draws it).
+    current.setFirstView(() => client === current && heightOf() < OVERVIEW_ONLY_HEIGHT
+      ? prefetchPlan = firstViewPlan(camera, streamPreset(hud.quality)) : null);
     stream = new WorldStream(current, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
     }, streamPreset(hud.quality));
+    overview = new OverviewLayer(current, renderer, resourcesHash, { budgetBytes: streamPreset(hud.quality).overviewBudgetBytes });
     current.onChange(change => {
       message = ''; notices();
       // Changes caused by our own update (palette/coords) must not push the next cooldown back.
@@ -278,6 +299,8 @@ async function start() {
     if (initial) splash.setStage('connect');
     const meta = await load(() => api.meta(session.signal));
     if (stopped) return;
+    resourcesHash = meta.resourcesHash;
+    overview?.setResources(resourcesHash);
     // Start the snapshot handshake now. The animation loop (and thus meshing) starts after setResources.
     if (initial) {
       worlds = meta.worlds;
@@ -332,7 +355,7 @@ async function start() {
     // Every request still in flight (first-load retries, marker sets, atlas pages) ends here.
     worldAbort.abort(); session.abort();
     splash.dismiss();
-    live.stop(); stream?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
+    live.stop(); stream?.dispose(); overview?.dispose(); client?.dispose(); pool.dispose(); renderer.dispose();
   };
   // A lost context takes all GPU state with it: keep the exact view for the reload that follows its restoration.
   // A second loss within a minute means the device is not coping: no more automatic reloads (see contextRecovery).
@@ -367,10 +390,15 @@ async function start() {
   // (a joined signature string was ~200 bytes of garbage per frame).
   const drawn = {
     x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, fov: NaN, w: -1, h: -1, time: NaN, dimension: '',
-    shadows: false, raining: false, quality: '', scale: NaN, visible: -1,
+    shadows: false, raining: false, quality: '', scale: NaN, visible: -1, overview: -1, alpha: NaN,
   };
   const eye: [number, number, number] = [0, 0, 0];
-  const hudStats = () => stream?.hudStats ?? { macro: 0, detail: 0 };
+  /** 3D opacity of the current frame (1 without the 2D overview). */
+  let alpha = 1;
+  const hudStats = () => ({
+    ...(alpha > 0 && stream ? stream.hudStats : { macro: 0, detail: 0 }),
+    overview: overview?.active ? overview.shown.length : 0,
+  });
   const tick = (now: number) => {
     if (stopped) return;
     const dtMs = Math.max(1, now - last);
@@ -380,7 +408,22 @@ async function start() {
       frame = requestAnimationFrame(tick);
       return;
     }
-    camera.update(now); stream?.update(camera, now);
+    camera.update(now);
+    // The 2D overview decides how much 3D is drawn: none above 3000 blocks (the stream pauses), a dithered blend
+    // below, full 3D under 1500. Without `/overview` (404) everything stays as before: 3D only, 6000-block ceiling.
+    const ov = overview && client?.sharded && overview.active ? overview : undefined;
+    const mode = ov ? true : client?.state === 'ready' && overview && !overview.active ? false : overviewMode;
+    if (mode !== overviewMode) {
+      overviewMode = mode;
+      camera.setOverview(mode !== false);
+      stream?.setOptions({ macroMaxRadius: mode ? OVERVIEW_MACRO_RADIUS : MACRO_MAX_RADIUS });
+    }
+    alpha = ov ? terrainAlpha(heightOf()) : 1;
+    // 2D only: nothing new is fetched for 3D, also not by a task finishing or by the opening-view prefetch.
+    stream?.setPaused(alpha === 0);
+    if (alpha === 0 && prefetchPlan) { client?.cancelPrefetch(); prefetchPlan = null; }
+    if (alpha > 0) stream?.update(camera, now);
+    ov?.update(viewOfCamera(camera, canvas.width, canvas.height, OVERVIEW_PLANE_Y[world?.dimension ?? 'overworld'] ?? 64), now);
     // Fetched ahead for a view the camera has left since: stop and drop it. Once the first view is on screen the
     // plan has done its job (anything still arriving just lands in the tile cache).
     if (prefetchPlan) {
@@ -389,8 +432,10 @@ async function start() {
     }
     // Do not cancel the initial visible requests to chase publications on a busy server. An empty
     // view also settles: a queued delta may be the one that adds the very first shard here.
-    if (firstView && client?.state === 'ready' && stream &&
-        (stream.visible.size || (!client.loadingShardCoords && !stream.inFlight && !stream.macroInFlight))) {
+    // 2D only: settled once a tile is on screen, or a plan found nothing to show (not while tiles load or back off).
+    const settled = ov && alpha === 0 ? ov.shown.length > 0 || (ov.planned && ov.wanted.length === 0)
+      : stream && (stream.visible.size || ov?.shown.length || (!client?.loadingShardCoords && !stream.inFlight && !stream.macroInFlight));
+    if (firstView && client?.state === 'ready' && stream && settled) {
       firstView = false;
       if (pendingUpdate) flushMapUpdate();
     }
@@ -399,30 +444,32 @@ async function start() {
     const drawDim = world?.dimension ?? 'overworld';
     const drawRain = env?.raining ?? false;
     camera.eye(eye);
-    const cw = canvas.clientWidth, ch = canvas.clientHeight, shown = stream?.visible.size ?? 0;
+    const cw = canvas.clientWidth, ch = canvas.clientHeight, shown = stream?.visible.size ?? 0, tiles = ov?.version ?? -1;
     const d = drawn;
     const changed = eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw || camera.pitch !== d.pitch ||
       camera.fov !== d.fov || cw !== d.w || ch !== d.h || drawTime !== d.time || drawDim !== d.dimension ||
       hud.shadows !== d.shadows || drawRain !== d.raining || hud.quality !== d.quality || guard.renderScale !== d.scale ||
-      shown !== d.visible;
-    const active = changed || renderer.needsDraw || Boolean(stream && (stream.inFlight || stream.macroInFlight));
+      shown !== d.visible || tiles !== d.overview || alpha !== d.alpha;
+    const active = changed || renderer.needsDraw || Boolean(stream && (stream.inFlight || stream.macroInFlight)) || Boolean(ov?.inFlight);
     if (idle.shouldDraw(now, active)) {
       d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov;
       d.w = cw; d.h = ch; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
-      d.quality = hud.quality; d.scale = guard.renderScale; d.visible = shown;
+      d.quality = hud.quality; d.scale = guard.renderScale; d.visible = shown; d.overview = tiles; d.alpha = alpha;
       if (!idle.idle) {
         fps += (1 / dt - fps) * 0.06;
         const action = guard.sample(now, dtMs, hud.quality);
         if (action?.quality) {
           hud.setQuality(action.quality, false, false);
-          stream?.setOptions(streamPreset(action.quality));
+          applyQuality(action.quality);
           if (action.toast) hud.toast(action.toast);
         }
       }
       settings.time = drawTime; settings.dimension = drawDim; settings.shadows = hud.shadows; settings.raining = drawRain;
       settings.quality = hud.quality; settings.renderScale = guard.renderScale;
+      settings.overview = ov ? { keys: ov.shown, y: OVERVIEW_PLANE_Y[drawDim] ?? 64 } : undefined;
+      settings.terrainAlpha = alpha;
       renderer.draw(camera, settings, stream?.visible ?? empty);
-      if (splash.active && (shown > 0 || !firstView)) splash.reveal();
+      if (splash.active && (shown > 0 || (ov?.shown.length ?? 0) > 0 || !firstView)) splash.reveal();
     }
     if (now - lastStats > 500) {
       // Diagnostics for headless checks and bug reports (draw calls, triangles, shadow cache misses).
@@ -431,6 +478,8 @@ async function start() {
       canvas.dataset.drawCalls = String(s.drawCalls); canvas.dataset.triangles = String(s.triangles);
       canvas.dataset.shadowPasses = String(s.shadowPasses); canvas.dataset.chunks = String(s.chunks);
       canvas.dataset.macroChunks = String(s.macroChunks);
+      canvas.dataset.overviewTiles = String(s.overviewTiles);
+      if (client) canvas.dataset.overviewRequests = String(client.stats.overview);
     }
     overlay.update(camera, renderer.clip, renderer.project);
     hud.update(dt, fps, hudStats, renderer.project);

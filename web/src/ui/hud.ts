@@ -226,7 +226,7 @@ export class Hud {
   update(
     dt: number,
     fps: number,
-    readStats: () => { macro: number; detail: number; detailWanted?: number; detailLod?: number | null; macroLod?: number | null },
+    readStats: () => { macro: number; detail: number; detailWanted?: number; detailLod?: number | null; macroLod?: number | null; overview?: number },
     project: (p: Vec3) => [number, number] | null,
   ): void {
     this.syncMode(); this.input.update(dt);
@@ -243,7 +243,7 @@ export class Hud {
       const coords = `X ${x}  Y ${y}  Z ${z} · 镜头高 ${height}`;
       const loaded = readStats();
       const stats = statsText(fps, loaded.macro, loaded.detail, {
-        detailWanted: loaded.detailWanted, detailLod: loaded.detailLod, macroLod: loaded.macroLod, distance,
+        detailWanted: loaded.detailWanted, detailLod: loaded.detailLod, macroLod: loaded.macroLod, distance, overview: loaded.overview,
       });
       if (this.coords.textContent !== coords) this.coords.textContent = coords;
       if (this.stats.textContent !== stats) this.stats.textContent = stats;
@@ -257,7 +257,13 @@ export interface StatsMeta {
   detailLod?: number | null;
   macroLod?: number | null;
   distance?: number | null;
+  /** 2D overview tiles on screen. */
+  overview?: number;
 }
+
+/** Placeholder HUD wording for the 2D overview (pending the maintainer's final copy). */
+export const HUD_OVERVIEW = '2D';
+export const HUD_OVERVIEW_TILES = '图块';
 
 /** Status line: FPS, current render mode (大块 / 精细 + finest LOD), counts, and orbit view distance. */
 export function statsText(fps: number, macro: number, detail: number, meta?: StatsMeta): string {
@@ -267,6 +273,11 @@ export function statsText(fps: number, macro: number, detail: number, meta?: Sta
     : (meta?.detailWanted ?? 0) > 0
       ? `大块${lod(meta?.macroLod)} 加载精细中`
       : `大块${lod(meta?.macroLod)}`;
+  if (detail === 0 && macro === 0 && (meta?.overview ?? 0) > 0) {
+    const parts = [`${Math.round(fps)} FPS`, HUD_OVERVIEW, `${meta!.overview} ${HUD_OVERVIEW_TILES}`];
+    if (meta?.distance !== null && meta?.distance !== undefined) parts.push(`视距 ${Math.round(meta.distance)}`);
+    return parts.join(' · ');
+  }
   const counts = detail > 0 ? `${detail} 精细 / ${macro} 大块` : `${macro} 大块`;
   const parts = [`${Math.round(fps)} FPS`, mode, counts];
   if (meta?.distance !== null && meta?.distance !== undefined) parts.push(`视距 ${Math.round(meta.distance)}`);

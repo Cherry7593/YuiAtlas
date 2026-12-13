@@ -1,0 +1,238 @@
+package org.tsl.yuiatlas.plugin
+
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import org.tsl.yuiatlas.core.extract.Dimension
+import org.tsl.yuiatlas.core.extract.LodGrid
+import org.tsl.yuiatlas.core.extract.SuperChunkData
+import org.tsl.yuiatlas.core.overview.OverviewColors
+import org.tsl.yuiatlas.core.overview.OverviewGrid
+import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
+import org.tsl.yuiatlas.core.vmap.VmapStore
+import org.tsl.yuiatlas.core.vmap.WorldMapStore
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.imageio.ImageIO
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/** `/overview` 2D 俯视瓦片：格式与缓存头、层级聚合、增量只重建受影响瓦片、后台有界生成、重载后复用磁盘缓存。 */
+class OverviewRouteTest {
+    @TempDir lateinit var temp: Path
+    private val closers = ArrayList<AutoCloseable>()
+
+    @AfterEach fun tearDown() = closers.reversed().forEach { it.close() }
+
+    private val colors = OverviewColors.parse(
+        """{"version":1,"states":{"minecraft:air":[0,0,0,3],"minecraft:stone":[8421504,0,16777215,0],
+            "minecraft:water":[16777215,0,0,1]},"biomes":{},"default":[9551193,7842607,10526825,4159204]}""",
+    )
+    private val baked = BakedAsset("{}".toByteArray(UTF_8), ByteArray(0), "res1", overview = colors)
+
+    private class Api(val store: WorldMapStore, val service: OverviewService, val baked: BakedAsset) : AtlasApi {
+        override fun meta() = "{}"
+        override fun status() = "{}"
+        override fun players() = "[]"
+        override fun snapshot() = "{}"
+        override fun markers(world: String): String? = null
+        override fun map(world: String): WorldMapStore? = if (world == "world") store else null
+        override fun baked() = baked
+        override fun overview() = service
+    }
+
+    private fun serve(store: WorldMapStore, service: OverviewService = OverviewService(temp.resolve("overview"))): Triple<AtlasHttpServer, Probe, OverviewService> {
+        closers += service
+        val s = AtlasHttpServer("127.0.0.1", 0, emptyList(), "", null, Api(store, service, baked))
+        closers += s
+        s.start()
+        return Triple(s, Probe(s.localPort), service)
+    }
+
+    /** A superchunk whose every LOD cell is [state] at [height] (+ x slope when [slope]). */
+    private fun sc(x: Int, z: Int, height: Int, state: String = "minecraft:stone", slope: Boolean = false) =
+        SuperChunkData(x, z, emptyList(), (1..4).map { lod ->
+            val w = 64 shr lod
+            LodGrid(IntArray(w * w) { height + if (slope) it % w else 0 }, List(w * w) { state }, List(w * w) { "minecraft:plains" },
+                ByteArray(w * w) { 0xf0.toByte() })
+        })
+
+    private fun store(dir: String = "world") = ShardedVmapStore(temp.resolve(dir), Dimension.OVERWORLD)
+
+    /** Tiles whose raster was really built, in order. */
+    private fun OverviewService.builds(): MutableList<String> =
+        java.util.Collections.synchronizedList(ArrayList<String>()).also { list -> onRasterBuild = { list += it } }
+
+    private fun path(level: Int, x: Int, z: Int, extra: String = "") = "/api/v1/worlds/world/overview?level=$level&x=$x&z=$z$extra"
+
+    @Test fun `tiles are images with a composite ETag, versioned caching and strict parameters`() {
+        val st = store()
+        st.putAll(listOf(sc(0, 0, 64), sc(1, 0, 70, slope = true), sc(40, 0, 64)), 1)
+        val (_, probe, _) = serve(st)
+        val r = probe.exchange("GET", path(0, 0, 0))
+        assertEquals(200, r.statusCode())
+        assertEquals("image/png", r.header("Content-Type")) // partly unmapped → PNG with alpha
+        val tile = OverviewTiles.Tile(0, 0, 0)
+        val etag = OverviewTiles.etag("res1", tile, OverviewTiles.members(st.view(), tile))
+        assertEquals(etag, r.header("ETag"))
+        assertEquals("no-cache", r.header("Cache-Control"))
+        val img = ImageIO.read(r.body().inputStream())
+        assertEquals(512, img.width); assertEquals(512, img.height)
+        assertEquals(0xff808080.toInt(), img.getRGB(3, 3)) // flat stone, unshaded
+        assertEquals(0, img.getRGB(100, 100) ushr 24) // nothing mapped there
+        assertTrue(img.getRGB(20, 3) and 0xff > 0x80) // slope rising to +X faces the north-west light
+
+        val v = etag.removeSurrounding("\"")
+        assertEquals("public, max-age=604800, immutable, no-transform", probe.exchange("GET", path(0, 0, 0, "&v=$v")).header("Cache-Control"))
+        assertEquals(304, probe.exchange("GET", path(0, 0, 0), mapOf("If-None-Match" to etag)).statusCode())
+        assertEquals(412, probe.exchange("GET", path(0, 0, 0, "&v=o0&if-match=v")).statusCode())
+        assertEquals(204, probe.exchange("GET", path(0, 4, 0)).statusCode()) // no shard there
+        for (bad in listOf(path(8, 0, 0), path(0, 1, 0).replace("x=1", "x=01"), "/api/v1/worlds/world/overview?level=0&x=0")) {
+            assertEquals(400, probe.exchange("GET", bad).statusCode(), bad)
+        }
+        assertEquals(404, probe.exchange("GET", path(0, 0, 0).replace("/world/", "/nether/")).statusCode())
+
+        // a fully mapped level-0 tile is opaque: the smaller of PNG / JPEG (flat stone → PNG)
+        st.putAll((32 until 64).flatMap { x -> (32 until 64).map { z -> sc(x, z, 64) } }, 2)
+        val full = probe.exchange("GET", path(0, 1, 1))
+        assertEquals("image/png", full.header("Content-Type"))
+        assertTrue(full.body().size < 16 * 1024, "flat tile is small: ${full.body().size}")
+        assertEquals(255, ImageIO.read(full.body().inputStream()).getRGB(511, 511) ushr 24)
+    }
+
+    @Test fun `opaque tiles pick the smaller encoding, tiles with holes keep alpha`() {
+        val px = OverviewGrid.PX
+        val smooth = IntArray(px * px) { i -> (0xff shl 24) or ((i % px / 2) shl 16) or ((i / px / 2) shl 8) or 0x80 }
+        val jpeg = OverviewTiles.encode(smooth)
+        assertEquals(OverviewTiles.JPEG, jpeg.contentType) // relief-like gradients: JPEG is far smaller
+        val colours = intArrayOf(0xff336699.toInt(), 0xffcc9933.toInt(), 0xff2e7d32.toInt(), 0xffeeeeee.toInt())
+        val blocky = IntArray(px * px) { i -> colours[((i % px) / 5 * 31 + (i / px) / 5 * 17) % 4] } // block-art builds
+        assertEquals(OverviewTiles.PNG, OverviewTiles.encode(blocky).contentType) // flat colour areas: PNG
+        val holes = smooth.copyOf().also { it[0] = 0 }
+        val png = OverviewTiles.encode(holes)
+        assertEquals(OverviewTiles.PNG, png.contentType)
+        assertEquals(0, ImageIO.read(png.bytes.inputStream()).getRGB(0, 0) ushr 24)
+    }
+
+    @Test fun `legacy single-file worlds have no overview`() {
+        val legacy = VmapStore(temp.resolve("legacy.vmap"), Dimension.OVERWORLD).also { it.putAll(listOf(sc(0, 0, 64)), 1) }
+        val (_, probe, _) = serve(legacy)
+        assertEquals(404, probe.exchange("GET", path(0, 0, 0)).statusCode())
+    }
+
+    @Test fun `parents aggregate children and an update rebuilds only its tile and ancestors`() {
+        val st = store()
+        st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64)), 1)
+        val (_, probe, service) = serve(st)
+        val builds = service.builds()
+        val l0 = ImageIO.read(probe.exchange("GET", path(0, 0, 0)).body().inputStream())
+        val l1 = ImageIO.read(probe.exchange("GET", path(1, 0, 0)).body().inputStream())
+        assertEquals(l0.getRGB(0, 0), l1.getRGB(0, 0)) // superchunk (0,0) at half scale
+        assertEquals(0, l1.getRGB(8, 0) ushr 24)
+        assertEquals(0xff808080.toInt(), l1.getRGB(40 * 8 + 1, 1)) // superchunk (40,0) lies in the other level-0 child
+        assertEquals(200, probe.exchange("GET", path(3, 0, 0)).statusCode())
+        assertTrue(builds.containsAll(listOf("0/0/0", "0/1/0", "1/0/0", "2/0/0", "3/0/0")))
+
+        builds.clear()
+        st.putAll(listOf(sc(1, 0, 90)), 2) // inside level-0 tile (0, 0) only
+        assertEquals(200, probe.exchange("GET", path(3, 0, 0)).statusCode())
+        assertEquals(listOf("3/0/0", "2/0/0", "1/0/0", "0/0/0"), builds.toList())
+        builds.clear()
+        assertEquals(200, probe.exchange("GET", path(0, 1, 0)).statusCode()) // new ETag (shard changed) but same raster
+        assertEquals(emptyList(), builds.toList())
+    }
+
+    @Test fun `generation runs on a bounded background pool and never blocks the request past its wait`() {
+        val st = store()
+        st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64), sc(10, 40, 64), sc(40, 40, 64)), 1)
+        val service = OverviewService(temp.resolve("overview"), threads = 2)
+        val gate = CountDownLatch(1)
+        val threads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        service.beforeJob = { thread, _ -> threads += thread; gate.await(10, TimeUnit.SECONDS) }
+        val (server, probe, _) = serve(st, service)
+        server.overviewWaitMillis = 100
+        val tiles = listOf(0 to 0, 1 to 0, 0 to 1, 1 to 1).map { (x, z) -> path(0, x, z) } + listOf(path(1, 0, 0), path(2, 0, 0))
+        val pool = Executors.newFixedThreadPool(tiles.size)
+        val started = System.nanoTime()
+        val codes = tiles.map { p -> pool.submit<Int> { probe.exchange("GET", p).statusCode() } }.map { it.get(10, TimeUnit.SECONDS) }
+        pool.shutdown()
+        assertEquals(List(tiles.size) { 503 }, codes)
+        assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(5))
+        gate.countDown()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (probe.exchange("GET", path(2, 0, 0)).statusCode() != 200) {
+            assertTrue(System.nanoTime() < deadline, "tile never finished")
+            Thread.sleep(20)
+        }
+        assertTrue(service.peakActive.get() in 1..2, "peak ${service.peakActive.get()}")
+        assertTrue(threads.isNotEmpty() && threads.all { it.startsWith("YuiAtlas-overview-") }, "$threads")
+    }
+
+    @Test fun `a reload reuses the disk cache without rebuilding rasters`() {
+        val first = store("w1")
+        first.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64)), 1)
+        val (_, probe, _) = serve(first)
+        val before = probe.exchange("GET", path(2, 0, 0)).body()
+        // a plugin reload: new HTTP server and a new service (empty memory) on the same cache directory
+        val service2 = OverviewService(temp.resolve("overview"))
+        val builds2 = service2.builds()
+        val (_, probe2, _) = serve(first, service2)
+        val after = probe2.exchange("GET", path(2, 0, 0))
+        assertEquals(200, after.statusCode())
+        assertEquals(before.toList(), after.body().toList())
+        assertEquals(emptyList(), builds2.toList())
+    }
+
+    @Test fun `a rebuilt world with the same frame bytes but another palette never reuses the old disk images`() {
+        // Same world id and cache directory, identical LOD2 frame bytes (id 0 everywhere), different palettes.
+        val a = store("a").also { it.putAll(listOf(sc(0, 0, 64, "minecraft:stone")), 1) }
+        val (sa, pa, svcA) = serve(a)
+        assertEquals(0xff808080.toInt(), ImageIO.read(pa.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3))
+        sa.close(); svcA.close()
+        val b = store("b").also { it.putAll(listOf(sc(0, 0, 64, "minecraft:water")), 1) }
+        val (_, pb, _) = serve(b, OverviewService(temp.resolve("overview")))
+        val water = ImageIO.read(pb.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3)
+        assertEquals(0xff000000.toInt() or 4159204, water)
+    }
+
+    @Test fun `corrupt cache files are rebuilt instead of served`() {
+        val st = store()
+        st.putAll(listOf(sc(0, 0, 64)), 1)
+        val (s1, p1, svc1) = serve(st)
+        val good = p1.exchange("GET", path(1, 0, 0)).body()
+        s1.close(); svc1.close()
+        val dir = temp.resolve("overview").resolve("world")
+        java.nio.file.Files.walk(dir).use { files ->
+            files.filter { java.nio.file.Files.isRegularFile(it) }.forEach { f ->
+                val bytes = java.nio.file.Files.readAllBytes(f)
+                java.nio.file.Files.write(f, bytes.copyOf(bytes.size - 7)) // truncated tail, header and key intact
+            }
+        }
+        val svc2 = OverviewService(temp.resolve("overview"))
+        val builds = svc2.builds()
+        val (_, p2, _) = serve(st, svc2)
+        val again = p2.exchange("GET", path(1, 0, 0))
+        assertEquals(200, again.statusCode())
+        assertEquals(good.toList(), again.body().toList())
+        assertEquals("1/0/0", builds.first()) // nothing usable on disk: the whole subtree is rebuilt
+        assertTrue(builds.containsAll(listOf("0/0/0", "0/1/0", "0/0/1", "0/1/1")))
+    }
+
+    @Test fun `shard changes during a build never stretch the wait beyond one budget`() {
+        val st = store()
+        st.putAll(listOf(sc(0, 0, 64)), 1)
+        val service = OverviewService(temp.resolve("overview"))
+        var height = 65
+        // every build sleeps just under the wait budget, then the shard changes under it (→ stale, retried)
+        service.beforeJob = { _, _ -> Thread.sleep(280); synchronized(this) { st.putAll(listOf(sc(1, 0, height++)), 2) } }
+        val (server, probe, _) = serve(st, service)
+        server.overviewWaitMillis = 300
+        val t0 = System.nanoTime()
+        assertEquals(503, probe.exchange("GET", path(0, 0, 0)).statusCode())
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+        assertTrue(ms < 650, "waited $ms ms") // three full waits would be ~900 ms
+    }
+}

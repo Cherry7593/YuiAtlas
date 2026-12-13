@@ -3,7 +3,7 @@
  * scripts, plus the loader for server-registered extensions (`/api/v1/ext/manifest.json`).
  */
 import { apiUrl, type FetchFn, type WorldMeta } from '../net/api';
-import { MAX_DISTANCE, MIN_DISTANCE, type Camera, type ViewMode } from '../render/camera';
+import { MIN_DISTANCE, type Camera, type ViewMode } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import type { LayerStore } from './layers';
 import { EXT_PATH, type MarkerSetSpec } from './markerSets';
@@ -68,7 +68,7 @@ export function createBridge(host: BridgeHost): { bridge: YuiAtlasBridge; emit(e
     getCamera: () => cameraState(host.camera),
     flyTo(x: number, y: number, z: number, distance?: number) {
       if (!finite(x, y, z) || (distance !== undefined && !finite(distance))) throw new TypeError('yuiAtlas.flyTo: coordinates must be finite numbers');
-      const d = distance === undefined ? undefined : Math.max(MIN_DISTANCE, Math.min(MAX_DISTANCE, distance));
+      const d = distance === undefined ? undefined : Math.max(MIN_DISTANCE, Math.min(host.camera.maxDistance, distance));
       host.camera.flyTo([x, y, z], d);
     },
     selectWorld(worldId: string) {

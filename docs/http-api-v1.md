@@ -45,6 +45,7 @@
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/frame` | 无 | 同 `/macro` | 同一快照的一帧，见 5.6 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/shards` | 无 | `no-cache` + 强 ETag（世界 ETag） | 分片世界的分片清单 JSON，见 5.7 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/palette` | 无 | `no-cache, no-transform` + 强 ETag（调色板 ETag） | 分片世界共享调色板帧，见 5.7 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/overview` | 无 | `no-cache` + 强 ETag（复合 ETag） | 分片世界的 2D 俯视瓦片图片（JPEG/PNG），见 5.8 |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
 | `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
 
@@ -422,7 +423,7 @@ ETag: "…"
 
 `lod` 为 0..4，`x/z` 为有符号 i32 超区块坐标（十进制格式同 5.5）。非法参数 400。快照存在但无此帧返回 **204**；未知世界或没有此路由为 **404**。成功的 200 正文是小端 `[u32 uncompressedSize, u32 crc32]` 加原 Zstd 帧；CRC32 针对压缩字节。与 `/macro` 相同：identity、无 Range、强 ETag；先检查 If-Match（412），再检查 If-None-Match（304）。客户端遇 404 回退到原目录 + Range，遇 412 重建快照，不因旧快照的并发响应关闭路由。
 
-**版本缓存**：上述 `/coords`、`/index`、`/macro`、`/frame`（以及 5.7 的 `/shards`、`/palette`、`/coords?sx=&sz=`，`v` 取各自的 ETag；分片世界的 `/frame`、`/macro` 可取分片或世界 ETag）均可附加 `v=<完整快照 ETag 去引号>`。与实际服务的快照一致时返回 `public, max-age=604800, immutable, no-transform`（7 天），否则保持原来的 no-cache 策略；条件检查不变，412 始终 no-store。若 `map.vmap`（分片世界另有 `/shards`、`/palette`，其 200/304/412/HEAD 响应同样带此头）响应宣告 `X-YuiAtlas-If-Match: v`，客户端可在上述版本 URL 加 `&if-match=v`，将 `v` **作为强 If-Match 前置条件**，版本不同必定 412。此形式避免 Chromium 对显式 If-Match 请求头绕开 HTTP 缓存；未宣告的服务端及所有 Range 读取仍使用标准条件头。
+**版本缓存**：上述 `/coords`、`/index`、`/macro`、`/frame`（以及 5.8 的 `/overview`，`v` 取其复合 ETag；5.7 的 `/shards`、`/palette`、`/coords?sx=&sz=`，`v` 取各自的 ETag；分片世界的 `/frame`、`/macro` 可取分片或世界 ETag）均可附加 `v=<完整快照 ETag 去引号>`。与实际服务的快照一致时返回 `public, max-age=604800, immutable, no-transform`（7 天），否则保持原来的 no-cache 策略；条件检查不变，412 始终 no-store。若 `map.vmap`（分片世界另有 `/shards`、`/palette`，其 200/304/412/HEAD 响应同样带此头）响应宣告 `X-YuiAtlas-If-Match: v`，客户端可在上述版本 URL 加 `&if-match=v`，将 `v` **作为强 If-Match 前置条件**，版本不同必定 412。此形式避免 Chromium 对显式 If-Match 请求头绕开 HTTP 缓存；未宣告的服务端及所有 Range 读取仍使用标准条件头。
 
 ### 5.7 分片存储（`ShardedVmapStore`）
 
@@ -480,6 +481,19 @@ ETag: "…"
 1. `GET /shards`，记下 `worldEtag`、`paletteEtag` 与每个分片的 `etag`。
 2. `GET /palette`，带 `If-Match: <paletteEtag>`；`412` 就重新拉清单。
 3. 对需要的分片 `GET /coords?sx=&sz=`、`/frame`、`/macro`，带 `If-Match: <该分片 etag>`，可以并行。`412`：只丢弃这一个分片，重新拉清单拿它的新 ETag；`204`（`/coords?sx=&sz=`）：分片已经没了。
+
+### 5.8 `GET`/`HEAD` `/api/v1/worlds/{world}/overview?level={0..7}&x={x}&z={z}`
+
+2D 俯视瓦片金字塔（类似卫星图），供高空俯瞰全图；服务端旁路生成，不改 `.vmap`。只有分片世界提供：未知世界、未分片世界或服务端未启用此功能回 `404`（客户端据此回退到纯 3D）。
+
+- 每张瓦片 **512×512 像素**。`level` 0 每像素 4 格（取 LOD2 帧），瓦片覆盖 2048×2048 格（32×32 超区块，半个分片）；`level` 每加 1，每像素格数翻倍：level `k` 每像素 `4·2^k` 格，瓦片边长 `T = 2048·2^k` 格，覆盖方块 `X ∈ [x·T, (x+1)·T)`、`Z ∈ [z·T, (z+1)·T)`（向下取整划分，负坐标同理）。level 7 一张覆盖 262144 格。
+- `level` 为 `0..7`，`x`/`z` 为规范十进制 i32（同 5.7.3：无 `+`、无前导零、无 `-0`），且瓦片范围换算成超区块后不越出 i32；否则 `400`。
+- 像素：图像行对应 +Z（第 0 行是最北），列对应 +X。每像素取所覆盖区域的代表地表（level 0 为该 LOD2 格；上层为四个子像素按高度取下中位数），颜色为烘焙资源里该方块向上面的贴图平均色乘群系染色（水面、熔岩取流体贴图），再按该层比例尺的高度差做西北光源的山体阴影（hillshade，水面不加阴影）。没有数据的像素透明。下界沿用 3D 的去顶棚地表。
+- 编码：含透明像素（未扫描区、末地虚空）→ `image/png`（带 alpha）；整张不透明时服务端取 PNG 与 JPEG 中较小的一个（`Content-Type: image/png` 或 `image/jpeg`）。客户端按 `Content-Type` 或直接交给图片解码器。
+- 瓦片内没有任何分片 → `204`（带 ETag，无实体）。其余 `200`。
+- **复合强 ETag**：`"o" + SHA-256(文本) 的前 32 个小写十六进制字符`，UTF-8 文本为 `yuiatlas-overview-v1:{resourcesHash}:{level}:{x}:{z}`，后接瓦片内每个分片（按分片 `(x, z)` 有符号升序）一行 `\n{sx},{sz},{分片 ETag，含双引号}`。`resourcesHash` 同 `/meta`，分片 ETag 同 `/shards` 清单或 WebSocket `shards`。level 0 所含分片为 `(floor(x/2), floor(z/2))`，level `k ≥ 1` 为 `sx ∈ [x·2^(k-1), (x+1)·2^(k-1))`（z 同理）。任一所含分片换代或资源包变化，该瓦片的 ETag 即变；别的分片不影响它。客户端据清单自行算出该值放进 `v=`。
+- 条件请求与版本缓存同 5.6：`If-Match` / `v=…&if-match=v` 不符 `412`；`If-None-Match` 命中 `304`；`v` 等于当前复合 ETag（去引号）时 `Cache-Control: public, max-age=604800, immutable, no-transform`，否则 `no-cache`。不支持 Range。
+- 生成在后台有界线程池里进行（不碰游戏线程），结果按内容寻址落盘缓存，插件重载、服务器重启后直接复用；增量更新只让变动超区块所在的 level 0 瓦片及其祖先重新生成。还没生成好的瓦片回 `503` + `Retry-After: 1`（颜色表尚未就绪时为 `Retry-After: 2`），客户端退避重试即可，期间可先显示上层或已缓存的瓦片。
 
 ## 6. WebSocket `GET /ws/v1/live`
 
@@ -582,7 +596,7 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 只有 `baked.json`、`/index`、`/coords` 与 `/marker-sets` 可能是 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。
+- 只有 `baked.json`、`/index`、`/coords` 与 `/marker-sets` 可能是 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。`/overview` 是已压缩的图片，不做传输压缩。
 - 分片世界里，世界 ETag、分片 ETag 和调色板 ETag 是三个不同的校验器；只有 `/frame`、`/macro` 同时接受分片与世界 ETag，其余路由只认自己那一个。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。
 

@@ -66,6 +66,7 @@ import type { MeshResult } from '../mesh/vertex';
 import type { Camera } from '../render/camera';
 import type { Renderer } from '../render/renderer';
 import { MeshJobError, type MeshWorkerPool } from '../worker/pool';
+import { OVERVIEW_BUDGET_BYTES } from './overviewLayer';
 
 export const SUPER_CHUNK = 64;
 export const PLAN_INTERVAL_MS = 60;
@@ -106,7 +107,13 @@ export const MACRO_LOD_RANGES: readonly number[] = [900, 2000, 3800];
 /** Macro candidate radius around the focus at ground level; grows by twice the camera height. */
 export const MACRO_VIEW_DISTANCE = 2400;
 export const MACRO_MAX_RADIUS = 9000;
-export const MAX_MACRO_TASKS = 8;
+/**
+ * Macro candidate radius while the 2D overview is drawn underneath: 3D only streams below 3000 blocks of camera
+ * height, and the far field beyond this radius is the 2D map's (no far macro requests at all).
+ */
+export const OVERVIEW_MACRO_RADIUS = 3200;
+/** Concurrent macro tile tasks (fetch + mesh); HTTP/2 multiplexes the requests over one connection. */
+export const MAX_MACRO_TASKS = 12;
 export const MACRO_BUDGET_BYTES = 256 * 1024 * 1024;
 /**
  * Byte high-water mark of the meshes waiting for an upload slot (half for each layer's queue). The queues were
@@ -146,6 +153,7 @@ export const STREAM_QUALITY_PRESETS = {
     macroLodRanges: [1300, 2600, 4400] as readonly number[],
     macroViewDistance: 3200,
     macroBudgetBytes: 320 * 1024 * 1024,
+    overviewBudgetBytes: 160 * 1024 * 1024,
   },
   fancy: {
     detailRanges: DETAIL_RANGES,
@@ -154,6 +162,7 @@ export const STREAM_QUALITY_PRESETS = {
     macroLodRanges: MACRO_LOD_RANGES,
     macroViewDistance: MACRO_VIEW_DISTANCE,
     macroBudgetBytes: MACRO_BUDGET_BYTES,
+    overviewBudgetBytes: OVERVIEW_BUDGET_BYTES,
   },
   fast: {
     detailRanges: [260] as readonly number[],
@@ -162,6 +171,7 @@ export const STREAM_QUALITY_PRESETS = {
     macroLodRanges: [550, 1400, 2800] as readonly number[],
     macroViewDistance: 1800,
     macroBudgetBytes: 144 * 1024 * 1024,
+    overviewBudgetBytes: 56 * 1024 * 1024,
   },
 } as const;
 export type StreamQuality = keyof typeof STREAM_QUALITY_PRESETS;
@@ -170,7 +180,7 @@ export const LOW_MEMORY_BUDGET_SCALE = { low: 0.4, mid: 0.6 } as const;
 
 /**
  * Streaming preset of a quality chip for this device. LOD ranges and detail counts (what is on screen) never
- * change; only the two mesh cache budgets shrink on low-memory devices — <= 4 GiB keeps 60 %, <= 2 GiB 40 % — so
+ * change; only the mesh cache budgets and the 2D overview texture budget shrink on low-memory devices — <= 4 GiB keeps 60 %, <= 2 GiB 40 % — so
  * off-screen meshes are evicted sooner instead of pushing an integrated GPU (which shares system RAM) into an
  * out-of-memory tab kill or a lost WebGL context. Wanted and displayed meshes are never evicted by a budget.
  */
@@ -181,7 +191,7 @@ export function streamPresetFor(quality: StreamQuality, memoryGb?: number): Worl
   if (scale === 1) return preset;
   return {
     ...preset, budgetBytes: Math.round(preset.budgetBytes * scale), macroBudgetBytes: Math.round(preset.macroBudgetBytes * scale),
-    readyBudgetBytes: Math.round(READY_BUDGET_BYTES * scale),
+    readyBudgetBytes: Math.round(READY_BUDGET_BYTES * scale), overviewBudgetBytes: Math.round(preset.overviewBudgetBytes * scale),
   };
 }
 const MACRO_TILE = 8 * 64;
@@ -222,6 +232,8 @@ export interface WorldStreamOptions {
   macroBudgetBytes?: number;
   /** Byte high-water mark of the upload queues (default `READY_BUDGET_BYTES`). */
   readyBudgetBytes?: number;
+  /** GPU texture budget of the 2D overview layer (`OverviewLayer`; the stream itself ignores it). */
+  overviewBudgetBytes?: number;
 }
 
 /**
@@ -763,9 +775,11 @@ export class WorldStream {
   private maxDetail: number;
   private macroLodRanges: readonly number[];
   private macroViewDistance: number;
-  private readonly macroMaxRadius: number;
+  private macroMaxRadius: number;
   private readonly maxMacroTasks: number;
   private macroBudget: number;
+  /** 2D-only heights (`setPaused`): nothing new is fetched and running work was cancelled. */
+  private paused = false;
   /** Set once `/macro` turned out unavailable: the detail layer alone streams every LOD from then on. */
   private macroOff = false;
   private macroIndex: MacroIndex | null = null;
@@ -844,11 +858,25 @@ export class WorldStream {
     if (options.maxDetail !== undefined) this.maxDetail = options.maxDetail;
     if (options.macroLodRanges !== undefined) this.macroLodRanges = options.macroLodRanges;
     if (options.macroViewDistance !== undefined) this.macroViewDistance = options.macroViewDistance;
+    if (options.macroMaxRadius !== undefined) this.macroMaxRadius = options.macroMaxRadius;
     if (options.macroBudgetBytes !== undefined) this.macroBudget = options.macroBudgetBytes;
     if (options.readyBudgetBytes !== undefined) this.readyBudget = Math.max(0, options.readyBudgetBytes);
     this.dirty = true;
     this.evict();
     this.evictMacro();
+  }
+
+  /**
+   * Pauses streaming while only the 2D overview is drawn: running fetches are cancelled, no queued work starts (also
+   * not from a task finishing later) and no shard coordinates are requested. Resident meshes stay for the way down.
+   */
+  setPaused(paused: boolean): void {
+    if (paused === this.paused || this.disposed) return;
+    this.paused = paused;
+    if (!paused) { this.dirty = true; return; }
+    for (const t of [...this.tasks.values()]) this.cancel(t);
+    for (const t of [...this.macroTasks.values()]) this.cancelMacro(t);
+    if (this.client.sharded) this.client.planShards([], this.now);
   }
 
   /** Resident superchunk meshes (visible or cached). */
@@ -1552,7 +1580,7 @@ export class WorldStream {
   }
 
   private pumpMacro(): void {
-    if (!this.ready() || !this.macroActive) return;
+    if (!this.ready() || !this.macroActive || this.paused) return;
     while (this.macroTasks.size + this.macroOrphans < this.maxMacroTasks &&
         this.macroFinished.size + this.macroTasks.size < this.maxMacroTasks * 2 &&
         this.roomFor(this.macroFinished) && this.macroHead < this.macroQueue.length) {
@@ -1743,7 +1771,7 @@ export class WorldStream {
   }
 
   private pump(): void {
-    if (!this.ready()) return;
+    if (!this.ready() || this.paused) return;
     // Reserve a queue slot for every running task: finished meshes can never exceed 2 × maxTasks.
     while (this.tasks.size + this.orphans < this.maxTasks && this.finished.size + this.tasks.size < this.maxTasks * 2 &&
         this.roomFor(this.finished) && this.head < this.queue.length) {

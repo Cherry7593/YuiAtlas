@@ -113,6 +113,8 @@ uniform uvec4 uFadeMask[32];
 uniform vec2 uMaskOrigin;
 /** Screen-space Bayer crossfade window [minStep, maxStep) in 0..16; steady state is (0, 16). */
 uniform ivec2 uFadeSteps;
+/** Global 3D terrain opacity over the 2D overview, in Bayer steps (16 = opaque). */
+uniform int uTerrainSteps;
 /** Horizon mist emergence factor (0 = horizon mist, 1 = normal fog). */
 uniform float uFogEmerge;
 in vec2 vUV;
@@ -219,6 +221,10 @@ void main() {
   if (uFadeSteps.x > 0 || uFadeSteps.y < 16) {
     if (bayer < 0) bayer = bayer4(ivec2(gl_FragCoord.xy));
     if (bayer < uFadeSteps.x || bayer >= uFadeSteps.y) discard;
+  }
+  if (uTerrainSteps < 16) {
+    if (bayer < 0) bayer = bayer4(ivec2(gl_FragCoord.xy));
+    if (bayer >= uTerrainSteps) discard;
   }
   int flags = vFlags;
   vec2 uv;
@@ -384,5 +390,42 @@ void main() {
     col = mix(col, uHorizon * 0.7, smoothstep(0.0, 0.35, -h));
   }
   outColor = vec4(col, 1.0);
+}
+`;
+
+/** 2D overview tile: one flat quad (triangle strip from gl_VertexID) at the ground plane, eye-relative. */
+export const OVERVIEW_VS = /* glsl */ `#version 300 es
+precision highp float;
+uniform mat4 uViewProj;
+/** x0, z0 (eye-relative), edge length, plane y (eye-relative). */
+uniform vec4 uRect;
+out vec2 vUV;
+out vec3 vRel;
+void main() {
+  vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+  vec3 p = vec3(uRect.x + c.x * uRect.z, uRect.w, uRect.y + c.y * uRect.z);
+  vUV = c;
+  vRel = p;
+  gl_Position = uViewProj * vec4(p, 1.0);
+}
+`;
+
+/** Pre-shaded tile colour lit like a top face (day/night), fogged like the terrain; unmapped pixels show the sky. */
+export const OVERVIEW_FS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uMap;
+uniform vec3 uLight;
+uniform vec3 uFogColor;
+uniform vec2 uFog;
+in vec2 vUV;
+in vec3 vRel;
+out vec4 outColor;
+void main() {
+  vec4 t = texture(uMap, vUV);
+  if (t.a < 0.5) discard;
+  vec3 color = t.rgb * uLight;
+  color = color / (1.0 + max(color - vec3(0.85), vec3(0.0)) * 0.38);
+  float fog = smoothstep(uFog.x, uFog.y, length(vRel));
+  outColor = vec4(mix(color, uFogColor, fog * fog), 1.0);
 }
 `;
