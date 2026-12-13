@@ -386,7 +386,8 @@ async function start() {
   void loadExtensions(api.fetchFn, api.base, document);
   // Resource-pack replacements don't necessarily publish a new map frame.
   timer = window.setInterval(scheduleMeta, 30_000);
-  let last = performance.now(), fps = 60, lastLink = 0, lastStats = 0, lastPose = '';
+  let last = performance.now(), lastLink = 0, lastStats = 0, lastPose = '';
+  const draws: number[] = [];
   // What the last drawn frame looked like, field by field: comparing numbers every frame allocates nothing
   // (a joined signature string was ~200 bytes of garbage per frame).
   const drawn = {
@@ -457,7 +458,6 @@ async function start() {
       d.w = cw; d.h = ch; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
       d.quality = hud.quality; d.scale = guard.renderScale; d.visible = shown; d.overview = tiles; d.alpha = alpha;
       if (!idle.idle) {
-        fps += (1 / dt - fps) * 0.06;
         const action = guard.sample(now, dtMs, hud.quality);
         if (action?.quality) {
           hud.setQuality(action.quality, false, false);
@@ -470,8 +470,12 @@ async function start() {
       settings.overview = ov ? { keys: ov.shown, y: OVERVIEW_PLANE_Y[drawDim] ?? 64 } : undefined;
       settings.terrainAlpha = alpha;
       renderer.draw(camera, settings, stream?.visible ?? empty);
+      draws.push(now);
       if (splash.active && (shown > 0 || (ov?.shown.length ?? 0) > 0 || !firstView)) splash.reveal();
     }
+    while (draws.length && draws[0]! <= now - 1000) draws.shift();
+    const fps = draws.length;
+    if (canvas.dataset.drawFps !== String(fps)) canvas.dataset.drawFps = String(fps);
     if (now - lastStats > 500) {
       // Diagnostics for headless checks and bug reports (draw calls, triangles, shadow cache misses).
       lastStats = now;
