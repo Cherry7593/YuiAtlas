@@ -7,6 +7,7 @@ import org.tsl.yuiatlas.core.extract.Dimension
 import org.tsl.yuiatlas.core.extract.LodGrid
 import org.tsl.yuiatlas.core.extract.SuperChunkData
 import org.tsl.yuiatlas.core.overview.OverviewColors
+import org.tsl.yuiatlas.core.overview.OverviewGrid
 import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
 import org.tsl.yuiatlas.core.vmap.VmapStore
 import org.tsl.yuiatlas.core.vmap.WorldMapStore
@@ -90,11 +91,26 @@ class OverviewRouteTest {
         }
         assertEquals(404, probe.exchange("GET", path(0, 0, 0).replace("/world/", "/nether/")).statusCode())
 
-        // a fully mapped level-0 tile is a JPEG
+        // a fully mapped level-0 tile is opaque: the smaller of PNG / JPEG (flat stone → PNG)
         st.putAll((32 until 64).flatMap { x -> (32 until 64).map { z -> sc(x, z, 64) } }, 2)
         val full = probe.exchange("GET", path(0, 1, 1))
-        assertEquals("image/jpeg", full.header("Content-Type"))
-        assertTrue(full.body().size < 64 * 1024, "flat JPEG tile is small: ${full.body().size}")
+        assertEquals("image/png", full.header("Content-Type"))
+        assertTrue(full.body().size < 16 * 1024, "flat tile is small: ${full.body().size}")
+        assertEquals(255, ImageIO.read(full.body().inputStream()).getRGB(511, 511) ushr 24)
+    }
+
+    @Test fun `opaque tiles pick the smaller encoding, tiles with holes keep alpha`() {
+        val px = OverviewGrid.PX
+        val smooth = IntArray(px * px) { i -> (0xff shl 24) or ((i % px / 2) shl 16) or ((i / px / 2) shl 8) or 0x80 }
+        val jpeg = OverviewTiles.encode(smooth)
+        assertEquals(OverviewTiles.JPEG, jpeg.contentType) // relief-like gradients: JPEG is far smaller
+        val colours = intArrayOf(0xff336699.toInt(), 0xffcc9933.toInt(), 0xff2e7d32.toInt(), 0xffeeeeee.toInt())
+        val blocky = IntArray(px * px) { i -> colours[((i % px) / 5 * 31 + (i / px) / 5 * 17) % 4] } // block-art builds
+        assertEquals(OverviewTiles.PNG, OverviewTiles.encode(blocky).contentType) // flat colour areas: PNG
+        val holes = smooth.copyOf().also { it[0] = 0 }
+        val png = OverviewTiles.encode(holes)
+        assertEquals(OverviewTiles.PNG, png.contentType)
+        assertEquals(0, ImageIO.read(png.bytes.inputStream()).getRGB(0, 0) ushr 24)
     }
 
     @Test fun `legacy single-file worlds have no overview`() {

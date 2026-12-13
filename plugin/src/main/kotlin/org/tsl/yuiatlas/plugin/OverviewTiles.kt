@@ -84,16 +84,18 @@ object OverviewTiles {
     /** 编码好的瓦片图片 */
     class Image(val bytes: ByteArray, val contentType: String)
 
-    /** 全不透明 → JPEG（体积约为 PNG 的 1/5）；含透明像素（未扫描区、末地虚空）→ 带 alpha 的 PNG */
+    /**
+     * 含透明像素（未扫描区、末地虚空）→ 带 alpha 的 PNG；全不透明时 PNG 与 JPEG（q=0.88）都编一遍取较小者：
+     * 建筑密集区的块状色面 PNG 更小，带山体阴影渐变的自然地形 JPEG 更小（实测 512² 瓦片 PNG 128 KB / JPEG 181 KB，
+     * 合成地形反之）。浏览器按 `Content-Type` 解码，两种都行。JVM 没有可靠的 WebP 编码器，故不用 WebP。
+     */
     fun encode(argb: IntArray, size: Int = OverviewGrid.PX): Image {
         val opaque = argb.all { it ushr 24 == 0xff }
         val img = BufferedImage(size, size, if (opaque) BufferedImage.TYPE_INT_RGB else BufferedImage.TYPE_INT_ARGB)
         img.setRGB(0, 0, size, size, argb, 0, size)
+        val png = ByteArrayOutputStream().also { check(ImageIO.write(img, "png", it)) { "no PNG writer" } }.toByteArray()
+        if (!opaque) return Image(png, PNG)
         val out = ByteArrayOutputStream()
-        if (!opaque) {
-            check(ImageIO.write(img, "png", out)) { "no PNG writer" }
-            return Image(out.toByteArray(), PNG)
-        }
         val writer = ImageIO.getImageWritersByFormatName("jpeg").next()
         try {
             ImageIO.createImageOutputStream(out).use { ios ->
@@ -104,7 +106,7 @@ object OverviewTiles {
         } finally {
             writer.dispose()
         }
-        return Image(out.toByteArray(), JPEG)
+        return if (out.size() < png.size) Image(out.toByteArray(), JPEG) else Image(png, PNG)
     }
 
     init {

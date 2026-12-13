@@ -489,7 +489,7 @@ ETag: "…"
 - 每张瓦片 **512×512 像素**。`level` 0 每像素 4 格（取 LOD2 帧），瓦片覆盖 2048×2048 格（32×32 超区块，半个分片）；`level` 每加 1，每像素格数翻倍：level `k` 每像素 `4·2^k` 格，瓦片边长 `T = 2048·2^k` 格，覆盖方块 `X ∈ [x·T, (x+1)·T)`、`Z ∈ [z·T, (z+1)·T)`（向下取整划分，负坐标同理）。level 7 一张覆盖 262144 格。
 - `level` 为 `0..7`，`x`/`z` 为规范十进制 i32（同 5.7.3：无 `+`、无前导零、无 `-0`），且瓦片范围换算成超区块后不越出 i32；否则 `400`。
 - 像素：图像行对应 +Z（第 0 行是最北），列对应 +X。每像素取所覆盖区域的代表地表（level 0 为该 LOD2 格；上层为四个子像素按高度取下中位数），颜色为烘焙资源里该方块向上面的贴图平均色乘群系染色（水面、熔岩取流体贴图），再按该层比例尺的高度差做西北光源的山体阴影（hillshade，水面不加阴影）。没有数据的像素透明。下界沿用 3D 的去顶棚地表。
-- 编码：整张不透明 → `Content-Type: image/jpeg`；含透明像素（未扫描区、末地虚空）→ `image/png`（带 alpha）。客户端按 `Content-Type` 或直接交给图片解码器。
+- 编码：含透明像素（未扫描区、末地虚空）→ `image/png`（带 alpha）；整张不透明时服务端取 PNG 与 JPEG 中较小的一个（`Content-Type: image/png` 或 `image/jpeg`）。客户端按 `Content-Type` 或直接交给图片解码器。
 - 瓦片内没有任何分片 → `204`（带 ETag，无实体）。其余 `200`。
 - **复合强 ETag**：`"o" + SHA-256(文本) 的前 32 个小写十六进制字符`，UTF-8 文本为 `yuiatlas-overview-v1:{resourcesHash}:{level}:{x}:{z}`，后接瓦片内每个分片（按分片 `(x, z)` 有符号升序）一行 `\n{sx},{sz},{分片 ETag，含双引号}`。`resourcesHash` 同 `/meta`，分片 ETag 同 `/shards` 清单或 WebSocket `shards`。level 0 所含分片为 `(floor(x/2), floor(z/2))`，level `k ≥ 1` 为 `sx ∈ [x·2^(k-1), (x+1)·2^(k-1))`（z 同理）。任一所含分片换代或资源包变化，该瓦片的 ETag 即变；别的分片不影响它。客户端据清单自行算出该值放进 `v=`。
 - 条件请求与版本缓存同 5.6：`If-Match` / `v=…&if-match=v` 不符 `412`；`If-None-Match` 命中 `304`；`v` 等于当前复合 ETag（去引号）时 `Cache-Control: public, max-age=604800, immutable, no-transform`，否则 `no-cache`。不支持 Range。
