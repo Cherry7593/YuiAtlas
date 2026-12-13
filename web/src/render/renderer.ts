@@ -6,7 +6,7 @@ import { boxVisible, frustumPlanes, invert, mat4, multiply, perspective, transfo
 import { Geometry, type ChunkBuffer, type LayerBuffer } from './webgl2/geometry';
 import { atmosphere, SHADOW_SIZE_FANCY, shadowMatrix, shadowSizeFor } from './webgl2/lighting';
 import { allocateMaterials, anisotropyFor, decodeMaterials } from './webgl2/materials';
-import { MAIN_FS, MAIN_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
+import { MAIN_FS, MAIN_VS, OVERVIEW_FS, OVERVIEW_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
 
 /** 'ultra' = 极清 (shadows, DPR ≤ 2, wider LOD0/LOD1); 'fancy' = 光影 (shadows, DPR ≤ 1.5); 'fast' = 流畅 (no shadows, DPR 1). */
 export type Quality = 'ultra' | 'fancy' | 'fast';
@@ -18,6 +18,10 @@ export interface RenderSettings {
   quality?: Quality;
   /** Optional dynamic resolution scale in [0.5, 1.0] (default 1.0) for the runtime FPS guardrail. */
   renderScale?: number;
+  /** 2D overview tiles to paint under the terrain (coarse first) on the plane `y`; see `stream/overviewLayer.ts`. */
+  overview?: { keys: readonly string[]; y: number };
+  /** 3D terrain opacity over the 2D overview in [0, 1] (default 1); 0 skips every mesh pass. */
+  terrainAlpha?: number;
 }
 export interface RenderStats {
   /** drawElements / drawArrays issued by the last frame (all passes). */
@@ -30,6 +34,8 @@ export interface RenderStats {
   chunks: number;
   /** Macro tiles (merged far-field meshes) drawn by the last frame. */
   macroChunks: number;
+  /** 2D overview tiles drawn by the last frame. */
+  overviewTiles: number;
 }
 export interface Renderer {
   readonly stats: RenderStats;
@@ -41,6 +47,9 @@ export interface Renderer {
   loadResources(json: BakedJson | null, signal?: AbortSignal): Promise<CompiledResources>;
   put(key: string, mesh: MeshResult): void;
   remove(key: string): void;
+  /** Uploads a 2D overview tile image covering `[x0, x0+size) × [z0, z0+size)` (replaces the same key). */
+  putOverview(key: string, image: TexImageSource, x0: number, z0: number, size: number): void;
+  removeOverview(key: string): void;
   draw(camera: Camera, settings: RenderSettings, visible: Set<string>): void;
   project(p: Vec3): [number, number] | null;
   /** Clip-space position (view-projection of the last drawn frame) without frustum culling; null before the first frame. */
@@ -222,6 +231,16 @@ export function createRenderer(canvas: HTMLCanvasElement): Renderer {
 
 const snap = (v: number) => Math.round(v / SHADOW_ANCHOR_STEP) * SHADOW_ANCHOR_STEP;
 
+/**
+ * Near / far planes of a frame. A high overview never has terrain right at the lens: the near plane follows the
+ * orbit distance (≤ 8 blocks up to 2400, then 1/300 of it), so far / near stays below ~1000 and 24-bit depth keeps
+ * about one block of precision even at the 100 000-block ceiling.
+ */
+export function depthRange(camera: Camera): [number, number] {
+  const d = camera.mode === 'fly' ? 0 : camera.distance;
+  return [Math.max(camera.near, d <= 2400 ? Math.min(8, d / 300) : d / 300), camera.far];
+}
+
 export interface RendererOptions {
   /** Clock for the shadow re-render throttle (default `performance.now`). */
   now?: () => number;
@@ -236,6 +255,10 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     const main = own(program(gl, MAIN_VS, MAIN_FS));
     const caster = own(program(gl, SHADOW_VS, SHADOW_FS));
     const sky = own(program(gl, SKY_VS, SKY_FS));
+    const ground = own(program(gl, OVERVIEW_VS, OVERVIEW_FS));
+    /** 2D overview tile textures by key. */
+    const overviewTex = new Map<string, { tex: WebGLTexture; x0: number; z0: number; size: number }>();
+    cleanup.push(() => { for (const t of overviewTex.values()) gl.deleteTexture(t.tex); overviewTex.clear(); });
     // A 1×1 placeholder keeps the shadow sampler complete; the real map is allocated at the size the active
     // quality needs on the first shadowed frame (`fast` never pays for one) and shrinks back when shadows go off.
     let shadow = shadowTarget(gl, 1);
@@ -288,7 +311,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     const mask = new Uint32Array(MASK);
     const fadeMask = new Uint32Array(MASK * 4);
     let cssW = 0, cssH = 0;
-    const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0 };
+    const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0, overviewTiles: 0 };
     /** What the cached shadow map was rendered for. */
     const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0, at: -Infinity };
     const anchor: Vec3 = [0, 0, 0];
@@ -446,16 +469,16 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       if (cfo !== focus) { focus[0] = cfo[0]; focus[1] = cfo[1]; focus[2] = cfo[2]; }
       hasEye = true;
       const focusDistance = camera.mode === 'fly' ? 0 : camera.distance;
-      // A high overview never has terrain right at the lens: a farther near plane keeps depth precision.
-      const near = Math.max(camera.near, Math.min(8, focusDistance / 300));
-      multiply(vp, perspective(proj, camera.fov, w / h, near, camera.far), viewRotation(view, f));
+      const [near, far] = depthRange(camera);
+      multiply(vp, perspective(proj, camera.fov, w / h, near, far), viewRotation(view, f));
       invert(inv, vp);
       if (settings.time !== envTime || settings.dimension !== envDimension || settings.raining !== envRaining) {
         env = atmosphere(settings.time, settings.dimension, settings.raining);
         envTime = settings.time; envDimension = settings.dimension; envRaining = settings.raining;
       }
       // `fancy` shades from a 1024² map, `ultra` from 2048²; without shadows only the 1×1 placeholder stays.
-      const wantShadows = settings.shadows && !fast && env.castsShadow;
+      const terrainSteps = Math.max(0, Math.min(16, Math.round((settings.terrainAlpha ?? 1) * 16)));
+      const wantShadows = settings.shadows && !fast && env.castsShadow && terrainSteps > 0;
       let shadows = false;
       if (wantShadows) {
         const size = shadowSizeFor(settings.quality);
@@ -637,11 +660,43 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       gl.bindVertexArray(null);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       stats.drawCalls++;
+      stats.overviewTiles = 0;
+      const tiles = settings.overview;
+      if (tiles && tiles.keys.length) {
+        // The 2D map: painted before any mesh and without depth, so resident 3D terrain always covers it.
+        ground.use();
+        gl.disable(gl.CULL_FACE);
+        gl.uniformMatrix4fv(ground.u('uViewProj'), false, vp);
+        const day = 1 - env.night;
+        gl.uniform3f(ground.u('uLight'), 0.35 + 0.65 * day, 0.37 + 0.63 * day, 0.45 + 0.55 * day);
+        gl.uniform3fv(ground.u('uFogColor'), env.horizon);
+        const fogEnd = Math.min(far, Math.max(focusDistance, tiles.y < e[1] ? e[1] - tiles.y : 0) * 1.8 + 2800);
+        gl.uniform2f(ground.u('uFog'), fogEnd * 0.66, fogEnd);
+        gl.uniform1i(ground.u('uMap'), 3);
+        gl.activeTexture(gl.TEXTURE3);
+        for (const key of tiles.keys) {
+          const t = overviewTex.get(key);
+          if (!t) continue;
+          gl.bindTexture(gl.TEXTURE_2D, t.tex);
+          gl.uniform4f(ground.u('uRect'), t.x0 - e[0], t.z0 - e[2], t.size, tiles.y - e[1]);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          stats.drawCalls++; stats.triangles += 2; stats.overviewTiles++;
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        gl.enable(gl.CULL_FACE);
+      }
+      if (terrainSteps === 0) {
+        stats.chunks = stats.macroChunks = 0;
+        gl.bindVertexArray(null);
+        dirty = false;
+        return;
+      }
 
       gl.enable(gl.DEPTH_TEST);
       gl.depthMask(true);
       main.use();
       gl.uniformMatrix4fv(main.u('uViewProj'), false, vp);
+      gl.uniform1i(main.u('uTerrainSteps'), terrainSteps);
       gl.uniformMatrix4fv(main.u('uShadowMat'), false, shadows ? mainShadow : light);
       gl.uniform3fv(main.u('uSunDir'), env.sun);
       gl.uniform3fv(main.u('uSunColor'), env.direct);
@@ -650,7 +705,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       gl.uniform1f(main.u('uSkyless'), +env.skyless);
       gl.uniform3fv(main.u('uFogColor'), env.horizon);
       // Voxy-style distant clarity: keep near & mid-field fog-free and push horizon fade far out.
-      const farFog = Math.min(camera.far, focusDistance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
+      const farFog = Math.min(far, focusDistance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
       gl.uniform2f(main.u('uFog'), farFog * 0.66, farFog);
       gl.uniform1f(main.u('uShadowOn'), shadows ? (settings.quality === 'ultra' ? 2 : 1) : 0);
       gl.uniform1f(main.u('uShadowTexel'), 1 / shadow.size);
@@ -748,6 +803,31 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
         if (r) { geo.remove(r.chunk); retiring.delete(key); dirty = true; }
         fades.delete(key);
         prevVisible.delete(key);
+      },
+      putOverview(key, image, x0, z0, size) {
+        if (dead) return;
+        const tex = overviewTex.get(key)?.tex ?? gl.createTexture();
+        if (!tex) return;
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.activeTexture(gl.TEXTURE0);
+        overviewTex.set(key, { tex, x0, z0, size });
+        dirty = true;
+      },
+      removeOverview(key) {
+        const t = overviewTex.get(key);
+        if (!t) return;
+        gl.deleteTexture(t.tex);
+        overviewTex.delete(key);
+        dirty = true;
       },
       draw,
       project(p) {

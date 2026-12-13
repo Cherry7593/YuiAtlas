@@ -335,10 +335,10 @@ describe('upload queue byte bound', () => {
     const wanted = (s.stream as unknown as { macroWants: Map<string, unknown> }).macroWants.size;
     expect(wanted).toBeGreaterThan(MAX_MACRO_TASKS * 2); // plenty more to start
     s.client.answer(); await flush(); s.pool.finishAll(); await flush();
-    // Eight finished at once: one went up, seven wait (5,600 bytes > 2,000). Only the three slots freed while the
-    // queue was still under the mark were refilled; by count alone (7 < 16) all eight would have been.
-    expect(s.queued().macroFinished.size).toBe(7);
-    expect(s.stream.memoryStats.readyBytes).toBe(5600);
+    // Twelve finished at once: one went up, eleven wait (8,800 bytes > 2,000). Only the three slots freed while the
+    // queue was still under the mark were refilled; by count alone (11 < 24) all twelve would have been.
+    expect(s.queued().macroFinished.size).toBe(MAX_MACRO_TASKS - 1);
+    expect(s.stream.memoryStats.readyBytes).toBe((MAX_MACRO_TASKS - 1) * 800);
     expect(s.client.macros.size).toBe(3);
     let t = 100, peak = 0;
     for (let frame = 0; frame < 80; frame++, t += 100) {
@@ -359,7 +359,8 @@ describe('upload queue byte bound', () => {
   it('counts a replaced mesh until its cross-fade is over', async () => {
     expect(RETIRE_ESTIMATE_MS).toBeGreaterThanOrEqual(MACRO_CROSSFADE_MS);
     const coords = grid(-16, 15, -16, 15);
-    const s = setup(coords);
+    // One batch of macro tasks fits one frame's upload count: every swap of the batch retires in the same frame.
+    const s = setup(coords, { maxMacroTasks: 8 });
     const camera = orbit(0, 0, 2600);
     let t = await settle(s, camera, 0);
     expect(s.stream.memoryStats.retiringBytes).toBe(0);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { autoPitch, Camera, MAX_DISTANCE, START_DISTANCE, START_PITCH } from '../src/render/camera';
+import { AUTO_TOP_END, AUTO_TOP_START, autoPitch, Camera, LEGACY_MAX_DISTANCE, MAX_DISTANCE, START_DISTANCE, START_PITCH, TOP_PITCH } from '../src/render/camera';
+import { depthRange } from '../src/render/renderer';
 import { Gestures } from '../src/ui/input';
 
 const W = 1000, H = 800;
@@ -36,8 +37,61 @@ describe('BlueMap-style camera', () => {
     expect(START_PITCH / DEG).toBeCloseTo(-58, 6);
     expect(autoPitch(START_DISTANCE) / DEG).toBeCloseTo(-58, 0);
     expect(c.eye()[1] - c.target[1]).toBeGreaterThan(700);
-    expect(MAX_DISTANCE).toBe(6000);
-    expect(c.far).toBeGreaterThan(MAX_DISTANCE * 2);
+    expect(MAX_DISTANCE).toBe(100_000);
+    expect(c.far).toBeGreaterThan(c.distance * 2);
+  });
+
+  it('climbs to the 100 000-block ceiling with a far plane, depth range and picking that still hold there', () => {
+    const { camera: c } = rig(0, 0, START_DISTANCE);
+    for (let i = 0; i < 40; i++) c.zoom(1.5, null);
+    settle(c, 0, 6000);
+    expect(c.distance).toBe(MAX_DISTANCE);
+    // straight down: the whole 100k-block world fits the 55° view vertically (≈ 1.04 × distance)
+    expect(c.pitch).toBeCloseTo(TOP_PITCH, 3);
+    expect(2 * c.distance * Math.tan(c.fov / 2)).toBeGreaterThan(100_000);
+    const [near, far] = depthRange(c);
+    expect(far).toBeGreaterThanOrEqual(c.distance * 1.8 + 2800); // fog end (renderer) is inside the frustum
+    expect(far / near).toBeLessThan(1000);
+    expect(near).toBeLessThan(c.eye()[1] - 320); // never clips the highest terrain
+    const centre = c.groundPoint(0, 0, H)!;
+    expect(Math.hypot(centre[0] - c.target[0], centre[2] - c.target[2])).toBeLessThan(10);
+    const corner = c.groundPoint(W / 2 - 1, H / 2 - 1, H)!; // bottom-right pixel still hits the ground plane
+    expect(Math.hypot(corner[0], corner[2])).toBeGreaterThan(30_000);
+    // close views keep the old precision
+    expect(depthRange(rig(0, 0, 100).camera)[0]).toBeLessThanOrEqual(8);
+  });
+
+  it('turns to straight down smoothly above the oblique band, and re-engages after a hand tilt', () => {
+    let prev = autoPitch(AUTO_TOP_START * 0.5);
+    for (let d = AUTO_TOP_START * 0.5; d <= AUTO_TOP_END * 2; d *= 1.02) {
+      const p = autoPitch(d);
+      expect(p).toBeLessThanOrEqual(prev + 1e-9); // never tilts back up while climbing
+      expect(prev - p).toBeLessThan(2 * DEG); // no jump
+      prev = p;
+    }
+    expect(autoPitch(AUTO_TOP_START) / DEG).toBeCloseTo(-62, 0);
+    expect(autoPitch(AUTO_TOP_END)).toBeCloseTo(TOP_PITCH, 6);
+    const { camera: c } = rig(0, 0, 800);
+    c.rotate(0, 60); // hand tilt (flatter)
+    let t = settle(c, 0);
+    expect(c.pitchFollowsZoom).toBe(false);
+    for (let i = 0; i < 12; i++) c.zoom(1.5, null);
+    t = settle(c, t);
+    expect(c.distance).toBeGreaterThan(AUTO_TOP_END);
+    expect(c.pitchFollowsZoom).toBe(true);
+    expect(c.pitch).toBeCloseTo(TOP_PITCH, 3);
+    for (let i = 0; i < 12; i++) c.zoom(1 / 1.5, null); // back down: the view flattens again
+    settle(c, t);
+    expect(c.pitch).toBeCloseTo(autoPitch(c.distance), 3);
+    expect(c.pitch).toBeGreaterThan(-70 * DEG);
+  });
+
+  it('falls back to the 3D-only ceiling without the 2D overview', () => {
+    const { camera: c } = rig(0, 0, 20_000);
+    c.setMaxDistance(LEGACY_MAX_DISTANCE);
+    expect(c.distance).toBe(LEGACY_MAX_DISTANCE);
+    c.zoom(10, null);
+    expect(c.goal.distance).toBe(LEGACY_MAX_DISTANCE);
   });
 
   it('zooming in flattens the pitch toward facades and zooming out tilts it up, until tilted by hand', () => {
