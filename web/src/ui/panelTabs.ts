@@ -36,6 +36,10 @@ export class PanelTabs {
     this.apply();
   }
 
+  dispose(): void {
+    for (const { node } of this.tabs) node.onclick = node.onkeydown = null;
+  }
+
   get current(): Pane { return this.active; }
 
   /** Shows `pane`; `focus` moves keyboard focus to its tab (arrow-key navigation). */

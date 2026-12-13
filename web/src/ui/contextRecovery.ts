@@ -27,7 +27,7 @@ export const FALLBACK_KEY = 'yuiatlas.ctx.fast';
 
 export type KeyValue = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 /** The camera pose plus the world it belongs to and when it was stored (epoch ms). */
-export interface SavedPose extends CameraPose { world: string; at: number }
+interface SavedPose extends CameraPose { world: string; at: number }
 
 /** `sessionStorage`, or null where it is unavailable. */
 export function sessionStore(): KeyValue | null {

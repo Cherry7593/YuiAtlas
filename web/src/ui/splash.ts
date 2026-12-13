@@ -1,4 +1,4 @@
-export type SplashStage = 'connect' | 'resources' | 'terrain';
+type SplashStage = 'connect' | 'resources' | 'terrain';
 
 const STAGE_TEXT: Record<SplashStage, string> = {
   connect: '正在连接世界…',
@@ -8,7 +8,7 @@ const STAGE_TEXT: Record<SplashStage, string> = {
 
 const FADE_FALLBACK_MS = 450;
 
-export interface SplashDom {
+interface SplashDom {
   root: HTMLElement;
   stage: HTMLElement | null;
 }
@@ -21,7 +21,7 @@ export class LoadingSplash {
   private readonly root: HTMLElement | null;
   private readonly stageEl: HTMLElement | null;
   private done = false;
-  private hideTimer: number | undefined;
+  private hideTimer: ReturnType<typeof setTimeout> | undefined;
   private onEnd: ((e: Event) => void) | null = null;
 
   constructor(dom: SplashDom | null) {
@@ -63,7 +63,7 @@ export class LoadingSplash {
     };
     this.onEnd = handleEnd;
     root.addEventListener('transitionend', handleEnd);
-    this.hideTimer = globalThis.setTimeout(finish, FADE_FALLBACK_MS) as unknown as number;
+    this.hideTimer = globalThis.setTimeout(finish, FADE_FALLBACK_MS);
   }
 
   /** Immediately hides the overlay (fatal errors, context loss, teardown) so notices remain visible. */

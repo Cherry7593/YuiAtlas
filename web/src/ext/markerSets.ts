@@ -14,7 +14,7 @@ export interface ShapeMarker extends Base {
   type: 'shape'; polygon: [number, number][]; minY: number; maxY: number | null;
   lineColor: string; fillColor: string; fillAlpha: number; lineWidth: number; depthTest: boolean; box: number[];
 }
-export type MapMarker = PoiMarker | LineMarker | ShapeMarker;
+type MapMarker = PoiMarker | LineMarker | ShapeMarker;
 export type VectorMarker = LineMarker | ShapeMarker;
 
 export interface MarkerSet {
@@ -44,7 +44,7 @@ const text = (x: unknown, max: number, multiline = false): x is string => typeof
 const unit = (x: unknown, fallback: number) => x === undefined ? fallback : num(x) && x >= 0 && x <= 1 ? x : NaN;
 const width = (x: unknown) => x === undefined ? 2 : num(x) && x > 0 && x <= 64 ? x : NaN;
 
-export function isColor(v: unknown): v is string {
+function isColor(v: unknown): v is string {
   if (typeof v !== 'string') return false;
   if (HEX.test(v)) return true;
   const m = RGBA.exec(v);

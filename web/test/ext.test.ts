@@ -120,6 +120,9 @@ describe('vector layer projection', () => {
   });
 
   it('caps polygon fill opacity and fades it out completely when zoomed in close', () => {
+    expect([SHAPE_FILL_MAX_ALPHA, SHAPE_FILL_FADE_START, SHAPE_FILL_FADE_END]).toEqual([0.06, 800, 2000]);
+    expect(shapeFillAlpha(1, 1100)).toBeCloseTo(0.06 * 0.15625, 8);
+    expect(shapeFillAlpha(1, 1700)).toBeCloseTo(0.06 * 0.84375, 8);
     expect(shapeFillAlpha(0, 3000)).toBe(0);
     expect(shapeFillAlpha(0.35, null)).toBe(SHAPE_FILL_MAX_ALPHA);
     expect(shapeFillAlpha(0.03, null)).toBe(0.03);

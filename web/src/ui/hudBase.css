@@ -1,0 +1,150 @@
+/*
+ * Endfield protocol UI: cold engineering-white panels, charcoal function blocks and industrial yellow
+ * accents, sharp 2px corners with 45° cuts. Overlays are solid or near-opaque fills only. Never add
+ * live blur filters here: they re-composite the WebGL canvas every frame and undo the GPU budget work
+ * (guarded by test/hudStyle.test.ts).
+ *
+ * Layout (tactical map): the four corners are anchors and the centre stays clear for the world.
+ *   top-left  identity + world picker        top-centre  reserved for YuiRoad search (.yuiroad-search--atlas)
+ *   top-right three tools + 查找/图层/显示 tabbed drawer below them
+ *   bottom-left telemetry strip (compass, X/Y/Z, camera height, FPS)
+ *   bottom-centre view-mode dock with the `?` shortcut card above it
+ *   bottom-right zoom; TSLdatapack's 群系与结构 button sits 60px to its left (.tsld-explorer--atlas)
+ *
+ * Scope rule: every element-level rule (button, select, input, svg, h1, h2, p, :focus-visible …) is
+ * confined to YuiAtlas' own containers through `:where(…)`. Third-party UI injected into
+ * `.ext-overlay` (YuiRoad, TSLdatapack …) is never touched; it themes itself from the BlueMap
+ * `--theme-*` variables declared on :root below.
+ */
+:root {
+  color-scheme: light;
+  /* BlueMap-compatible theme contract read by extension UI (YuiRoad, TSLdatapack). */
+  --theme-bg: #f6f7f9;
+  --theme-bg-light: #e4e7ec;
+  --theme-fg: #14171a;
+  --theme-fg-light: #5c646e;
+  /* Surfaces */
+  /* Extension aliases. Keep the light background / dark text pairing independent of control states. */
+  --atlas-bg: var(--theme-bg);
+  --atlas-bg-light: var(--theme-bg-light);
+  --atlas-fg: var(--theme-fg);
+  --atlas-fg-light: var(--theme-fg-light);
+  --atlas-glass: var(--glass);
+
+  --bg: #eef0f3;
+  --surface: rgb(246 247 249 / 0.96);
+  --glass: var(--surface); /* legacy alias read by YuiRoad/TSLdatapack --atlas stylesheets */
+  --solid: #ffffff;
+  --well: #eaedf1;
+  --well-strong: #dde1e7;
+  --block: #15181c;
+  --block-hover: #262b32;
+  --hover: rgb(21 24 28 / 0.06);
+  --active: rgb(21 24 28 / 0.11);
+  /* Text */
+  --ink: #14171a;
+  --muted: #5b636e;
+  --faint: #7a838f;
+  --on-block: #ffffff;
+  /* Lines */
+  --line: #d4d9e0;
+  --line-control: #8d96a1;
+  --line-strong: #15181c;
+  /* Endfield industrial yellow */
+  --accent: #ffe600;
+  --accent-ink: #8a6a00; /* 5.0:1 on white, 4.7:1 on --theme-bg */
+  --accent-soft: rgb(255 230 0 / 0.16);
+  --accent-ring: rgb(255 230 0 / 0.55);
+  /* Semantic */
+  --ok: #12a168;
+  --ok-ink: #0b7a4e;
+  --warn: #d98a00;
+  --warn-ink: #9a5f00;
+  --warn-soft: rgb(217 138 0 / 0.14);
+  --err: #d93829;
+  --err-ink: #b42318;
+  /* Elevation: crisp contact line + short, light falloff */
+  --shadow: 0 1px 0 rgb(21 24 28 / 0.07), 0 6px 16px -8px rgb(21 24 28 / 0.32);
+  --shadow-panel: 0 1px 0 rgb(21 24 28 / 0.08), 0 14px 32px -12px rgb(21 24 28 / 0.38);
+  --shadow-hard: rgb(21 24 28 / 0.16);
+  /* Type & motion */
+  --font: MiSans, 'HarmonyOS Sans SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, 'SF Mono', SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace;
+  --ease: cubic-bezier(.2, 0, 0, 1);
+  /* Geometry */
+  --r: 2px;
+  --cut: 10px;
+  /* Layout */
+  --left: max(16px, env(safe-area-inset-left)); --right: max(16px, env(safe-area-inset-right));
+  --top: max(16px, env(safe-area-inset-top)); --bottom: max(16px, env(safe-area-inset-bottom));
+  --bar: 48px; /* height of the top-left brand and the top-right tool bar */
+  --dock-h: 48px; /* bottom-centre view-mode dock */
+  --dock-w: 440px; /* its widest footprint at this breakpoint; the telemetry strip stops short of it */
+  --tele-h: 48px; /* bottom-left telemetry strip */
+  --pad-h: 100px; /* touch flight pad (two 44px rows) */
+  --reserve: 112px; /* bottom-right zoom + 群系与结构 button: drawers end above them */
+  --ext-top: 0px; /* extra top clearance when YuiRoad search drops under the top row (≤820px) */
+  --gap: 8px;
+  font: 14px/1.5 var(--font);
+  background: var(--bg); color: var(--ink);
+}
+body, main { margin: 0; position: fixed; inset: 0; overflow: hidden; }
+body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
+[hidden] { display: none !important; }
+.symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+.sr-only { position: absolute !important; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+
+/* ── Own-UI base (zero specificity, never reaches .ext-overlay) ────────── */
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer, noscript),
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *,
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *::before,
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *::after { box-sizing: border-box; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(h1, h2, p) { margin: 0; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button, select, input) { font: inherit; color: inherit; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button, select) { cursor: pointer; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button) { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; min-width: 40px; padding: 0 10px; border: 0; border-radius: var(--r); background: transparent; color: var(--ink); white-space: nowrap; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button:disabled, select:disabled) { opacity: .4; cursor: default; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(:focus-visible) { outline: 2px solid var(--line-strong); outline-offset: 1px; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(svg) { height: 19px; width: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: butt; stroke-linejoin: miter; stroke-miterlimit: 2; flex: none; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(kbd) { display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 3px; border: 1px solid var(--line-control); border-radius: 1px; background: var(--solid); color: var(--ink); font: 600 10px/1 var(--mono); }
+/* Pressed / expanded / selected: charcoal block, white label, yellow 2px baseline. */
+:where(.controls, .dock, .panel) :where(button[aria-pressed=true], button[aria-expanded=true], button[aria-selected=true]) { background-color: var(--block); color: var(--on-block); box-shadow: inset 0 -2px 0 var(--accent); }
+@media (hover: hover) {
+  :where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):hover) { background-color: var(--hover); }
+  :where(.controls, .dock, .panel) :where(button[aria-pressed=true]:not(:disabled):hover, button[aria-expanded=true]:not(:disabled):hover, button[aria-selected=true]:not(:disabled):hover) { background-color: var(--block-hover); }
+}
+/* After the hover rules so a held press shows the pressed tint even under the pointer. */
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):not([aria-pressed=true]):not([aria-expanded=true]):not([aria-selected=true]):active) { background-color: var(--active); }
+@media (prefers-reduced-motion: no-preference) {
+  :where(.corner, .controls, .dock, .panel, .zoom, .hint, #flight, .ext-layer) :where(button, select, .search, .switch input),
+  .panel .switch input::before { transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease), box-shadow 140ms var(--ease), transform 140ms var(--ease); }
+}
+
+#map, #pins { position: absolute; inset: 0; width: 100%; height: 100%; }
+#map { display: block; touch-action: none; cursor: grab; background: linear-gradient(180deg, #5d97e2 0%, #9dc4ee 52%, #c5ddf5 100%); }
+#map:active { cursor: grabbing; }
+#map:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#map[data-mode=fly] { cursor: crosshair; }
+
+.glass { position: absolute; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
+
+/*
+ * 45° cut plates: drawn on pseudo layers so content, focus rings and scrollbars are never clipped.
+ * Each plate cuts the corner that faces the open map: brand ↘, telemetry ↗, dock ↖↗.
+ */
+.brand, .splash-card, .coord-badge, .dock { isolation: isolate; background: none; border: 0; border-radius: 0; box-shadow: none; }
+.brand::before, .splash-card::before, .brand::after, .splash-card::after, .coord-badge::before, .coord-badge::after, .dock::before, .dock::after { content: ''; position: absolute; inset: 0; pointer-events: none;
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%); }
+.brand::before, .splash-card::before, .coord-badge::before, .dock::before {
+  z-index: -1; border: 1px solid var(--line);
+  background: linear-gradient(315deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box, var(--surface) border-box;
+}
+.brand::after, .splash-card::after, .coord-badge::after, .dock::after { z-index: -2; background: var(--shadow-hard); transform: translate(2px, 2px); }
+.coord-badge::before, .coord-badge::after { clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%); }
+.coord-badge::before { background: linear-gradient(225deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box, var(--surface) border-box; }
+.dock::before, .dock::after { clip-path: polygon(var(--cut) 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%, 0 var(--cut)); }
+.dock::before { background:
+    linear-gradient(var(--accent), var(--accent)) top center / 32px 3px no-repeat border-box,
+    linear-gradient(135deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box,
+    linear-gradient(225deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box,
+    var(--surface) border-box; }

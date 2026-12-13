@@ -8,7 +8,13 @@ import type { Vec3 } from '../render/math';
 import type { LayerStore } from './layers';
 import { EXT_PATH, type MarkerSetSpec } from './markerSets';
 
-export type BridgeEvent = 'ready' | 'worldChanged' | 'cameraMove';
+interface Events {
+  ready: YuiAtlasBridge;
+  worldChanged: string | null;
+  cameraMove: CameraState;
+}
+type BridgeEvent = keyof Events;
+type Listener<K extends BridgeEvent> = (value: Events[K]) => void;
 
 /** Camera pose for extensions: position is the orbit focus (or the eye while flying); angles in degrees. */
 export interface CameraState { mode: ViewMode; x: number; y: number; z: number; yaw: number; pitch: number; distance: number }
@@ -23,7 +29,7 @@ export interface YuiAtlasBridge {
   project(x: number, y: number, z: number): [number, number] | null;
   addClientLayer(id: string, spec: MarkerSetSpec): void;
   removeClientLayer(id: string): void;
-  on(event: BridgeEvent, listener: (...args: any[]) => void): () => void;
+  on<K extends BridgeEvent>(event: K, listener: Listener<K>): () => void;
   getOverlayRoot(): HTMLElement;
 }
 
@@ -31,7 +37,7 @@ declare global {
   interface Window { yuiAtlas?: YuiAtlasBridge }
 }
 
-export interface BridgeHost {
+interface BridgeHost {
   camera: Camera;
   layers: LayerStore;
   world(): string | null;
@@ -44,21 +50,22 @@ export interface BridgeHost {
 const DEG = 180 / Math.PI;
 const EVENTS: readonly BridgeEvent[] = ['ready', 'worldChanged', 'cameraMove'];
 
-export function cameraState(camera: Camera): CameraState {
+function cameraState(camera: Camera): CameraState {
   const [x, y, z] = camera.mode === 'fly' ? camera.flyPos : camera.target;
   return { mode: camera.mode, x, y, z, yaw: camera.yaw * DEG, pitch: camera.pitch * DEG, distance: camera.distance };
 }
 
 /** The bridge object and its private emitter. A throwing listener is logged and never breaks the map loop. */
-export function createBridge(host: BridgeHost): { bridge: YuiAtlasBridge; emit(event: BridgeEvent, ...args: unknown[]): void; listening(event: BridgeEvent): boolean } {
-  const listeners = new Map<BridgeEvent, Set<(...args: any[]) => void>>(EVENTS.map(e => [e, new Set()]));
+export function createBridge(host: BridgeHost) {
+  // Heterogeneous subscriptions are erased only here; both public boundaries enforce the payload.
+  const listeners = new Map<BridgeEvent, Set<Listener<BridgeEvent>>>(EVENTS.map(e => [e, new Set()]));
   let ready = false;
   // Events emitted from inside a listener (e.g. selectWorld in worldChanged) are queued, so every
   // listener sees every event in the same order.
-  const queue: [BridgeEvent, unknown[]][] = [];
+  const queue: [BridgeEvent, Events[BridgeEvent]][] = [];
   let dispatching = false;
-  const call = (fn: (...args: any[]) => void, args: unknown[]) => {
-    try { fn(...args); } catch (err) { console.error('YuiAtlas extension listener failed', err); }
+  const call = (fn: Listener<BridgeEvent>, value: Events[BridgeEvent]) => {
+    try { fn(value); } catch (err) { console.error('YuiAtlas extension listener failed', err); }
   };
   const finite = (...v: unknown[]) => v.every(n => typeof n === 'number' && Number.isFinite(n));
   const bridge: YuiAtlasBridge = Object.freeze({
@@ -77,21 +84,25 @@ export function createBridge(host: BridgeHost): { bridge: YuiAtlasBridge; emit(e
     project: (x: number, y: number, z: number) => finite(x, y, z) ? host.project([x, y, z]) : null,
     addClientLayer: (id: string, spec: MarkerSetSpec) => host.layers.addClient(id, spec),
     removeClientLayer: (id: string) => host.layers.removeClient(id),
-    on(event: BridgeEvent, listener: (...args: any[]) => void) {
+    on<K extends BridgeEvent>(event: K, callback: Listener<K>) {
+      const listener = callback as Listener<BridgeEvent>;
       const set = listeners.get(event);
       if (!set || typeof listener !== 'function') throw new TypeError(`yuiAtlas.on: unknown event ${String(event)}`);
       set.add(listener);
       // Late subscribers (extensions load after start-up) still get 'ready', asynchronously like everyone else.
-      if (event === 'ready' && ready) queueMicrotask(() => { if (set.has(listener)) call(listener, [bridge]); });
+      if (event === 'ready' && ready) queueMicrotask(() => { if (set.has(listener)) call(listener, bridge); });
       return () => { set.delete(listener); };
     },
     getOverlayRoot: () => host.overlayRoot(),
   });
   return {
     bridge,
-    emit(event, ...args) {
-      if (event === 'ready') { if (ready) return; ready = true; args = [bridge]; }
-      queue.push([event, args]);
+    emit(...args: ['ready'] | ['worldChanged', Events['worldChanged']] | ['cameraMove', CameraState]) {
+      if (args[0] === 'ready') {
+        if (ready) return;
+        ready = true;
+        queue.push(['ready', bridge]);
+      } else queue.push(args);
       if (dispatching) return;
       dispatching = true;
       try {
@@ -100,7 +111,11 @@ export function createBridge(host: BridgeHost): { bridge: YuiAtlasBridge; emit(e
         }
       } finally { dispatching = false; }
     },
-    listening: event => listeners.get(event)!.size > 0,
+    listening: (event: BridgeEvent) => listeners.get(event)!.size > 0,
+    dispose() {
+      for (const set of listeners.values()) set.clear();
+      queue.length = 0;
+    },
   };
 }
 
@@ -117,16 +132,16 @@ const loadedOnPage = new Set<string>();
  * (resolved against the page base, so sub-path proxies work) are accepted; a missing manifest
  * (static hosting, older server) or any malformed entry is skipped silently. Returns how many tags were added.
  */
-export async function loadExtensions(fetchFn: FetchFn, base: string, doc: ExtensionDocument, loaded = loadedOnPage): Promise<number> {
+export async function loadExtensions(fetchFn: FetchFn, base: string, doc: ExtensionDocument, loaded = loadedOnPage, signal?: AbortSignal): Promise<number> {
   let manifest: unknown;
   try {
-    const r = await fetchFn(apiUrl(base, 'api/v1/ext/manifest.json'), { cache: 'no-cache' });
+    const r = await fetchFn(apiUrl(base, 'api/v1/ext/manifest.json'), { cache: 'no-cache', signal });
     if (!r.ok) return 0;
     manifest = await r.json();
   } catch {
     return 0;
   }
-  if (manifest === null || typeof manifest !== 'object') return 0;
+  if (signal?.aborted || manifest === null || typeof manifest !== 'object') return 0;
   const origin = new URL(base).origin;
   const urls = (list: unknown) => [...new Set((Array.isArray(list) ? list : [])
     .filter((p): p is string => typeof p === 'string' && EXT_PATH.test(p))

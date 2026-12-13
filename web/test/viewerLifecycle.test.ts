@@ -1,0 +1,79 @@
+import { describe, expect, it, vi } from 'vitest';
+import { markerSync } from '../src/ext/markerSync';
+import { MapUpdates } from '../src/net/mapUpdates';
+import { initRenderer } from '../src/render/renderer';
+import { fakeGl } from './fakeGl';
+
+describe('per-world publications', () => {
+  it('waits for the first view, then serializes bursts and discards obsolete follow-ups on disposal', async () => {
+    const runs: (() => void)[] = [];
+    const updateShards = vi.fn(() => new Promise<void>(resolve => runs.push(resolve)));
+    const client = { state: 'ready' as const, sharded: true, etag: '"0"', open: vi.fn(), mapUpdated: vi.fn(), updateShards };
+    const queue = new MapUpdates('world', client, vi.fn(), vi.fn());
+    const a = { x: 1, z: 1, count: 1, etag: '"a"' };
+    const b = { ...a, etag: '"b"' };
+    queue.queue('"1"', [], [a]);
+    queue.queue('"2"', [], [b]);
+    expect(updateShards).not.toHaveBeenCalled();
+    queue.settle();
+    expect(updateShards).toHaveBeenCalledWith('"2"', [b], undefined);
+    queue.queue('"3"', [], [a]);
+    queue.changed(false);
+    expect(updateShards).toHaveBeenCalledTimes(1);
+    runs.shift()!();
+    await Promise.resolve(); await Promise.resolve();
+    expect(updateShards).toHaveBeenLastCalledWith('"3"', [a], undefined);
+    queue.queue('"4"', [], [b]);
+    queue.dispose();
+    runs.shift()!();
+    await Promise.resolve(); await Promise.resolve();
+    expect(updateShards).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops late marker results and cancels a queued refresh when leaving a world', async () => {
+    const abort = new AbortController();
+    const api = { markerSets: vi.fn(async () => ({})) };
+    const layers = { setServer: vi.fn(() => true) };
+    const refresh = markerSync(api, layers, 'one', abort.signal);
+    const first = refresh();
+    void refresh();
+    abort.abort();
+    await first;
+    expect(layers.setServer).not.toHaveBeenCalled();
+    expect(api.markerSets).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WebGL ownership', () => {
+  const canvas = {} as HTMLCanvasElement;
+  it('releases previously linked programs and partial shaders if a later shader fails', () => {
+    const fake = fakeGl();
+    let count = 0;
+    const gl = new Proxy(fake.gl, { get(target, key) {
+      return key === 'getShaderParameter' ? () => ++count < 4 : Reflect.get(target, key);
+    } });
+    expect(() => initRenderer(canvas, gl)).toThrow();
+    expect(fake.count('createProgram')).toBe(2);
+    expect(fake.count('deleteProgram')).toBe(2);
+    expect(fake.count('deleteShader')).toBe(4);
+  });
+
+  it('releases a failed upload immediately and all remaining resources exactly once', () => {
+    const fake = fakeGl();
+    let fail = false;
+    const gl = new Proxy(fake.gl, { get(target, key) {
+      if (fail && key === 'texImage2D') return () => { throw new Error('upload'); };
+      return Reflect.get(target, key);
+    } });
+    const renderer = initRenderer(canvas, gl);
+    const before = fake.count('deleteTexture');
+    fail = true;
+    expect(() => renderer.putOverview('tile', {} as TexImageSource, 0, 0, 1)).toThrow('upload');
+    expect(fake.count('deleteTexture')).toBe(before + 1);
+    renderer.dispose();
+    renderer.dispose();
+    for (const kind of ['Texture', 'Framebuffer', 'Program', 'Buffer', 'VertexArray']) {
+      expect(fake.count('delete' + kind), kind).toBe(fake.count('create' + kind));
+    }
+  });
+});

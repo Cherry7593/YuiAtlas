@@ -8,7 +8,8 @@ import type { Camera } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import type { LayerStore } from './layers';
 import { anchorOf, inRange, poiInRange, type PoiMarker, type VectorMarker } from './markerSets';
-import { clipView, drawVectors, mayShow, type Clip } from './vectorLayer';
+import { drawVectors, mayShow } from './vectorLayer';
+import { clipView, type Clip, type ClipView } from './vectorProjection';
 
 /** At most this many POI elements are placed per frame (distance culling normally keeps far fewer). */
 const MAX_PINS = 400;
@@ -41,10 +42,13 @@ export class ExtOverlay {
   private openMarker: PoiMarker | null = null;
   private openPoint: Vec3 | null = null;
   private version = -1;
-  /** View the overlay was last painted for (eye xyz, yaw, pitch, fov, w, h, dpr, store version); NaN = repaint. */
-  private readonly shown = new Float64Array(10).fill(NaN);
+  private popupDirty = false;
   private readonly eye: Vec3 = [0, 0, 0];
   private painted = false;
+  private readonly events = new AbortController();
+  private readonly point: Vec3 = [0, 0, 0];
+  private readonly visible: VectorMarker[] = [];
+  private readonly visiblePins = new Set<string>();
 
   constructor(private readonly store: LayerStore, private readonly listedChanged: () => void) {
     const map = document.getElementById('map')!;
@@ -61,27 +65,34 @@ export class ExtOverlay {
     map.after(this.layer);
     (document.getElementById('pins') ?? this.layer).after(this.root);
     this.toggles = document.getElementById('ext-layers')!;
-    map.addEventListener('pointerdown', () => this.close());
-    document.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); });
+    const { signal } = this.events;
+    map.addEventListener('pointerdown', () => this.close(), { signal });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); }, { signal });
+  }
+
+  dispose(): void {
+    this.events.abort();
+    this.layer.remove();
+    this.root.remove();
+    this.toggles.replaceChildren();
+    this.canvas.width = this.canvas.height = 0;
+    this.pins.clear();
+    this.toggleRows.clear();
   }
 
   /** Listed markers of visible layers, in the shape of the 查找 · 地标 index (not pinned there). */
   listed(): Marker[] { return this.listedPlaces; }
 
-  get needsUpdate(): boolean { return this.store.version !== this.version || Number.isNaN(this.shown[0]); }
+  get needsUpdate(): boolean { return this.store.version !== this.version || this.popupDirty; }
 
-  update(camera: Camera, clip: Clip, project: (p: Vec3) => [number, number] | null, projectionChanged = false): void {
+  update(camera: Camera, clip: Clip, project: (p: Vec3) => [number, number] | null): void {
     if (this.store.version !== this.version) this.rebuild();
     const w = this.layer.clientWidth, h = this.layer.clientHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
-    // Compared field by field every frame: no signature string, no eye array while the view is still.
-    const eye = camera.eye(this.eye), s = this.shown;
-    // A dirty update between draws may have seen this pose with the previous clip matrix.
-    if (!projectionChanged && eye[0] === s[0] && eye[1] === s[1] && eye[2] === s[2] && camera.yaw === s[3] && camera.pitch === s[4] &&
-        camera.fov === s[5] && w === s[6] && h === s[7] && dpr === s[8] && this.version === s[9]) return;
-    s[0] = eye[0]; s[1] = eye[1]; s[2] = eye[2]; s[3] = camera.yaw; s[4] = camera.pitch; s[5] = camera.fov;
-    s[6] = w; s[7] = h; s[8] = dpr; s[9] = this.version;
-    this.paint(eye, clip, w, h, dpr);
-    this.place(eye, clip, project, w, h);
+    this.popupDirty = false;
+    const eye = camera.eye(this.eye);
+    const view = this.pois.length || this.vectors.length ? clipView(clip, w, h, eye) : null;
+    this.paint(eye, clip, w, h, dpr, view);
+    this.place(eye, view, project, w, h);
   }
 
   private rebuild(): void {
@@ -129,10 +140,13 @@ export class ExtOverlay {
     this.toggles.hidden = !list.length;
   }
 
-  private paint(eye: Vec3, clip: Clip, w: number, h: number, dpr: number): void {
+  private paint(eye: Vec3, clip: Clip, w: number, h: number, dpr: number, view: ClipView | null): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    const visible = this.vectors.filter(m => inRange(m, eye));
+    const visible = this.visible;
+    let n = 0;
+    for (const m of this.vectors) if (inRange(m, eye)) visible[n++] = m;
+    visible.length = n;
     const pw = Math.max(1, Math.round(w * dpr)), ph = Math.max(1, Math.round(h * dpr));
     if (!visible.length) {
       if (this.painted) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, this.canvas.width, this.canvas.height); this.painted = false; }
@@ -140,21 +154,22 @@ export class ExtOverlay {
     }
     if (this.canvas.width !== pw) this.canvas.width = pw;
     if (this.canvas.height !== ph) this.canvas.height = ph;
-    drawVectors(ctx, visible, clip, w, h, dpr, eye);
+    drawVectors(ctx, visible, clip, w, h, dpr, eye, view);
     this.painted = true;
   }
 
-  private place(eye: Vec3, clip: Clip, project: (p: Vec3) => [number, number] | null, w: number, h: number): void {
+  private place(eye: Vec3, view: ClipView | null, project: (p: Vec3) => [number, number] | null, w: number, h: number): void {
     if (!this.pois.length && !this.pins.size && !this.openPoint) return;
-    const shown = new Set<string>();
+    const shown = this.visiblePins;
+    shown.clear();
     // Thousands of POIs: range and view are checked inline (no array, no call into the renderer) and only the few
     // that may be on screen get the exact projection.
-    const view = this.pois.length ? clipView(clip, w, h, eye) : null;
     const ex = eye[0], ey = eye[1], ez = eye[2];
     for (const { key, m } of this.pois) {
       if (shown.size >= MAX_PINS) break;
       if (!poiInRange(m, ex, ey, ez) || (view && !mayShow(view, m.x, m.y, m.z))) continue;
-      const pos = project([m.x, m.y, m.z]);
+      this.point[0] = m.x; this.point[1] = m.y; this.point[2] = m.z;
+      const pos = project(this.point);
       if (!pos || pos[0] < -64 || pos[1] < -64 || pos[0] > w + 64 || pos[1] > h + 64) continue;
       const pin = this.pins.get(key) ?? this.pin(key, m);
       const ax = m.iconUrl ? m.iconAnchorX : DOT_ANCHOR, ay = m.iconUrl ? m.iconAnchorY : DOT_ANCHOR;
@@ -192,7 +207,7 @@ export class ExtOverlay {
     this.popupTitle.textContent = m.label;
     this.popupDetail.textContent = m.detail ?? '';
     this.popupDetail.hidden = !m.detail;
-    this.openKey = key; this.openPoint = anchorOf(m); this.shown[0] = NaN;
+    this.openKey = key; this.openPoint = anchorOf(m); this.popupDirty = true;
     this.popup.hidden = false;
   }
 
