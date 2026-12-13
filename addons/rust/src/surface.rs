@@ -15,7 +15,7 @@ use crate::model::{Chunk, Coord, Grid, Name, Section, Surface, SurfaceSection, U
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub const DIM_OVERWORLD: u8 = 0;
 pub const DIM_NETHER: u8 = 1;
 pub const DIM_END: u8 = 2;
@@ -277,13 +277,21 @@ impl<'a> ChunkView<'a> {
         {
             return Some(b);
         }
-        let mut nearest: Option<i32> = None;
-        for &s in &self.biome_secs {
-            if nearest.is_none_or(|n| (s - sy).abs() < (n - sy).abs()) {
-                nearest = Some(s);
+        let split = self.biome_secs.partition_point(|&s| s < sy);
+        let n = match (
+            self.biome_secs[..split].last(),
+            self.biome_secs[split..].first(),
+        ) {
+            (Some(&lo), Some(&hi)) => {
+                if sy - lo <= hi - sy {
+                    lo
+                } else {
+                    hi
+                }
             }
-        }
-        let n = nearest?;
+            (Some(&only), None) | (None, Some(&only)) => only,
+            (None, None) => return None,
+        };
         let ly = if n < sy { 15 } else { 0 };
         section_biome(self.section(n)?, lx, ly, lz)
     }
@@ -369,7 +377,6 @@ struct Job<'a> {
     default_sky: u8,
     views: Vec<Option<ChunkView<'a>>>,
     top: Vec<i32>,
-    floor: Vec<i32>,
     missing: Vec<bool>,
     min_floor: Vec<i32>,
     threshold: Vec<i32>,
@@ -398,11 +405,10 @@ impl<'a> Job<'a> {
             end: config.dim == DIM_END,
             default_sky: config.default_sky(),
             views,
-            top: vec![0; n],
-            floor: vec![0; n],
+            top: vec![NONE; n],
             missing: vec![false; n],
             min_floor: vec![NO_FLOOR; n],
-            threshold: vec![0; n],
+            threshold: vec![NO_FLOOR; n],
             air: Arc::from(AIR_NAME),
             plains: Arc::from(DEFAULT_BIOME),
         }
@@ -435,43 +441,35 @@ impl<'a> Job<'a> {
     }
 
     fn compute_columns(&mut self) {
+        let keep_all_exposed =
+            self.config.dim == DIM_NETHER || self.end || self.config.include_deep_caves;
+        let mut floor = if keep_all_exposed {
+            Vec::new()
+        } else {
+            vec![NO_FLOOR; GU * GU]
+        };
         for c in 0..GU * GU {
-            let analysed = self.view(c).map(|v| {
-                let (lx, lz) = (lx_of(c), lz_of(c));
-                let t = self.column_top(v, lx, lz);
-                (
-                    t,
-                    if t == NONE {
-                        NO_FLOOR
-                    } else {
-                        self.opaque_floor(v, lx, lz, t)
-                    },
-                )
-            });
-            let (t, f) = match analysed {
-                Some(r) => r,
-                None => {
-                    self.missing[c] = true;
-                    (NONE, NO_FLOOR)
-                }
+            let Some(v) = self.view(c) else {
+                self.missing[c] = true;
+                continue;
             };
-            self.top[c] = t;
-            self.floor[c] = f;
+            let (lx, lz) = (lx_of(c), lz_of(c));
+            let top = self.column_top(v, lx, lz);
+            if !keep_all_exposed && top != NONE {
+                floor[c] = self.opaque_floor(v, lx, lz, top);
+            }
+            self.top[c] = top;
         }
-        let keep_all_exposed = self.config.dim == DIM_NETHER
-            || self.config.dim == DIM_END
-            || self.config.include_deep_caves;
+        if keep_all_exposed {
+            return;
+        }
         for z in 0..W {
             for x in 0..W {
                 let c = col(x, z);
-                if keep_all_exposed {
-                    self.threshold[c] = NO_FLOOR;
-                    continue;
-                }
-                let mut mf = self.floor[c];
+                let mut mf = floor[c];
                 for n in [c - 1, c + 1, c - GU, c + GU] {
                     if !self.missing[n] {
-                        mf = mf.min(self.floor[n]);
+                        mf = mf.min(floor[n]);
                     }
                 }
                 self.min_floor[c] = mf;
@@ -632,10 +630,13 @@ impl<'a> Job<'a> {
         if sky_min_sy < min_sy {
             y_lo = (sky_min_sy << 4).max(v.min_y);
         }
-        let mut positions: Vec<u16> = Vec::new();
-        let mut lights: Vec<u8> = Vec::new();
         for sy in (y_lo >> 4)..=(y_hi >> 4) {
-            let mut states: Vec<Name> = Vec::new();
+            if v.section_all_air(sy) {
+                continue;
+            }
+            let mut positions = Vec::new();
+            let mut lights = Vec::new();
+            let mut states = Vec::new();
             for ly in 0..16 {
                 let y = (sy << 4) + ly;
                 for lz in 0..16 {
@@ -667,9 +668,9 @@ impl<'a> Job<'a> {
                     x: lcx as u8,
                     z: lcz as u8,
                     y: sy as i16,
-                    positions: std::mem::take(&mut positions),
+                    positions,
                     states,
-                    lights: std::mem::take(&mut lights),
+                    lights,
                     biomes: self.biome_grid(v, sy),
                 });
             }

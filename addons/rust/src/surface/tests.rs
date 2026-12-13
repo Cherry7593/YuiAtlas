@@ -902,6 +902,47 @@ fn biome_falls_back_to_the_nearest_section_with_biomes() {
     );
 }
 
+#[test]
+fn biome_fallback_clamps_to_the_nearest_face_and_breaks_ties_downward() {
+    let mut chunk = Chunk::new();
+    for (sy, biome) in [(-2, "minecraft:ocean"), (2, "minecraft:desert")] {
+        let mut s = Section {
+            biomes: vec![Arc::from(DEFAULT_BIOME), Arc::from(biome)],
+            biome_indices: vec![0; BIOMES],
+            ..Section::default()
+        };
+        let edge = if sy < 0 { 48 } else { 0 };
+        s.biome_indices[edge..edge + 16].fill(1);
+        chunk.insert(sy, s);
+    }
+    let view = ChunkView::new(&chunk, &mut HashMap::new());
+    let sample = |y| view.biome(0, y, 0).unwrap().as_ref();
+    assert_eq!(sample(-33), DEFAULT_BIOME);
+    assert_eq!(sample(-1), "minecraft:ocean");
+    assert_eq!(sample(0), "minecraft:ocean");
+    assert_eq!(sample(15), "minecraft:ocean");
+    assert_eq!(sample(16), "minecraft:desert");
+    assert_eq!(sample(48), DEFAULT_BIOME);
+}
+
+#[test]
+fn sparse_end_chunk_emits_only_non_air_sections_in_y_order() {
+    let mut chunk = Chunk::new();
+    for (sy, name) in [(-3, END_STONE), (-1, AIR_S), (2, END_STONE)] {
+        chunk.insert(
+            sy,
+            Section {
+                states: vec![Arc::from(name)],
+                ..Section::default()
+            },
+        );
+    }
+    let data = extract((-1, -1), DIM_END, &HashMap::from([((-1, -1), chunk)]));
+    let emitted: Vec<_> = data.sections.iter().map(|s| (s.x, s.z, s.y)).collect();
+    assert_eq!(emitted, [(3, 3, -3), (3, 3, 2)]);
+    assert_eq!(lod(&data, 4).heights[15], 47);
+}
+
 // ---- end ------------------------------------------------------------------------------------
 
 #[test]
@@ -1085,7 +1126,10 @@ fn multi_story_floating_machine_with_thick_floors_and_upper_water_reaches_real_g
         Some(constant_nibbles(15)),
         |x, y, z| {
             let m = (20..=39).contains(&x) && (20..=39).contains(&z);
-            if m && ((158..=160).contains(&y) || (135..=140).contains(&y) || (113..=114).contains(&y)) {
+            if m && ((158..=160).contains(&y)
+                || (135..=140).contains(&y)
+                || (113..=114).contains(&y))
+            {
                 STONE
             } else if (m && y == 115) || (56..=62).contains(&y) {
                 WATER_S

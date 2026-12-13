@@ -99,10 +99,10 @@ impl<'a> Cur<'a> {
         let len = u16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]) as usize;
         self.pos += 2;
         self.need(len)?;
-        let (start, stop) = (self.pos, self.pos + len);
-        validate_mutf8(&self.buf[start..stop], start)?;
-        self.pos = stop;
-        Ok((start, stop))
+        let (start, end) = (self.pos, self.pos + len);
+        validate_mutf8(&self.buf[start..end], start)?;
+        self.pos = end;
+        Ok((start, end))
     }
 
     fn array_len(&mut self, elem: usize, what: &str) -> Result<usize> {
@@ -164,6 +164,10 @@ impl<'a> Cur<'a> {
                 type_name(et),
                 self.remaining()
             );
+        }
+        // For numeric tags the validated minimum is exact; there are no nested lengths or strings.
+        if matches!(et, BYTE..=DOUBLE) {
+            return self.advance(n as usize * min);
         }
         for _ in 0..n {
             self.skip_payload(et, depth)?;
@@ -271,14 +275,6 @@ pub fn decode_mutf8(s: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// True when the (validated) modified-UTF-8 key decodes to the ASCII literal `lit`.
-fn key_is(raw: &[u8], lit: &str) -> bool {
-    if raw == lit.as_bytes() {
-        return true;
-    }
-    !raw.is_ascii() && raw.len() <= lit.len() * 3 && decode_mutf8(raw) == lit
-}
-
 /// Validates the whole document and returns the root compound (`NbtReader.readRootCompound`).
 /// A leading TAG_End yields an empty compound; trailing bytes after the root are ignored.
 pub fn root(buf: &[u8]) -> Result<Tag> {
@@ -352,9 +348,22 @@ impl<'a> Doc<'a> {
     pub fn get<const N: usize>(&self, t: Option<Tag>, keys: [&str; N]) -> Result<[Option<Tag>; N]> {
         let mut out = [None; N];
         if let Some(t) = t {
+            // One UTF-16 unit takes at most three modified UTF-8 bytes. Ignore unrelated
+            // long keys and decode overlong forms only once per entry, not once per key.
+            let max_bytes = keys.iter().map(|key| key.len()).max().unwrap_or(0) * 3;
             self.for_each_entry(t, |k, v| {
+                if k.len() > max_bytes {
+                    return Ok(());
+                }
+                let decoded;
+                let bytes = if k.is_ascii() {
+                    k
+                } else {
+                    decoded = decode_mutf8(k);
+                    decoded.as_bytes()
+                };
                 for (i, key) in keys.iter().enumerate() {
-                    if key_is(k, key) {
+                    if bytes == key.as_bytes() {
                         out[i] = Some(v);
                     }
                 }
@@ -733,6 +742,39 @@ mod tests {
     }
 
     #[test]
+    fn numeric_lists_skip_exactly_their_payload() {
+        for (ty, width) in [
+            (BYTE, 1),
+            (SHORT, 2),
+            (INT, 4),
+            (LONG, 8),
+            (FLOAT, 4),
+            (DOUBLE, 8),
+        ] {
+            let mut buf = vec![COMPOUND, 0, 0, LIST, 0, 1, b'l', ty, 0, 0, 0, 2];
+            buf.extend(std::iter::repeat_n(0xff, 2 * width));
+            assert!(
+                root(&buf[..buf.len() - 1])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exceeds remaining")
+            );
+            buf.extend_from_slice(&[BYTE, 0, 1, b'x', 42, END]);
+            let d = Doc::new(&buf);
+            let [list, x] = d.get(Some(root(&buf).unwrap()), ["l", "x"]).unwrap();
+            assert_eq!(d.list_header(list.unwrap()), (ty, 2));
+            assert_eq!(d.int(x), Some(42));
+        }
+        // String lists still validate each element even if the size lower bound fits.
+        assert!(
+            root(&[
+                COMPOUND, 0, 0, LIST, 0, 0, STRING, 0, 0, 0, 1, 0, 1, 0xff, END
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn enforces_depth_limit() {
         fn nested(levels: usize) -> Vec<u8> {
             // root compound counts as depth 1; each nested compound adds one.
@@ -793,7 +835,14 @@ mod tests {
         // Overlong 'Y' (C1 99) is accepted and decodes to "Y", so it matches the key lookup.
         let buf = with_key(&[0xC1, 0x99]);
         let r = root(&buf).unwrap();
-        let [y] = Doc::new(&buf).get(Some(r), ["Y"]).unwrap();
+        let [y, other, repeated] = Doc::new(&buf).get(Some(r), ["Y", "other", "Y"]).unwrap();
+        assert_eq!(Doc::new(&buf).int(y), Some(5));
+        assert_eq!(y, repeated);
+        assert_eq!(other, None);
+        let buf = with_key(&[0xe0, 0x81, 0x99]);
+        let [y] = Doc::new(&buf)
+            .get(Some(root(&buf).unwrap()), ["Y"])
+            .unwrap();
         assert_eq!(Doc::new(&buf).int(y), Some(5));
         // A lone surrogate is representable in Java; decoding is lossy but never fails.
         assert_eq!(decode_mutf8(&[0xED, 0xA0, 0x80]), "\u{FFFD}");

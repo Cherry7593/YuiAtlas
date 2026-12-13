@@ -1,19 +1,21 @@
 //! A shard is the atomic publication unit. Within it, read ordered tile windows and their halos,
 //! extract in parallel, encode in palette order, and compress in parallel before ordered commit.
+mod checkpoint;
+
 use crate::{
     Dimension, Scan,
-    anvil::Region,
+    anvil::{HEADER_BYTES, Region},
     model::{Chunk, Coord, Name, Section},
     surface,
     vmap::{self, Palette, Writer},
 };
 use anyhow::{Context, Result, ensure};
+use checkpoint::Checkpoint;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -151,29 +153,7 @@ fn deps(c: Coord, regions: &Catalog) -> Dependencies {
     std::array::from_fn(|i| regions.get(&nearby(c, i)).cloned())
 }
 
-#[derive(Serialize, Deserialize)]
-struct Checkpoint {
-    version: u32,
-    source: PathBuf,
-    header: Vec<u8>,
-    regions: BTreeMap<String, Dependencies>,
-}
-fn header_bytes(p: &Path) -> Result<Vec<u8>> {
-    let mut b = [0; 128];
-    File::open(p)?.read_exact(&mut b)?;
-    Ok(b.to_vec())
-}
-fn save_checkpoint(path: &Path, c: &Checkpoint) -> Result<()> {
-    let dir = path.parent().unwrap();
-    let mut tmp = vmap::temp_in(dir)?;
-    serde_json::to_writer(&mut tmp, &c)?;
-    tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
+const REGIONS_PER_SHARD: i32 = vmap::SHARD_SPAN / vmap::REGION_SPAN;
 const MIB: usize = 1 << 20;
 const INITIAL_CHUNK_BYTES: usize = 256 << 10;
 const DEFAULT_MAX_THREADS: usize = 32;
@@ -212,11 +192,17 @@ fn job_count<T>(jobs: &[T], budget: usize, weight: impl Fn(&T) -> usize) -> usiz
         .count()
 }
 
+/// Slot order is part of palette ID assignment: z rows, then x within each row.
+fn tile_chunks((x, z): Coord) -> impl Iterator<Item = Coord> {
+    let side = surface::SC;
+    (0..side * side).map(move |i| (x * side + i % side, z * side + i / side))
+}
+
 /// Upper bound on extracted positions, lights and Arc<str> vectors before encoding.
 /// Air-only sections do not emit. Do not assume a dense Nether resembles a heightmap.
-fn surface_weight(&(x, z): &Coord, chunks: &HashMap<Coord, Chunk>) -> usize {
-    let sections = (0..16)
-        .filter_map(|i| chunks.get(&(x * 4 + i % 4, z * 4 + i / 4)))
+fn surface_weight(&sc: &Coord, chunks: &HashMap<Coord, Chunk>) -> usize {
+    let sections = tile_chunks(sc)
+        .filter_map(|c| chunks.get(&c))
         .flat_map(|c| c.values())
         .filter(|s| match s.states.as_slice() {
             [] => false,
@@ -293,7 +279,12 @@ pub fn run(s: Scan) -> Result<Summary> {
         .keys()
         .copied()
         .filter(|&c| selected(c, &s))
-        .map(|(x, z)| (x.div_euclid(8), z.div_euclid(8)))
+        .map(|(x, z)| {
+            (
+                x.div_euclid(REGIONS_PER_SHARD),
+                z.div_euclid(REGIONS_PER_SHARD),
+            )
+        })
         .collect();
     for e in fs::read_dir(&s.out_dir)? {
         let e = e?;
@@ -323,63 +314,8 @@ pub fn run(s: Scan) -> Result<Summary> {
     for shard in shards {
         let path = s.out_dir.join(vmap::shard_file_name(shard));
         let checkpoint = s.out_dir.join(format!("scan.{}.{}.json", shard.0, shard.1));
-        let mut cp = if checkpoint.try_exists()? {
-            serde_json::from_reader(BufReader::new(File::open(&checkpoint)?))
-                .with_context(|| format!("Invalid {}", checkpoint.display()))?
-        } else {
-            Checkpoint {
-                version: 1,
-                source: source.clone(),
-                header: Vec::new(),
-                regions: BTreeMap::new(),
-            }
-        };
-        ensure!(
-            cp.version == 1 && cp.source == source,
-            "Checkpoint {} belongs to another source/version; use a new output directory",
-            checkpoint.display()
-        );
-        let exists = path.try_exists()?;
-        let current = exists && cp.header == header_bytes(&path)?;
-        if !current {
-            cp.regions.clear();
-            if exists {
-                // Stale/missing manifest: retain knowledge of every region the real index
-                // represents, even outside this scan's bounds. None never matches a live center.
-                for (x, z) in vmap::represented_regions(&path)? {
-                    cp.regions.insert(format!("{x},{z}"), Default::default());
-                }
-            }
-        }
-        let mut replace = BTreeSet::new();
-        for dx in 0..8 {
-            for dz in 0..8 {
-                let Some(x) = shard.0.checked_mul(8).and_then(|v| v.checked_add(dx)) else {
-                    continue;
-                };
-                let Some(z) = shard.1.checked_mul(8).and_then(|v| v.checked_add(dz)) else {
-                    continue;
-                };
-                let c = (x, z);
-                if !selected(c, &s) {
-                    continue;
-                }
-                let key = format!("{x},{z}");
-                if regions.contains_key(&c) {
-                    let stamp = deps(c, &regions);
-                    if s.incremental && current && cp.regions.get(&key) == Some(&stamp) {
-                        summary.regions_skipped += 1;
-                        continue;
-                    }
-                    cp.regions.insert(key, stamp);
-                } else if cp.regions.remove(&key).is_some() {
-                    summary.regions_removed += 1;
-                } else {
-                    continue;
-                }
-                replace.insert(c);
-            }
-        }
+        let mut cp = Checkpoint::load(&checkpoint, &source, &path)?;
+        let replace = cp.replacements(shard, &regions, &s, &mut summary);
         if replace.is_empty() {
             continue;
         }
@@ -406,8 +342,7 @@ pub fn run(s: Scan) -> Result<Summary> {
         summary.regions_scanned += live.len();
         vmap::save_global(&s.out_dir, dim, &palette, s.zstd_level)?;
         writer.finish(&palette)?;
-        cp.header = header_bytes(&path)?;
-        save_checkpoint(&checkpoint, &cp)?;
+        cp.save(&checkpoint, &path)?;
         summary.shards_written += 1;
         if !s.json {
             eprintln!(
@@ -438,7 +373,7 @@ fn plan_batch(dir: &Path, catalog: &Catalog, regions: &[Coord]) -> Result<(Input
             };
             if let std::collections::hash_map::Entry::Vacant(e) = inputs.entry(c) {
                 ensure!(
-                    stamp.mca.2 == 0 || stamp.mca.2 >= 8192,
+                    stamp.mca.2 == 0 || stamp.mca.2 >= HEADER_BYTES,
                     "Truncated Anvil header at r.{}.{}.mca",
                     c.0,
                     c.1
@@ -448,10 +383,10 @@ fn plan_batch(dir: &Path, catalog: &Catalog, regions: &[Coord]) -> Result<(Input
             }
         }
         let center = &inputs[&r];
-        for z in 0..8 {
-            for x in 0..8 {
-                if (0..16).any(|i| center.present((x * 4 + i % 4) as u8, (z * 4 + i / 4) as u8)) {
-                    tiles.push((r.0 * 8 + x, r.1 * 8 + z));
+        for z in 0..vmap::REGION_SPAN {
+            for x in 0..vmap::REGION_SPAN {
+                if tile_chunks((x, z)).any(|(cx, cz)| center.present(cx as u8, cz as u8)) {
+                    tiles.push((r.0 * vmap::REGION_SPAN + x, r.1 * vmap::REGION_SPAN + z));
                 }
             }
         }
@@ -545,7 +480,7 @@ fn scan_batch(
         let active: Vec<_> = window
             .iter()
             .copied()
-            .filter(|&(x, z)| (0..16).any(|i| cached.contains_key(&(x * 4 + i % 4, z * 4 + i / 4))))
+            .filter(|&sc| tile_chunks(sc).any(|c| cached.contains_key(&c)))
             .collect();
         count += active.len();
         let mut rest = active.as_slice();
@@ -560,12 +495,10 @@ fn scan_batch(
             // Indexed collect + serial ID assignment preserves region, (z,x), slot,
             // section and palette order even when the workers finish out of order.
             for (&sc, surface) in group.iter().zip(surfaces) {
-                for i in 0..16 {
-                    if let Some(chunk) = cached.get(&(sc.0 * 4 + i % 4, sc.1 * 4 + i / 4)) {
-                        for sec in chunk.values() {
-                            for state in &sec.states {
-                                p.add_state(state)?;
-                            }
+                for chunk in tile_chunks(sc).filter_map(|c| cached.get(&c)) {
+                    for sec in chunk.values() {
+                        for state in &sec.states {
+                            p.add_state(state)?;
                         }
                     }
                 }
@@ -592,6 +525,17 @@ fn scan_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_tile_slots_follow_palette_order() {
+        let slots = tile_chunks((-1, -2)).collect::<Vec<_>>();
+        assert_eq!(slots.len(), 16);
+        assert_eq!(
+            &slots[..5],
+            &[(-4, -8), (-3, -8), (-2, -8), (-1, -8), (-4, -7)]
+        );
+        assert_eq!(slots[15], (-1, -5));
+    }
 
     #[test]
     fn compression_waves_scale_with_budget() {

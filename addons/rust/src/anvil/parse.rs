@@ -5,7 +5,10 @@
 //! 1.13–1.17 `Level.Sections[]` with `Palette` + `BlockStates` (spanning or non-spanning). Palette entries
 //! may be `{Name, Properties}`, `{id, properties}`, `{"": "minecraft:x"}`, `{"": {...}}` or bare strings.
 
-use std::{cmp::Ordering, collections::HashMap, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 use anyhow::{Result, bail};
 
@@ -62,15 +65,15 @@ pub fn parse_chunk(buf: &[u8]) -> Result<Option<Chunk>> {
 
 /// Per-chunk string interner (`StringPool`).
 #[derive(Default)]
-struct Pool(HashMap<String, Name>);
+struct Pool(HashSet<Name>);
 
 impl Pool {
     fn intern(&mut self, s: String) -> Name {
-        if let Some(n) = self.0.get(&s) {
+        if let Some(n) = self.0.get(s.as_str()) {
             return n.clone();
         }
-        let n: Name = Arc::from(s.as_str());
-        self.0.insert(s, n.clone());
+        let n = Name::from(s);
+        self.0.insert(n.clone());
         n
     }
 }
@@ -143,10 +146,10 @@ fn parse_section(d: &Doc, s: Tag, pool: &mut Pool) -> Result<Option<(i16, Sectio
     };
 
     let indices = unpack(BLOCKS, states.len(), 4, data)
-        .map(|v| v.into_iter().map(|i| i as u16).collect())
+        .map(|v| v.map(|i| i as u16).collect())
         .unwrap_or_default();
     let biome_indices = unpack(BIOMES, biome_names.len(), 0, d.long_array(bio_data))
-        .map(|v| v.into_iter().map(|i| i as u8).collect())
+        .map(|v| v.map(|i| i as u8).collect())
         .unwrap_or_default();
     Ok(Some((
         y,
@@ -171,11 +174,7 @@ pub struct Layout {
 }
 
 pub fn bits_for(palette: usize, min_bits: u32) -> u32 {
-    let mut bits = 0u32;
-    while (1u64 << bits) < palette as u64 {
-        bits += 1;
-    }
-    bits.max(min_bits)
+    (usize::BITS - palette.saturating_sub(1).leading_zeros()).max(min_bits)
 }
 
 fn non_spanning_len(size: usize, bits: u32) -> usize {
@@ -207,7 +206,7 @@ pub fn layout(size: usize, palette: usize, min_bits: u32, data_len: usize) -> Op
             });
         }
     }
-    let needed = bits_for(palette, 1).max(1);
+    let needed = bits_for(palette, 1);
     for spanning in [false, true] {
         for bits in needed..=32 {
             let len = if spanning {
@@ -223,30 +222,32 @@ pub fn layout(size: usize, palette: usize, min_bits: u32, data_len: usize) -> Op
     None
 }
 
-/// Expanded indices with out-of-range references mapped to 0, or `None` for uniform sections.
-fn unpack(size: usize, palette: usize, min_bits: u32, data: Option<LongArray>) -> Option<Vec<u32>> {
+/// Stream into the section's u16/u8 indices without an intermediate u32 buffer.
+/// Out-of-range references map to 0; uniform sections need no indices.
+fn unpack(
+    size: usize,
+    palette: usize,
+    min_bits: u32,
+    data: Option<LongArray<'_>>,
+) -> Option<impl Iterator<Item = u32>> {
     let data = data?;
     let l = layout(size, palette, min_bits, data.len())?;
     let mask = (1u64 << l.bits) - 1;
     let per = 64 / l.bits as usize;
-    Some(
-        (0..size)
-            .map(|i| {
-                let v = if !l.spanning {
-                    (data.get(i / per) >> ((i % per) as u32 * l.bits)) & mask
-                } else {
-                    let bit = i * l.bits as usize;
-                    let (wi, shift) = (bit >> 6, (bit & 63) as u32);
-                    let mut v = data.get(wi) >> shift;
-                    if shift + l.bits > 64 {
-                        v |= data.get(wi + 1) << (64 - shift);
-                    }
-                    v & mask
-                };
-                if v < palette as u64 { v as u32 } else { 0 }
-            })
-            .collect(),
-    )
+    Some((0..size).map(move |i| {
+        let v = if !l.spanning {
+            (data.get(i / per) >> ((i % per) as u32 * l.bits)) & mask
+        } else {
+            let bit = i * l.bits as usize;
+            let (wi, shift) = (bit >> 6, (bit & 63) as u32);
+            let mut v = data.get(wi) >> shift;
+            if shift + l.bits > 64 {
+                v |= data.get(wi + 1) << (64 - shift);
+            }
+            v & mask
+        };
+        if v < palette as u64 { v as u32 } else { 0 }
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -267,14 +268,7 @@ fn kt_trim(s: &str) -> &str {
 
 /// `BlockStateId.normalizeId`.
 pub fn normalize_block_id(raw: &str) -> String {
-    let s = kt_trim(raw).to_lowercase();
-    if s.is_empty() || s == ":" {
-        AIR.to_string()
-    } else if s.contains(':') {
-        s
-    } else {
-        format!("minecraft:{s}")
-    }
+    normalize_resource_id(raw).unwrap_or_else(|| AIR.to_owned())
 }
 
 /// `ChunkNbtParser.normalizeId` (biomes): `None` for blank ids.
@@ -295,24 +289,24 @@ fn utf16_cmp(a: &str, b: &str) -> Ordering {
 }
 
 /// `BlockStateId(name, props).canonical`; later duplicate keys win, keys sorted like `toSortedMap`.
-fn canonical(name: String, props: impl IntoIterator<Item = (String, String)>) -> String {
-    let mut map: Vec<(String, String)> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for (k, v) in props {
-        match index.get(&k) {
-            Some(&i) => map[i].1 = v,
-            None => {
-                index.insert(k.clone(), map.len());
-                map.push((k, v));
-            }
-        }
+fn canonical(mut name: String, props: impl IntoIterator<Item = (String, String)>) -> String {
+    let mut unique = HashMap::new();
+    for (key, value) in props {
+        unique.insert(key, value);
     }
-    if map.is_empty() {
+    if unique.is_empty() {
         return name;
     }
-    map.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
-    let body: Vec<String> = map.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-    format!("{name}[{}]", body.join(","))
+    let mut pairs: Vec<_> = unique.into_iter().collect();
+    pairs.sort_unstable_by(|a, b| utf16_cmp(&a.0, &b.0));
+    for (i, (key, value)) in pairs.into_iter().enumerate() {
+        name.push(if i == 0 { '[' } else { ',' });
+        name.push_str(&key);
+        name.push('=');
+        name.push_str(&value);
+    }
+    name.push(']');
+    name
 }
 
 /// `BlockStateId.parse(state).canonical`.
@@ -401,6 +395,7 @@ mod tests {
     use super::*;
     use crate::anvil::nbt::{BYTE, INT, LIST};
     use crate::anvil::testutil::{T, encode, pack, pack_spanning};
+    use std::sync::Arc;
 
     fn section(entries: Vec<(&str, T)>) -> T {
         T::comp(entries)
@@ -623,6 +618,37 @@ mod tests {
                 .map(|&v| v as u32)
                 .collect::<Vec<_>>(),
             values
+        );
+    }
+
+    #[test]
+    fn packed_width_boundaries_and_ambiguous_lengths() {
+        for (count, bits) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (16, 4),
+            (17, 5),
+            (4096, 12),
+            (usize::MAX, usize::BITS),
+        ] {
+            assert_eq!(bits_for(count, 0), bits);
+            assert_eq!(bits_for(count, 4), bits.max(4));
+        }
+        // At 64 cells, 7 words fits both modern 6-bit and spanning 7-bit storage.
+        assert_eq!(
+            layout(BIOMES, 33, 0, 7),
+            Some(Layout {
+                bits: 6,
+                spanning: false
+            })
+        );
+        assert_eq!(
+            layout(BIOMES, 33, 7, 7),
+            Some(Layout {
+                bits: 7,
+                spanning: true
+            })
         );
     }
 

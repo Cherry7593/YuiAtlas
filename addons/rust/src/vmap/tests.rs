@@ -1,5 +1,7 @@
+use super::payload::grid_cells;
 use super::*;
-use crate::model::{Grid, Surface, SurfaceSection, Underlay};
+use crate::model::{Grid, Name, Surface, SurfaceSection, Underlay};
+use std::sync::Arc;
 
 fn nm(s: &str) -> Name {
     Arc::from(s)
@@ -374,8 +376,7 @@ fn palette_encoding_roundtrip_and_rejections() {
     want.extend(b"minecraft:plains");
     assert_eq!(raw, want);
     let back = Palette::decode(&raw).unwrap();
-    assert_eq!(back.states.names, p.states.names);
-    assert_eq!(back.biomes.names, p.biomes.names);
+    assert_eq!(back, p);
     let mut trailing = raw.clone();
     trailing.push(0);
     assert!(Palette::decode(&trailing).is_err());
@@ -386,6 +387,23 @@ fn palette_encoding_roundtrip_and_rejections() {
     dup.push(0);
     assert!(Palette::decode(&dup).is_err());
     assert!(Palette::decode(&[1, 0, 0]).is_err(), "empty name");
+}
+
+#[test]
+fn palette_sizes_include_empty_and_multibyte_prefixes() {
+    let mut p = Palette::default();
+    assert_eq!(p.encode().unwrap(), [0, 0]);
+    let name = format!("a:{}", "x".repeat(126));
+    p.add_state(&name).unwrap();
+    for i in 1..128 {
+        p.add_state(&format!("a:b{i}")).unwrap();
+    }
+    let raw = p.encode().unwrap();
+    assert_eq!(&raw[..4], &[0x80, 1, 0x80, 1]);
+    assert_eq!(Palette::decode(&raw).unwrap(), p);
+    let before = p.clone();
+    assert!(p.add_state(&format!("a:{}", "x".repeat(65534))).is_err());
+    assert_eq!(p, before);
 }
 
 #[test]
@@ -499,7 +517,7 @@ fn new_shard_roundtrip_and_verify() {
     let mut img = Image::open(&path).unwrap();
     let shard_pal = img.palette().unwrap();
     let global = load_global(dir, 0).unwrap();
-    assert_eq!(shard_pal.states.names, global.states.names);
+    assert_eq!(shard_pal, global);
     assert_eq!(shard_pal.state_count(), 3);
     // Frames decode to what was written.
     let e = dir_entries.iter().find(|e| e.key() == (0, 9, 1)).unwrap();
@@ -686,7 +704,7 @@ fn global_palette_is_append_only() {
     assert!(save_global(dir, 0, &p, 3).is_err(), "dimension");
     p.add_state("minecraft:dirt").unwrap();
     save_global(dir, 2, &p, 3).unwrap();
-    assert_eq!(load_global(dir, 2).unwrap().states.names, p.states.names);
+    assert_eq!(load_global(dir, 2).unwrap(), p);
 }
 
 // ---------------------------------------------------------------- corruption
