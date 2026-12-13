@@ -1,6 +1,10 @@
 package org.tsl.yuiatlas.core.extract
 
-import org.tsl.yuiatlas.core.model.BlockClassifier
+import org.tsl.yuiatlas.core.extract.SurfaceChunk.Companion.AIR
+import org.tsl.yuiatlas.core.extract.SurfaceChunk.Companion.HAS_WATER
+import org.tsl.yuiatlas.core.extract.SurfaceChunk.Companion.LAVA
+import org.tsl.yuiatlas.core.extract.SurfaceChunk.Companion.OPAQUE
+import org.tsl.yuiatlas.core.extract.SurfaceChunk.Companion.WATER
 
 /**
  * Extracts the visible surface shell of one 64×64-block superchunk (4×4 chunks) plus its LOD grids.
@@ -16,19 +20,17 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
 
     private inner class Job(val scX: Int, val scZ: Int, chunks: Map<Pair<Int, Int>, ChunkData>) {
         private val classes = HashMap<String, Int>()
-        private val views = arrayOfNulls<ChunkView>(RING * RING)
-        private val top = IntArray(G * G)
-        private val floor = IntArray(G * G)
+        private val views = arrayOfNulls<SurfaceChunk>(RING * RING)
+        private val top = IntArray(G * G) { NONE }
         private val missing = BooleanArray(G * G)
         private val minFloor = IntArray(G * G) { NO_FLOOR }
-        private val threshold = IntArray(G * G)
-        private val defaultSky = config.defaultSkyLight
+        private val threshold = IntArray(G * G) { NO_FLOOR }
 
         init {
             val cx0 = scX * SC - 1
             val cz0 = scZ * SC - 1
             for (dz in 0 until RING) for (dx in 0 until RING) {
-                chunks[(cx0 + dx) to (cz0 + dz)]?.let { views[dz * RING + dx] = ChunkView(it) }
+                chunks[(cx0 + dx) to (cz0 + dz)]?.let { views[dz * RING + dx] = SurfaceChunk(it, config, classes) }
             }
         }
 
@@ -42,7 +44,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
 
         // ---- column analysis --------------------------------------------------------------------
 
-        private fun view(c: Int): ChunkView? {
+        private fun view(c: Int): SurfaceChunk? {
             val x = c % G - 1
             val z = c / G - 1
             return views[((z + 16) shr 4) * RING + ((x + 16) shr 4)]
@@ -52,25 +54,32 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         private fun lz(c: Int) = (c / G - 1 + 16) and 15
 
         private fun computeColumns() {
-            for (c in 0 until G * G) {
+            val cullDepth = config.dimension == Dimension.OVERWORLD && !config.includeDeepCaves
+            val floor = if (cullDepth) IntArray(G * G) { NO_FLOOR } else null
+            for (c in top.indices) {
                 val v = view(c)
                 if (v == null) {
-                    missing[c] = true; top[c] = NONE; floor[c] = NO_FLOOR; continue
+                    missing[c] = true
+                    continue
                 }
                 val lx = lx(c)
                 val lz = lz(c)
                 val t = columnTop(v, lx, lz)
                 top[c] = t
-                floor[c] = if (t == NONE) NO_FLOOR else opaqueFloor(v, lx, lz, t)
+                if (floor != null && t != NONE) floor[c] = opaqueFloor(v, lx, lz, t)
             }
-            val keepAllExposed = config.dimension != Dimension.OVERWORLD || config.includeDeepCaves
+            if (floor != null) computeDepthLimits(floor)
+        }
+
+        private fun computeDepthLimits(floor: IntArray) {
+            val offsets = intArrayOf(-1, 1, -G, G)
             for (z in 0 until W) for (x in 0 until W) {
-                val c = (z + 1) * G + (x + 1)
-                if (keepAllExposed) {
-                    threshold[c] = NO_FLOOR; continue
-                }
+                val c = col(x, z)
                 var mf = floor[c]
-                for (n in intArrayOf(c - 1, c + 1, c - G, c + G)) if (!missing[n]) mf = minOf(mf, floor[n])
+                for (offset in offsets) {
+                    val n = c + offset
+                    if (!missing[n]) mf = minOf(mf, floor[n])
+                }
                 minFloor[c] = mf
                 threshold[c] = when {
                     mf <= NO_FLOOR -> NO_FLOOR
@@ -80,7 +89,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             }
         }
 
-        private fun columnTop(v: ChunkView, lx: Int, lz: Int): Int {
+        private fun columnTop(v: SurfaceChunk, lx: Int, lz: Int): Int {
             if (!v.hasBlocks) return NONE
             var y = if (config.dimension == Dimension.NETHER) minOf(config.ceilingCutY - 1, v.maxY) else v.maxY
             while (y >= v.minY) {
@@ -108,7 +117,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
          * caverns (`gapTop < SEA_LEVEL`, `skyLight == 0`) stop the scan at the real terrain surface above,
          * keeping mountain and cave storage overhead near zero.
          */
-        private fun opaqueFloor(v: ChunkView, lx: Int, lz: Int, top: Int): Int {
+        private fun opaqueFloor(v: SurfaceChunk, lx: Int, lz: Int, top: Int): Int {
             var y = top
             while (y >= v.minY) {
                 while (y >= v.minY) {
@@ -153,13 +162,15 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                     if (!hasSky && (v.recordedSkyLight(lx, y, lz) ?: 0) > 0) hasSky = true
                     y--
                 }
-                val openBeneath = hasSky || (gapTop >= SEA_LEVEL && (hasWater || gap >= OPEN_SKY_GAP))
-                if (!openBeneath) return segTop
+                if (!isOpenGap(gapTop, gap, hasSky, hasWater)) return segTop
             }
             return v.minY - 1
         }
 
-        /** Culling view: the per-dimension top cut applies, below-world counts as opaque. */
+        private fun isOpenGap(topY: Int, height: Int, sky: Boolean, water: Boolean): Boolean =
+            sky || (topY >= SEA_LEVEL && (water || height >= OPEN_SKY_GAP))
+
+        /** Culling view: the per-dimension top cut applies, below-world counts as opaque except in the End. */
         private fun effectiveFlags(c: Int, y: Int): Int {
             if (missing[c]) return if (config.missingChunkIsAir) AIR else OPAQUE
             if (y > top[c]) return AIR
@@ -183,9 +194,10 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             val minSy = yLo shr 4
             val skyMinSy = lowestSkySection(lcx, lcz, minSy, v.minY shr 4)
             if (skyMinSy < minSy) yLo = maxOf(skyMinSy shl 4, v.minY)
-            val positions = IntArray(4096)
-            val lights = ByteArray(4096)
+            val positions = IntArray(ChunkSection.BLOCKS)
+            val lights = ByteArray(ChunkSection.BLOCKS)
             for (sy in (yLo shr 4)..(yHi shr 4)) {
+                if (v.sectionAllAir(sy)) continue
                 val states = ArrayList<String>()
                 for (ly in 0 until 16) {
                     val y = (sy shl 4) + ly
@@ -199,7 +211,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                             !hasRecordedLight(c, y, f, allowBlock = y >= threshold[c])
                         ) continue
                         positions[states.size] = ChunkSection.blockIndex(lx, ly, lz)
-                        lights[states.size] = light(c, y)
+                        lights[states.size] = v.light(lx, y, lz)
                         states.add(v.state(lx, y, lz))
                     }
                 }
@@ -210,7 +222,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         }
 
         /** 4×4×4 biome grid of one section, index `(y/4 * 4 + z/4) * 4 + x/4`; exactly [ChunkSection.BIOMES] entries. */
-        private fun biomeGrid(v: ChunkView, sy: Int): List<String> {
+        private fun biomeGrid(v: SurfaceChunk, sy: Int): List<String> {
             val out = ArrayList<String>(ChunkSection.BIOMES)
             for (cy in 0 until 4) for (cz in 0 until 4) for (cx in 0 until 4) {
                 out.add(v.biome(cx * 4, (sy shl 4) + cy * 4, cz * 4))
@@ -265,13 +277,21 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 litFace(c - 1, y) || litFace(c + 1, y) || litFace(c - G, y) || litFace(c + G, y)
         }
 
-        /** Packed `(sky << 4) | block` of the voxel itself. */
-        private fun light(c: Int, y: Int): Byte {
-            val v = view(c)!!
-            return ((v.skyLight(lx(c), y, lz(c)) shl 4) or v.blockLight(lx(c), y, lz(c))).toByte()
-        }
-
         // ---- LOD --------------------------------------------------------------------------------
+
+        /** Strict comparison preserves the first column in z-major order on ties. */
+        private fun representative(x: Int, z: Int, cell: Int): Int {
+            var best = -1
+            var height = NONE
+            for (dz in 0 until cell) for (dx in 0 until cell) {
+                val c = col(x + dx, z + dz)
+                if (top[c] > height) {
+                    height = top[c]
+                    best = c
+                }
+            }
+            return best
+        }
 
         private fun buildLod(level: Int): LodGrid {
             val cell = 1 shl level
@@ -282,11 +302,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             val lights = ByteArray(n * n)
             val underlay = ArrayList<LodUnderlay>()
             for (gz in 0 until n) for (gx in 0 until n) {
-                var best = -1
-                for (dz in 0 until cell) for (dx in 0 until cell) {
-                    val c = col(gx * cell + dx, gz * cell + dz)
-                    if (top[c] != NONE && (best < 0 || top[c] > top[best])) best = c
-                }
+                val best = representative(gx * cell, gz * cell, cell)
                 val i = gz * n + gx
                 if (best < 0) {
                     states.add(BlockStates.AIR); biomes.add(BlockStates.DEFAULT_BIOME); continue
@@ -298,10 +314,11 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 heights[i] = t
                 states.add(v.state(lx, t, lz))
                 biomes.add(v.biome(lx, t, lz))
-                lights[i] = light(best, t)
-                if (floatDeck(best) != NONE) {
+                lights[i] = v.light(lx, t, lz)
+                val deck = floatDeck(best)
+                if (deck != NONE) {
                     val g = groundOf[best]
-                    underlay += LodUnderlay(i, deckOf[best], g, v.state(lx, g, lz), v.biome(lx, g, lz), light(best, g))
+                    underlay += LodUnderlay(i, deck, g, v.state(lx, g, lz), v.biome(lx, g, lz), v.light(lx, g, lz))
                 }
             }
             return LodGrid(heights, states, biomes, lights, underlay)
@@ -343,7 +360,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                     if (y < v.minY) break
                     val gap = hi - y
                     val water = v.flags(lx, y, lz) and WATER != 0 && y <= SEA_LEVEL
-                    if (gap >= MIN_FLOAT_GAP && (sky || (hi >= SEA_LEVEL && (water || gap >= OPEN_SKY_GAP)))) {
+                    if (gap >= MIN_FLOAT_GAP && isOpenGap(hi, gap, sky, water)) {
                         if (deck == NONE) deck = hi + 1
                         ground = y
                         if (water || isAnchoredGround(v, lx, y, lz)) break
@@ -356,7 +373,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         }
 
         /** True when [y] is anchored to real terrain down through [SEA_LEVEL] with at least [SOLID_GROUND_THICKNESS] non-air blocks. */
-        private fun isAnchoredGround(v: ChunkView, lx: Int, y: Int, lz: Int): Boolean {
+        private fun isAnchoredGround(v: SurfaceChunk, lx: Int, y: Int, lz: Int): Boolean {
             val target = minOf(y - SOLID_GROUND_THICKNESS + 1, SEA_LEVEL)
             var yy = y
             while (yy >= target && yy >= v.minY) {
@@ -367,75 +384,6 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         }
 
         private fun col(x: Int, z: Int) = (z + 1) * G + (x + 1)
-
-        private fun classify(state: String): Int = classes.getOrPut(state) {
-            when {
-                BlockClassifier.isAir(state) -> AIR
-                BlockClassifier.isOpaqueFull(state) -> OPAQUE
-                state.substringBefore('[') == "minecraft:water" -> WATER or HAS_WATER
-                state.substringBefore('[') == "minecraft:lava" -> LAVA
-                BlockClassifier.hasWater(state) -> HAS_WATER
-                else -> 0
-            }
-        }
-
-        // ---- chunk access with lazily decoded sections ------------------------------------------
-
-        private inner class ChunkView(val chunk: ChunkData) {
-            val hasBlocks = chunk.minBlockSectionY != null
-            val minY = (chunk.minBlockSectionY ?: 0) shl 4
-            val maxY = ((chunk.maxBlockSectionY ?: -1) + 1 shl 4) - 1
-            /** Highest section Y carrying a SkyLight array, or `null` if the chunk has no sky-light data at all. */
-            private val maxSkySectionY: Int? = chunk.sections.lastOrNull { it.skyLight != null }?.y
-            private val minSec = chunk.minBlockSectionY ?: 0
-            private val cache = arrayOfNulls<Decoded>(if (hasBlocks) chunk.maxBlockSectionY!! - minSec + 1 else 0)
-
-            private inner class Decoded(section: ChunkSection?) {
-                val palette: List<String> = section?.palette?.takeIf { it.isNotEmpty() } ?: listOf(BlockStates.AIR)
-                val flags = IntArray(palette.size) { classify(palette[it]) }
-                val indices: ShortArray? = section?.decodeIndices()
-                val allAir = indices == null && flags[0] and AIR != 0
-                fun index(i: Int) = indices?.get(i)?.toInt() ?: 0
-            }
-
-            private fun decoded(sy: Int): Decoded {
-                val i = sy - minSec
-                return cache[i] ?: Decoded(chunk.section(sy)?.takeIf { it.hasBlocks }).also { cache[i] = it }
-            }
-
-            fun sectionAllAir(sy: Int): Boolean = decoded(sy).allAir
-
-            /** `OPAQUE` below the chunk's lowest block section (world floor), `AIR` above / without data. */
-            fun flags(lx: Int, y: Int, lz: Int): Int {
-                if (!hasBlocks) return AIR
-                if (y < minY) return if (config.dimension == Dimension.END) AIR else OPAQUE
-                if (y > maxY) return AIR
-                val d = decoded(y shr 4)
-                return d.flags[d.index(ChunkSection.blockIndex(lx, y and 15, lz))]
-            }
-
-            fun state(lx: Int, y: Int, lz: Int): String {
-                if (!hasBlocks || y < minY || y > maxY) return BlockStates.AIR
-                val d = decoded(y shr 4)
-                return d.palette[d.index(ChunkSection.blockIndex(lx, y and 15, lz))]
-            }
-
-            fun biome(lx: Int, y: Int, lz: Int): String = chunk.biome(lx, y, lz) ?: BlockStates.DEFAULT_BIOME
-            fun recordedSkyLight(lx: Int, y: Int, lz: Int): Int? = chunk.skyLight(lx, y, lz)
-
-            /**
-             * Minecraft / Paper omits the `SkyLight` array for completely dark sections (all zeros).
-             * When the chunk has sky-light data in a higher section, a missing array at or below
-             * [maxSkySectionY] means `0` (shadow), not `defaultSky` (15).
-             */
-            fun skyLight(lx: Int, y: Int, lz: Int): Int {
-                chunk.skyLight(lx, y, lz)?.let { return it }
-                val hi = maxSkySectionY ?: return defaultSky
-                if ((y shr 4) <= hi) return 0
-                return if (flags(lx, y, lz) and OPAQUE != 0) 0 else defaultSky
-            }
-            fun blockLight(lx: Int, y: Int, lz: Int): Int = chunk.blockLight(lx, y, lz)
-        }
     }
 
     companion object {
@@ -445,11 +393,6 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         const val W = SC * 16
         private const val G = W + 2
         private const val RING = SC + 2
-        private const val AIR = 1
-        private const val OPAQUE = 2
-        private const val WATER = 4
-        private const val LAVA = 8
-        private const val HAS_WATER = 16
         private const val DARK_UNDERGROUND_MARGIN = 2
         private const val NONE = Int.MIN_VALUE
         private const val NO_FLOOR = Int.MIN_VALUE / 4

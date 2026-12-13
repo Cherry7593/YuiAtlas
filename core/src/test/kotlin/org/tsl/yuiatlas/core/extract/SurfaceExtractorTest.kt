@@ -176,6 +176,37 @@ class SurfaceExtractorTest {
     }
 
     @Test
+    fun `lod ties keep the first z-major column even at negative heights`() {
+        val chunks = world(0..0, 0..0, -1..-1) { x, y, z ->
+            when {
+                y != -3 -> air
+                x == 1 && z == 0 -> stone
+                x == 0 && z == 1 -> bedrock
+                else -> air
+            }
+        }
+        for (grid in SurfaceExtractor().extract(0, 0, chunks).lods) {
+            assertEquals(-3, grid.heights[0])
+            assertEquals(stone, grid.states[0])
+        }
+    }
+
+    @Test
+    fun `recorded sky requires six air blocks for a floating underlay even with depth culling disabled`() {
+        val chunks = world(0..0, 0..0, 0..0, skyLight = NibbleArray.constant(15)) { x, y, _ ->
+            when {
+                y == 0 -> stone
+                y == (if (x < 2) 6 else 7) -> bedrock
+                else -> air
+            }
+        }
+        val data = SurfaceExtractor(ExtractConfig(includeDeepCaves = true)).extract(0, 0, chunks)
+        val row = lod(data, 1).underlay.filter { it.cell < 32 }
+        assertEquals((1..7).toList(), row.map { it.cell })
+        assertTrue(row.all { it.deckBottom == 7 && it.groundY == 0 && it.groundState == stone })
+    }
+
+    @Test
     fun `empty superchunk yields no sections and empty lod cells`() {
         val data = SurfaceExtractor().extract(5, -3, emptyMap())
         assertEquals(5, data.scX)

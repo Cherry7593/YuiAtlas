@@ -194,6 +194,28 @@ class VanillaResourceBakerTest {
     }
 
     @Test
+    fun `multipart requires guaranteed coverage across weighted choices and combines independent parts`() {
+        val pack = cubePack()
+            .model("block/empty", """{"elements":[]}""")
+            .blockstate("test_coverage", """{"multipart":[
+              {"apply":[{"model":"block/test_cube","weight":3},{"model":"block/empty"}]},
+              {"when":{"solid":"true"},"apply":{"model":"block/test_cube"}}
+            ]}""")
+        baker(pack).use { baker ->
+            val optional = baker.bake("test_coverage[solid=false]")
+            assertEquals(listOf(3, 1), optional.parts.single().map { it.weight })
+            assertEquals(6, optional.quads.size)
+            assertEquals(RenderTrack.CUSTOM, optional.track)
+            assertFalse(optional.opaqueFull)
+
+            val guaranteed = baker.bake("test_coverage[solid=true]")
+            assertEquals(12, guaranteed.quads.size)
+            assertEquals(RenderTrack.CUBE, guaranteed.track)
+            assertTrue(guaranteed.opaqueFull)
+        }
+    }
+
+    @Test
     fun `multipart keeps every part with its weighted variants`() {
         baker(multipartPack()).use { baker ->
             val b = baker.bake("test_mp[east=false,north=true,south=false,west=none]")
@@ -360,6 +382,24 @@ class VanillaResourceBakerTest {
             assertTrue(tex.argb.all { it == green })
             assertTrue(res.textures.keys.containsAll(VanillaResourceBaker.COLORMAPS + VanillaResourceBaker.FLUID_SPRITES))
             assertTrue(res.unresolved.isEmpty())
+        }
+    }
+
+    @Test
+    fun `unknown block variants share a single resource lookup`() {
+        val empty = MemoryResourceSource("empty", emptyMap())
+        var reads = 0
+        val resources = object : ResourceSource by empty {
+            override fun read(path: String): ByteArray? {
+                if (path == "assets/minecraft/blockstates/unknown.json") reads++
+                return null
+            }
+        }
+        VanillaResourceBaker(resources).use { baker ->
+            baker.statesOf("unknown")
+            assertFalse(baker.bake("unknown[a=1]").resolved)
+            assertFalse(baker.bake("unknown[a=2]").resolved)
+            assertEquals(1, reads)
         }
     }
 
