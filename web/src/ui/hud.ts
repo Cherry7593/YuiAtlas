@@ -5,6 +5,7 @@ import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
 import { MapInput } from './input';
 import { Places } from './places';
+import { PanelTabs, PANES, type Pane } from './panelTabs';
 
 interface Callbacks {
   world(id: string): void;
@@ -24,6 +25,10 @@ const HINT_KEY = 'yuiatlas.hint.dismissed';
 const QUALITY_KEY = 'yuiatlas.quality';
 const POWER_SAVE_KEY = 'yuiatlas.powerSave';
 const HINTS = { map: '左键平移 · 右键旋转 · 滚轮拉近 · 双击聚焦', fly: '左键转向 · WASD 飞行 · 空格上升 · Shift 下降' } as const;
+const TOUCH_HINTS = { map: '单指平移 · 双指缩放与旋转 · 双指上下滑动俯仰 · 双击聚焦', fly: '拖动环顾四周 · 方向键与上升下降按钮飞行' } as const;
+const HINT_LABEL = { open: '收起操作说明（?）', closed: '操作说明（?）' } as const;
+/** First-visit onboarding: the shortcut card folds itself away after this long. */
+const HINT_AUTO_MS = 12_000;
 const compact = () => window.matchMedia('(max-width: 760px)').matches;
 
 /** Open-source default title, used when the server leaves `web.title` empty. */
@@ -49,6 +54,8 @@ export function applyTitle(doc: TitleTarget, title: string | null | undefined): 
     const node = doc.querySelector(sel);
     if (node && node.textContent !== text) node.textContent = text;
   }
+  // An ellipsized long title stays readable as a tooltip.
+  doc.querySelector('.brand h1')?.setAttribute?.('title', text);
   doc.querySelector('main')?.setAttribute?.('aria-label', text);
   return text;
 }
@@ -62,6 +69,10 @@ function byId<T extends HTMLElement = HTMLElement>(id: string): T {
 function clock(ticks: number): string {
   const minutes = Math.round(((ticks / 1000 + 6) % 24) * 60) % 1440;
   return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+}
+/** Typing targets keep `?` for themselves (own search box, YuiRoad search, selects …). */
+function editable(t: EventTarget | null): boolean {
+  return t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 }
 function hintDismissed(): boolean {
   try { return localStorage.getItem(HINT_KEY) === '1'; } catch { return false; }
@@ -93,8 +104,12 @@ export class Hud {
   private toggle = byId<HTMLButtonElement>('panel-toggle');
   private input: MapInput;
   private places: Places;
-  private coords = byId('coords');
+  private coords = (['coord-x', 'coord-y', 'coord-z', 'coord-h'] as const).map(id => byId(id));
   private stats = byId('stats');
+  private tabs: PanelTabs;
+  private hint = byId('hint');
+  private hintToggle = byId<HTMLButtonElement>('hint-toggle');
+  private hintTimer: number | undefined;
   private needle = byId('needle');
   private qualityChips: HTMLButtonElement[] = [];
   private onQualityChange?: (q: Quality, manual: boolean) => void;
@@ -111,6 +126,13 @@ export class Hud {
       camera.flyTo([...p]); this.canvas.focus({ preventScroll: true });
     });
     for (const button of this.modes) button.onclick = () => this.setMode(button.dataset.mode as ViewMode);
+
+    // Category tabs: 查找 (default) / 图层 / 显示. Each pane scrolls on its own.
+    this.tabs = new PanelTabs(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('#panel [role=tab][data-pane]')),
+      Object.fromEntries(PANES.map(p => [p, byId(`pane-${p}`)])) as Record<Pane, HTMLElement>,
+      pane => { if (pane === 'find' && this.open) this.places.renderList(); },
+    );
 
     // Keep the world visible on first paint, even on wide screens.
     this.toggle.onclick = () => this.setPanel(!this.open);
@@ -150,9 +172,18 @@ export class Hud {
     };
     this.initQuality(callbacks.quality, callbacks.defaultQuality ?? 'fancy');
 
-    const hint = byId('hint');
-    if (hintDismissed()) hint.hidden = true;
-    byId('hint-close').onclick = () => { hint.hidden = true; rememberHint(); this.canvas.focus({ preventScroll: true }); };
+    // Shortcut card: folded by default; `?` (dock button or key) unfolds it above the mode dock.
+    this.hintToggle.onclick = () => this.setHint(this.hint.hidden !== false);
+    byId('hint-close').onclick = () => { this.setHint(false); this.canvas.focus({ preventScroll: true }); };
+    document.addEventListener('keydown', e => {
+      if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey && !editable(e.target)) { e.preventDefault(); this.setHint(this.hint.hidden !== false); return; }
+      if (e.key === 'Escape' && !this.hint.hidden && this.hint.contains(document.activeElement)) { this.setHint(false); this.hintToggle.focus(); }
+    });
+    if (hintDismissed()) this.setHint(false, false);
+    else {
+      this.setHint(true, false);
+      this.hintTimer = window.setTimeout(() => this.setHint(false), HINT_AUTO_MS);
+    }
 
     this.syncMode();
   }
@@ -237,17 +268,24 @@ export class Hud {
     this.toastTimer = window.setTimeout(() => { el.hidden = true; }, 3200);
   }
 
+  /** Folds or unfolds the shortcut card; any explicit fold is remembered so it stays out of the way. */
+  private setHint(open: boolean, remember = true): void {
+    clearTimeout(this.hintTimer);
+    this.hint.hidden = !open;
+    this.hintToggle.setAttribute('aria-expanded', String(open));
+    this.hintToggle.title = open ? HINT_LABEL.open : HINT_LABEL.closed;
+    if (!open && remember) rememberHint();
+  }
+
   private setPanel(open: boolean): void {
     this.open = open;
     this.statsAt = -Infinity;
     this.panelEl.dataset.open = String(open);
     this.panelEl.inert = !open;
-    const text = open ? PANEL_LABEL.open : PANEL_LABEL.closed;
+    // The visible label stays the short 「面板」; state lives in aria-expanded and the tooltip.
     this.toggle.setAttribute('aria-expanded', String(open));
-    this.toggle.title = text;
-    const label = this.toggle.querySelector('.label');
-    if (label) label.textContent = text;
-    if (open) this.places.renderList();
+    this.toggle.title = open ? PANEL_LABEL.open : PANEL_LABEL.closed;
+    if (open && this.tabs.current === 'find') this.places.renderList();
   }
 
   private setMode(mode: ViewMode): void {
@@ -264,7 +302,8 @@ export class Hud {
     this.mode = m; this.canvas.dataset.mode = m; this.input.reset();
     for (const button of this.modes) button.setAttribute('aria-pressed', String(button.dataset.mode === m));
     byId('flight').hidden = m !== 'fly';
-    byId('hint-text').textContent = m === 'fly' ? HINTS.fly : HINTS.map;
+    const hints = window.matchMedia('(hover: none) and (pointer: coarse)').matches ? TOUCH_HINTS : HINTS;
+    byId('hint-text').textContent = m === 'fly' ? hints.fly : hints.map;
     if (m !== 'fly' && document.pointerLockElement === this.canvas) document.exitPointerLock();
   }
 
@@ -290,12 +329,12 @@ export class Hud {
       const height = Math.max(0, Math.round(eye[1] - refY));
       const distance = this.camera.mode === 'fly' ? null : this.camera.distance;
       const [x, y, z] = (this.camera.mode === 'fly' ? this.camera.flyPos : focus).map(Math.floor);
-      const coords = `X ${x}  Y ${y}  Z ${z} · 镜头高 ${height}`;
+      const coords = [x, y, z, height].map(String);
       const loaded = readStats();
       const stats = statsText(fps, loaded.macro, loaded.detail, {
         detailWanted: loaded.detailWanted, detailLod: loaded.detailLod, macroLod: loaded.macroLod, distance, overview: loaded.overview,
       });
-      if (this.coords.textContent !== coords) this.coords.textContent = coords;
+      for (let i = 0; i < coords.length; i++) if (this.coords[i]!.textContent !== coords[i]) this.coords[i]!.textContent = coords[i]!;
       if (this.stats.textContent !== stats) this.stats.textContent = stats;
       this.needle.style.transform = `rotate(${-this.camera.yaw}rad)`;
     }

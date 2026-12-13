@@ -75,7 +75,11 @@ export class Places {
   live(players: readonly Player[], markers: readonly Marker[], world: string, listed?: readonly Marker[]): void {
     const rebuilt = this.index.update(players, markers, world, listed);
     this.dirty = true;
-    setText(document.getElementById('players-count')!, String(this.index.groups.player.length));
+    const online = String(this.index.groups.player.length);
+    setText(document.getElementById('players-count')!, online);
+    // 查找 tab badge: who is online is readable before the pane is even opened.
+    const badge = document.getElementById('find-count');
+    if (badge && badge.textContent !== online) { badge.textContent = online; badge.dataset.zero = String(online === '0'); badge.title = `在线玩家 ${online} 人`; }
     setText(document.getElementById('markers-count')!, String(this.index.groups.marker.length));
     // The marker list shows nothing a player update can change.
     if (this.open && (rebuilt || this.tab === 'player')) this.renderList();

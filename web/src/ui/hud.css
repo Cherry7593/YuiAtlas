@@ -4,6 +4,13 @@
  * live blur filters here: they re-composite the WebGL canvas every frame and undo the GPU budget work
  * (guarded by test/hudStyle.test.ts).
  *
+ * Layout (tactical map): the four corners are anchors and the centre stays clear for the world.
+ *   top-left  identity + world picker        top-centre  reserved for YuiRoad search (.yuiroad-search--atlas)
+ *   top-right three tools + 查找/图层/显示 tabbed drawer below them
+ *   bottom-left telemetry strip (compass, X/Y/Z, camera height, FPS)
+ *   bottom-centre view-mode dock with the `?` shortcut card above it
+ *   bottom-right zoom; TSLdatapack's 群系与结构 button sits 60px to its left (.tsld-explorer--atlas)
+ *
  * Scope rule: every element-level rule (button, select, input, svg, h1, h2, p, :focus-visible …) is
  * confined to YuiAtlas' own containers through `:where(…)`. Third-party UI injected into
  * `.ext-overlay` (YuiRoad, TSLdatapack …) is never touched; it themes itself from the BlueMap
@@ -63,7 +70,13 @@
   /* Layout */
   --left: max(16px, env(safe-area-inset-left)); --right: max(16px, env(safe-area-inset-right));
   --top: max(16px, env(safe-area-inset-top)); --bottom: max(16px, env(safe-area-inset-bottom));
-  --bar: 48px; /* height of the top-right control bar */
+  --bar: 48px; /* height of the top-left brand and the top-right tool bar */
+  --dock-h: 48px; /* bottom-centre view-mode dock */
+  --dock-w: 440px; /* its widest footprint at this breakpoint; the telemetry strip stops short of it */
+  --tele-h: 48px; /* bottom-left telemetry strip */
+  --pad-h: 100px; /* touch flight pad (two 44px rows) */
+  --reserve: 112px; /* bottom-right zoom + 群系与结构 button: drawers end above them */
+  --ext-top: 0px; /* extra top clearance when YuiRoad search drops under the top row (≤820px) */
   --gap: 8px;
   font: 14px/1.5 var(--font);
   background: var(--bg); color: var(--ink);
@@ -75,27 +88,28 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 .sr-only { position: absolute !important; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 
 /* ── Own-UI base (zero specificity, never reaches .ext-overlay) ────────── */
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer, noscript),
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *,
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *::before,
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *::after { box-sizing: border-box; }
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(h1, h2, p) { margin: 0; }
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button, select, input) { font: inherit; color: inherit; }
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button, select) { cursor: pointer; }
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button) { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; min-width: 40px; padding: 0 10px; border: 0; border-radius: var(--r); background: transparent; color: var(--ink); white-space: nowrap; }
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button:disabled, select:disabled) { opacity: .4; cursor: default; }
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(:focus-visible) { outline: 2px solid var(--line-strong); outline-offset: 1px; }
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(svg) { height: 19px; width: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: butt; stroke-linejoin: miter; stroke-miterlimit: 2; flex: none; }
-/* Pressed / expanded: charcoal block, white label, yellow 2px baseline. */
-:where(.controls, .panel) :where(button[aria-pressed=true], button[aria-expanded=true]) { background-color: var(--block); color: var(--on-block); box-shadow: inset 0 -2px 0 var(--accent); }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer, noscript),
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *,
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *::before,
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) *::after { box-sizing: border-box; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(h1, h2, p) { margin: 0; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button, select, input) { font: inherit; color: inherit; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button, select) { cursor: pointer; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button) { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; min-width: 40px; padding: 0 10px; border: 0; border-radius: var(--r); background: transparent; color: var(--ink); white-space: nowrap; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(button:disabled, select:disabled) { opacity: .4; cursor: default; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(:focus-visible) { outline: 2px solid var(--line-strong); outline-offset: 1px; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(svg) { height: 19px; width: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: butt; stroke-linejoin: miter; stroke-miterlimit: 2; flex: none; }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(kbd) { display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 3px; border: 1px solid var(--line-control); border-radius: 1px; background: var(--solid); color: var(--ink); font: 600 10px/1 var(--mono); }
+/* Pressed / expanded / selected: charcoal block, white label, yellow 2px baseline. */
+:where(.controls, .dock, .panel) :where(button[aria-pressed=true], button[aria-expanded=true], button[aria-selected=true]) { background-color: var(--block); color: var(--on-block); box-shadow: inset 0 -2px 0 var(--accent); }
 @media (hover: hover) {
-  :where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):hover) { background-color: var(--hover); }
-  :where(.controls, .panel) :where(button[aria-pressed=true]:not(:disabled):hover, button[aria-expanded=true]:not(:disabled):hover) { background-color: var(--block-hover); }
+  :where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):hover) { background-color: var(--hover); }
+  :where(.controls, .dock, .panel) :where(button[aria-pressed=true]:not(:disabled):hover, button[aria-expanded=true]:not(:disabled):hover, button[aria-selected=true]:not(:disabled):hover) { background-color: var(--block-hover); }
 }
 /* After the hover rules so a held press shows the pressed tint even under the pointer. */
-:where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):not([aria-pressed=true]):not([aria-expanded=true]):active) { background-color: var(--active); }
+:where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):not([aria-pressed=true]):not([aria-expanded=true]):not([aria-selected=true]):active) { background-color: var(--active); }
 @media (prefers-reduced-motion: no-preference) {
-  :where(.corner, .controls, .panel, .zoom, .hint, #flight, .ext-layer) :where(button, select, .search, .switch input),
+  :where(.corner, .controls, .dock, .panel, .zoom, .hint, #flight, .ext-layer) :where(button, select, .search, .switch input),
   .panel .switch input::before { transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease), box-shadow 140ms var(--ease), transform 140ms var(--ease); }
 }
 
@@ -107,18 +121,30 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 
 .glass { position: absolute; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
 
-/* 45° cut plate: drawn on pseudo layers so content, focus rings and scrollbars are never clipped. */
-.brand, .splash-card { isolation: isolate; background: none; border: 0; border-radius: 0; box-shadow: none; }
-.brand::before, .splash-card::before, .brand::after, .splash-card::after { content: ''; position: absolute; inset: 0; pointer-events: none;
+/*
+ * 45° cut plates: drawn on pseudo layers so content, focus rings and scrollbars are never clipped.
+ * Each plate cuts the corner that faces the open map: brand ↘, telemetry ↗, dock ↖↗.
+ */
+.brand, .splash-card, .coord-badge, .dock { isolation: isolate; background: none; border: 0; border-radius: 0; box-shadow: none; }
+.brand::before, .splash-card::before, .brand::after, .splash-card::after, .coord-badge::before, .coord-badge::after, .dock::before, .dock::after { content: ''; position: absolute; inset: 0; pointer-events: none;
   clip-path: polygon(0 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%); }
-.brand::before, .splash-card::before {
+.brand::before, .splash-card::before, .coord-badge::before, .dock::before {
   z-index: -1; border: 1px solid var(--line);
   background: linear-gradient(315deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box, var(--surface) border-box;
 }
-.brand::after, .splash-card::after { z-index: -2; background: var(--shadow-hard); transform: translate(2px, 2px); }
+.brand::after, .splash-card::after, .coord-badge::after, .dock::after { z-index: -2; background: var(--shadow-hard); transform: translate(2px, 2px); }
+.coord-badge::before, .coord-badge::after { clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%); }
+.coord-badge::before { background: linear-gradient(225deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box, var(--surface) border-box; }
+.dock::before, .dock::after { clip-path: polygon(var(--cut) 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%, 0 var(--cut)); }
+.dock::before { background:
+    linear-gradient(var(--accent), var(--accent)) top center / 32px 3px no-repeat border-box,
+    linear-gradient(135deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box,
+    linear-gradient(225deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box,
+    var(--surface) border-box; }
 
-/* ── Top-left: identity + coordinate badge ─────────────────────────────── */
-.corner { position: absolute; top: var(--top); left: var(--left); display: flex; flex-direction: column; align-items: flex-start; gap: var(--gap); max-width: min(calc(100% - var(--left) - var(--right)), 46vw); pointer-events: none; }
+/* ── Top-left: identity anchor (brand, live status, world picker) ──────── */
+/* Width is capped so the brand always ends before the YuiRoad search box (see breakpoints below). */
+.corner { position: absolute; top: var(--top); left: var(--left); z-index: 2; display: flex; max-width: min(560px, calc(50vw - min(12rem, 50vw - 32rem) - var(--left) - 20px)); pointer-events: none; }
 .corner > .glass { position: relative; pointer-events: auto; }
 .brand { display: flex; align-items: center; gap: 11px; max-width: 100%; min-height: var(--bar); padding: 0 14px 0 0; }
 .brand-mark { align-self: stretch; display: grid; place-items: center; flex: none; width: var(--bar); background: var(--block); color: var(--accent); box-shadow: inset 0 -3px 0 var(--accent); }
@@ -127,7 +153,7 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 .brand > div { flex: 0 1 auto; min-width: 0; padding: 6px 0; }
 .brand .world { flex: none; }
 .brand h1 { font-size: 15px; line-height: 1.2; font-weight: 700; letter-spacing: -.005em; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#sync { display: flex; align-items: center; gap: 6px; margin-top: 3px; color: var(--muted); font-size: 11px; line-height: 1.3; letter-spacing: .02em; white-space: nowrap; }
+#sync { display: flex; align-items: center; gap: 6px; margin-top: 3px; color: var(--muted); font-size: 11px; line-height: 1.3; letter-spacing: .02em; white-space: nowrap; overflow: hidden; }
 #sync::before { content: ''; flex: none; width: 6px; height: 6px; background: var(--warn); box-shadow: 0 0 0 1px rgb(21 24 28 / 0.18); }
 #sync[data-state=open] { color: var(--ok-ink); }
 #sync[data-state=open]::before { background: var(--ok); transform: rotate(45deg); }
@@ -136,34 +162,59 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 #sync[data-state=closed]::before { background: var(--err); }
 @media (prefers-reduced-motion: no-preference) { #sync[data-state=connecting]::before, #sync[data-state=closed]::before { animation: pulse 1.1s steps(2, jump-none) infinite; } }
 @keyframes pulse { 50% { opacity: .25; } }
-
-.coord-badge { display: flex; align-items: center; gap: 10px; padding: 5px 12px 5px 5px; pointer-events: none !important; box-shadow: inset 3px 0 0 var(--block), var(--shadow); }
-.compass { position: relative; display: grid; place-items: center; flex: none; width: 32px; height: 32px; margin-left: 3px; border-radius: 50%;
-  background: radial-gradient(circle, var(--block) 0 11px, transparent 11.5px), repeating-conic-gradient(from -2deg, rgb(255 255 255 / 0.6) 0 4deg, transparent 4deg 30deg), var(--block);
-  box-shadow: 0 0 0 1px var(--block); }
-.compass span { position: absolute; top: 2px; font: 800 7px/1 var(--mono); color: var(--accent); }
-.compass i { width: 6px; height: 16px; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); background: linear-gradient(var(--accent) 0 50%, #aab2bc 50%); }
-#coords { font: 600 12px/1.45 var(--mono); color: var(--ink); white-space: pre; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
-#stats { margin-top: 1px; padding-top: 2px; border-top: 1px solid var(--line); font: 10px/1.4 var(--mono); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
-
-/* ── Top-right: compact control bar ────────────────────────────────────── */
-.controls { top: var(--top); right: var(--right); display: flex; align-items: center; gap: 2px; min-height: var(--bar); padding: 3px; }
 .world select { appearance: none; -webkit-appearance: none; height: 34px; min-width: 96px; max-width: 200px; padding: 0 30px 0 10px; border: 1px solid var(--line); border-radius: var(--r); color: var(--ink); font-size: 13px; font-weight: 600; text-overflow: ellipsis;
   background: var(--well) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4h7L6 8.5z' fill='%2315181c'/%3E%3C/svg%3E") no-repeat right 9px center / 10px;
   box-shadow: inset 0 1px 0 rgb(21 24 28 / 0.05); }
 @media (hover: hover) { .world select:not(:disabled):hover { border-color: var(--line-strong); } }
 .world option { background: var(--solid); color: var(--ink); }
-.seg { display: flex; gap: 2px; padding: 2px; margin-left: 2px; border: 1px solid var(--line); border-radius: var(--r); background: var(--well); }
-.seg button { min-height: 36px; padding-inline: 11px; font-size: 13px; font-weight: 500; color: var(--muted); }
-.seg button[aria-pressed=true] { color: var(--on-block); font-weight: 600; }
-.seg button[aria-pressed=true] svg, #panel-toggle[aria-expanded=true] svg { color: var(--accent); }
+
+/* ── Top-right: three high-frequency tools ─────────────────────────────── */
+.controls { top: var(--top); right: var(--right); z-index: 2; display: flex; align-items: center; gap: 2px; min-height: var(--bar); padding: 3px; }
 .divider { width: 1px; height: 22px; margin: 0 4px; background: var(--line); flex: none; }
 #copy[data-done=true] { color: var(--ok-ink); }
-#panel-toggle { font-size: 13px; font-weight: 500; }
+#panel-toggle { padding-inline: 10px 12px; font-size: 13px; font-weight: 600; }
+#panel-toggle[aria-expanded=true] svg { color: var(--accent); }
 
-/* ── Right: collapsible panel ──────────────────────────────────────────── */
-.panel { top: calc(var(--top) + var(--bar) + var(--gap)); right: var(--right); width: 304px; max-height: calc(100% - var(--top) - var(--bar) - var(--gap) - var(--bottom) - 104px); display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-control) transparent; z-index: 4; padding: 7px 14px 16px; box-shadow: var(--shadow-panel); transform-origin: top right; counter-reset: block;
-  /* Segmented charcoal/yellow header strip and a charcoal corner notch; both stay put while scrolling. */
+/* ── Bottom-left: telemetry strip ──────────────────────────────────────── */
+.coord-badge { left: var(--left); bottom: var(--bottom); z-index: 1; display: flex; align-items: stretch; height: var(--tele-h); max-width: min(440px, calc(50% - var(--dock-w) / 2 - var(--left) - 16px)); pointer-events: none; }
+/* Charcoal dial block echoing the brand mark: tick ring, yellow north half of the needle. */
+.compass { position: relative; display: grid; place-items: center; flex: none; width: var(--tele-h); padding-bottom: 3px; background: var(--block); box-shadow: inset 0 -3px 0 var(--accent); }
+.compass::before { content: ''; position: absolute; left: 50%; top: calc(50% - 1.5px); width: 34px; height: 34px; translate: -50% -50%; border-radius: 50%;
+  background: radial-gradient(circle, var(--block) 0 12px, transparent 12.5px), repeating-conic-gradient(from -2deg, rgb(255 255 255 / 0.55) 0 4deg, transparent 4deg 30deg); }
+.compass span { position: absolute; top: calc(50% - 20px); left: 50%; translate: -50% 0; font: 800 7px/1 var(--mono); color: var(--accent); }
+.compass i { position: relative; width: 6px; height: 18px; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); background: linear-gradient(var(--accent) 0 50%, #aab2bc 50%); }
+.readout { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; overflow: hidden; padding: 0 14px 0 11px; }
+#coords { display: flex; align-items: baseline; gap: 10px; color: var(--ink); font: 600 12.5px/1.3 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -.01em; white-space: nowrap; }
+#coords > span { display: inline-flex; align-items: baseline; gap: 4px; }
+#coords i { font: 700 10px/1 var(--mono); font-style: normal; color: var(--accent-ink); letter-spacing: .04em; }
+#coords b { display: inline-block; font-weight: 600; }
+#coord-x, #coord-z { min-width: 6ch; }
+#coord-y, #coord-h { min-width: 3ch; }
+#coords .alt { padding-left: 10px; border-left: 1px solid var(--line); }
+#coords .alt i { font-family: var(--font); font-weight: 600; color: var(--muted); letter-spacing: 0; }
+#stats { padding-top: 2px; border-top: 1px solid var(--line); font: 10px/1.4 var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+
+/* ── Bottom-centre: view-mode dock + `?` shortcut card ─────────────────── */
+.dock { left: 50%; bottom: var(--bottom); z-index: 2; translate: -50% 0; display: flex; align-items: center; gap: 2px; height: var(--dock-h); padding: 0 4px; }
+.seg { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: var(--r); background: var(--well); }
+.seg button { min-height: 36px; padding-inline: 12px; font-size: 13px; font-weight: 500; color: var(--muted); }
+.seg button[aria-pressed=true] { color: var(--on-block); font-weight: 600; }
+.seg button[aria-pressed=true] svg { color: var(--accent); }
+.seg kbd { margin-left: 1px; border-color: var(--line); color: var(--faint); background: transparent; }
+.seg button[aria-pressed=true] kbd { border-color: rgb(255 230 0 / 0.5); color: var(--accent); }
+.dock .divider { margin: 0 3px; }
+.dock .help { min-height: 36px; min-width: 36px; padding: 0; font: 700 15px/1 var(--mono); color: var(--muted); }
+.dock .help[aria-expanded=true] { color: var(--accent); }
+
+.hint { left: 50%; bottom: calc(var(--bottom) + var(--dock-h) + 6px); z-index: 2; translate: -50% 0; display: grid; grid-template-columns: minmax(0, auto) auto; align-items: center; gap: 3px 10px; width: max-content; max-width: min(560px, calc(100% - var(--left) - var(--right) - 2 * 232px)); padding: 6px 4px 7px 14px; color: var(--muted); font-size: 12.5px; box-shadow: inset 3px 0 0 var(--accent), var(--shadow); }
+#hint-text { color: var(--ink); font-weight: 500; overflow-wrap: anywhere; }
+.hint-keys { grid-column: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 3px; font-size: 11.5px; }
+.hint .close { grid-column: 2; grid-row: 1 / span 2; }
+:where(.hint, .ext-layer) .close { color: var(--muted); font-size: 20px; line-height: 1; min-height: 34px; min-width: 34px; padding: 0; }
+
+/* ── Right: tabbed drawer (查找 / 图层 / 显示) ──────────────────────────── */
+.panel { top: calc(var(--top) + var(--bar) + var(--gap) + var(--ext-top)); right: var(--right); width: 320px; max-height: calc(100% - var(--top) - var(--bar) - var(--gap) - var(--ext-top) - var(--bottom) - var(--reserve)); display: flex; flex-direction: column; overflow: hidden; z-index: 4; padding-top: 3px; box-shadow: var(--shadow-panel); transform-origin: top right;
+  /* Segmented charcoal/yellow header strip and a charcoal corner notch. */
   background:
     linear-gradient(90deg, var(--accent) 0 44px, transparent 44px 48px, var(--block) 48px) top / 100% 3px no-repeat,
     linear-gradient(315deg, var(--block) 0 7px, transparent 7px) bottom right / 14px 14px no-repeat,
@@ -173,12 +224,24 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
   .panel[data-open=false] { transition: transform 200ms var(--ease), opacity 160ms var(--ease), visibility 0s 200ms; }
 }
 .panel[data-open=false] { transform: translateX(calc(100% + var(--right))); opacity: 0; visibility: hidden; pointer-events: none; }
-.block { padding: 12px 0 4px; }
+.panel-tabs { flex: none; display: flex; gap: 2px; margin: 9px 12px 0; padding: 2px; border: 1px solid var(--line); border-radius: var(--r); background: var(--well); }
+.panel .panel-tabs button { flex: 1; min-width: 0; min-height: 38px; padding-inline: 6px; gap: 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.panel .panel-tabs button[aria-selected=true] { color: var(--on-block); }
+.panel-tabs button svg { width: 16px; height: 16px; }
+.panel-tabs button[aria-selected=true] svg { color: var(--accent); }
+.panel-tabs b, .tabs b { min-width: 20px; padding: 2px 5px; border-radius: 1px; background: var(--well-strong); color: var(--ink); font: 600 11px/1.2 var(--mono); font-variant-numeric: tabular-nums; clip-path: polygon(0 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%); }
+.panel-tabs b[data-zero=false] { background: var(--accent); color: var(--block); }
+.panel-tabs button[aria-selected=true] b[data-zero=true] { background: var(--block-hover); color: var(--on-block); }
+/* Each pane scrolls on its own below the fixed tab strip. */
+.pane { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-control) transparent; padding: 4px 14px 16px; counter-reset: block; }
+.block { padding: 10px 0 4px; }
 .block + .block { margin-top: 6px; }
 .panel h2 { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; font-weight: 700; letter-spacing: .14em; color: var(--ink); counter-increment: block; }
 .panel h2::before { content: ''; flex: none; width: 3px; height: 10px; background: linear-gradient(var(--accent) 0 4px, var(--block) 4px); }
 .panel h2::after { content: counter(block, decimal-leading-zero); flex: 1; text-align: right; font: 600 10px/1 var(--mono); letter-spacing: .06em; color: var(--faint);
   background: linear-gradient(var(--line), var(--line)) left center / calc(100% - 24px) 1px no-repeat; }
+/* No toggleable extension layers: the 扩展图层 group disappears instead of showing an empty heading. */
+.panel .block:has(> .ext-layers[hidden]) { display: none; }
 
 .panel .switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 38px; color: var(--ink); cursor: pointer; }
 /* Industrial toggle: rectangular slot, square sled. Off = pale slot + dark rim; on = charcoal slot + yellow sled. */
@@ -207,18 +270,17 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 .slider input::-moz-range-thumb { width: 8px; height: 14px; border: 2px solid var(--block); border-radius: 1px; background: var(--accent); }
 .slider[data-following=true] input { opacity: .55; }
 
-.places { display: flex; flex-direction: column; min-height: 0; }
-.tabs { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: var(--r); background: var(--well); }
+.places { display: flex; flex-direction: column; overflow: hidden; padding-top: 10px; padding-bottom: 8px; }
+.tabs { flex: none; display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: var(--r); background: var(--well); }
 .panel .tabs button { flex: 1; font-size: 13px; min-height: 34px; color: var(--muted); }
 .panel .tabs button[aria-pressed=true] { color: var(--on-block); font-weight: 650; }
-.tabs b { min-width: 20px; padding: 2px 5px; border-radius: 1px; background: var(--well-strong); color: var(--ink); font: 600 11px/1.2 var(--mono); font-variant-numeric: tabular-nums; clip-path: polygon(0 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%); }
 .tabs button[aria-pressed=true] b { background: var(--accent); color: var(--block); }
-.search { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 0 10px; height: 38px; border: 1px solid var(--line-control); border-radius: var(--r); background: var(--well); cursor: text; }
+.search { flex: none; display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 0 10px; height: 38px; border: 1px solid var(--line-control); border-radius: var(--r); background: var(--well); cursor: text; }
 .search svg { width: 16px; height: 16px; color: var(--muted); }
 .search:focus-within { border-color: var(--line-strong); background: var(--solid); box-shadow: 0 0 0 3px var(--accent-ring); }
 .search input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--ink); font-size: 13px; outline: none; }
 .search input::placeholder { color: var(--muted); }
-.list { margin-top: 6px; min-height: 64px; max-height: min(40vh, 360px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-control) transparent; }
+.list { flex: 1 1 auto; margin-top: 6px; min-height: 64px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-control) transparent; }
 .panel .place-row { width: 100%; justify-content: flex-start; text-align: left; padding: 7px 8px; gap: 10px; }
 .panel .place-row + .place-row { border-top: 1px solid var(--line); }
 @media (hover: hover) { .panel .place-row:not(:disabled):hover { background-color: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); } }
@@ -261,7 +323,6 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 .ext-popup strong { display: block; color: var(--ink); overflow-wrap: anywhere; }
 .ext-popup p { margin-top: 3px; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
 .ext-layer .close { position: absolute; top: 2px; right: 2px; min-height: 30px; min-width: 30px; }
-.ext-layers { margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--line-control); }
 
 /* ── Startup splash overlay ────────────────────────────────────────────── */
 .splash { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; padding: 24px; opacity: 1; transition: opacity 320ms var(--ease);
@@ -293,95 +354,142 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 }
 @keyframes splash-slide { 0% { transform: translateX(-105%); } 100% { transform: translateX(260%); } }
 
-/* ── Transient messages, hint, zoom ────────────────────────────────────── */
+/* ── Transient messages, zoom, flight pad ──────────────────────────────── */
 .notice, .toast, noscript { left: 50%; transform: translateX(-50%); padding: 9px 16px; width: max-content; max-width: min(430px, 88%); overflow-wrap: anywhere; text-align: center; }
-.notice, noscript { top: calc(var(--top) + var(--bar) + var(--gap)); z-index: 6; }
+.notice, noscript { top: calc(var(--top) + var(--bar) + var(--gap) + var(--ext-top)); z-index: 6; }
 .notice { box-shadow: inset 3px 0 0 var(--warn), var(--shadow); }
 .notice[data-kind=error], .notice[data-kind=fatal] { box-shadow: inset 3px 0 0 var(--err), var(--shadow); color: var(--err-ink); }
-.toast { bottom: calc(var(--bottom) + 56px); z-index: 5; border-color: var(--block); background: var(--block); color: var(--on-block); font-weight: 600; box-shadow: inset 3px 0 0 var(--accent), var(--shadow); }
+/* Above the dock; lifted over the shortcut card while that is open. Never blocks taps underneath. */
+.toast { bottom: calc(var(--bottom) + var(--dock-h) + 12px); z-index: 5; pointer-events: none; border-color: var(--block); background: var(--block); color: var(--on-block); font-weight: 600; box-shadow: inset 3px 0 0 var(--accent), var(--shadow); }
+body:has(#hint:not([hidden])) .toast { bottom: calc(var(--bottom) + var(--dock-h) + 72px); }
 noscript { position: absolute; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
 
-.hint { left: 50%; bottom: var(--bottom); transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 3px 3px 3px 14px; max-width: calc(100% - var(--left) - var(--right) - 120px); color: var(--muted); font-size: 12.5px; box-shadow: inset 3px 0 0 var(--block), var(--shadow); }
-.hint span { overflow-wrap: anywhere; }
-:where(.hint, .ext-layer) .close { color: var(--muted); font-size: 20px; line-height: 1; min-height: 34px; min-width: 34px; padding: 0; }
-
-.zoom { right: var(--right); bottom: var(--bottom); display: flex; flex-direction: column; padding: 3px; }
+.zoom { right: var(--right); bottom: var(--bottom); z-index: 1; display: flex; flex-direction: column; padding: 3px; }
 .zoom button { font-size: 20px; font-weight: 500; color: var(--ink); }
 .zoom button + button { border-top: 1px solid var(--line); }
 
 #flight { display: none; }
-.flight-pad, .altitude { touch-action: none; user-select: none; -webkit-user-select: none; padding: 3px; }
-.flight-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; left: var(--left); bottom: calc(var(--bottom) + 64px); }
+.flight-pad, .altitude { z-index: 2; touch-action: none; user-select: none; -webkit-user-select: none; padding: 3px; }
+/* Pad sits on top of the telemetry strip; altitude buttons above the zoom column. */
+.flight-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; left: var(--left); bottom: calc(var(--bottom) + var(--tele-h) + var(--gap)); }
 .flight-pad button:first-child { grid-column: 2; }
 .flight-pad button:nth-child(2) { grid-column: 1; }
 .altitude { right: var(--right); bottom: calc(var(--bottom) + 104px); display: grid; gap: 2px; }
 #flight button { background: var(--well); color: var(--ink); font-weight: 600; }
 #flight button:active { background: var(--block); color: var(--accent); }
 @media (any-pointer: coarse) {
+  :root { --bar: 52px; --dock-h: 56px; --reserve: 120px; }
   #flight { display: block; }
-  :where(.corner, .controls, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button) { min-height: 44px; min-width: 44px; }
+  :where(.corner, .controls, .dock, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button) { min-height: 44px; min-width: 44px; }
+  .seg button, .dock .help { min-height: 44px; min-width: 44px; }
   .panel .chips button { min-height: 38px; }
+  .panel .panel-tabs button { min-height: 44px; }
 }
 
 /* ── Responsive ────────────────────────────────────────────────────────── */
-/* Mid widths: keep only the active mode's label; the panel toggle becomes icon-only. */
-@media (max-width: 1180px) {
-  .seg button[aria-pressed=false] .label, #panel-toggle .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+/* ≤1400: YuiRoad search parks at left + 286px (≤1020: + 276px); the brand stays clear of it. */
+@media (max-width: 1400px) {
+  .corner { max-width: 264px; }
+  .brand { gap: 10px; padding-right: 10px; }
+  .brand-mark { width: 42px; }
+  .world select { min-width: 84px; max-width: 116px; padding-right: 26px; background-position: right 8px center; }
+}
+@media (max-width: 1280px) {
+  :root { --dock-w: 368px; }
+  .seg kbd { display: none; }
+}
+/* Dock keeps only the active mode's label, then goes icon-only. */
+@media (max-width: 1100px) {
+  :root { --dock-w: 256px; }
+  .seg button[aria-pressed=false] .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .seg button[aria-pressed=false] { padding-inline: 0; }
 }
+@media (max-width: 1020px) { .corner { max-width: 254px; } }
 @media (max-width: 960px) {
-  .world select { min-width: 80px; max-width: 120px; }
-  .brand-mark { display: none; }
-  .brand { padding-left: 12px; box-shadow: none; }
-  .brand::before { border-left: 3px solid var(--block); }
-}
-/* Phones: control bar spans the top edge, identity + coordinates sit beneath it, panel becomes a sheet. */
-@media (max-width: 760px) {
-  :root { --left: max(8px, env(safe-area-inset-left)); --right: max(8px, env(safe-area-inset-right)); --top: max(8px, env(safe-area-inset-top)); --bottom: max(8px, env(safe-area-inset-bottom)); --bar: 46px; --gap: 6px; --cut: 8px; }
-  .controls { left: var(--left); padding: 2px; }
-  .world { flex: 1; min-width: 0; }
-  .world select { width: 100%; min-width: 0; max-width: none; }
-  .seg { margin-left: 0; }
   .seg .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .seg button { padding-inline: 0; }
+  .brand-mark { display: none; }
+  .brand { padding-left: 12px; }
+  .brand::before { border-left: 3px solid var(--block); }
+}
+/* ≤960: the bottom row cannot fit telemetry + centred dock + 群系与结构; stack them bottom-left instead. */
+@media (max-width: 960px) {
+  .dock { left: var(--left); translate: none; }
+  .coord-badge { bottom: calc(var(--bottom) + var(--dock-h) + var(--gap)); max-width: calc(100% - var(--left) - var(--right) - 60px); }
+  .flight-pad { bottom: calc(var(--bottom) + var(--dock-h) + var(--tele-h) + 2 * var(--gap)); }
+  .hint { left: var(--left); translate: none; bottom: calc(var(--bottom) + var(--dock-h) + var(--tele-h) + 2 * var(--gap)); max-width: calc(100% - var(--left) - var(--right) - 60px); }
+  .toast { bottom: calc(var(--bottom) + var(--dock-h) + var(--tele-h) + 3 * var(--gap)); }
+  body:has(#hint:not([hidden])) .toast { bottom: calc(var(--bottom) + var(--dock-h) + var(--tele-h) + 3 * var(--gap) + 64px); }
+}
+@media (max-width: 960px) and (any-pointer: coarse) {
+  /* Flying on touch: messages drop from the top so the pad under the thumb stays visible. */
+  body:has(#flight:not([hidden])) .toast { top: calc(var(--top) + var(--bar) + var(--gap) + var(--ext-top)); bottom: auto; }
+  body:has(#flight:not([hidden])) .hint { bottom: calc(var(--bottom) + var(--dock-h) + var(--tele-h) + var(--pad-h) + 3 * var(--gap)); }
+}
+/* ≤820: YuiRoad search drops to its own row under the top bar; drawers and notices start below it. */
+@media (max-width: 820px) {
+  .corner { max-width: calc(100% - var(--left) - var(--right) - 190px); }
+  body:has(.yuiroad-search--atlas) { --ext-top: 56px; }
+}
+/* Phones: one top row (brand + icon tools), the drawer becomes a full-width sheet. */
+@media (max-width: 760px) {
+  :root { --left: max(8px, env(safe-area-inset-left)); --right: max(8px, env(safe-area-inset-right)); --top: max(8px, env(safe-area-inset-top)); --bottom: max(8px, env(safe-area-inset-bottom)); --bar: 46px; --gap: 6px; --cut: 8px; --tele-h: 44px; }
+  .controls { padding: 2px; }
+  #panel-toggle { padding-inline: 0; }
+  .hint { max-width: calc(100% - var(--left) - var(--right)); }
+  #panel-toggle .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .divider { margin: 0 1px; }
-  .corner { top: calc(var(--top) + var(--bar) + var(--gap)); }
-  .corner { max-width: calc(100% - var(--left) - var(--right)); }
-  .brand { min-height: 0; padding: 4px 12px 4px 11px; }
-  .brand > div { padding: 2px 0; }
-  .brand .world { flex: none; min-width: 0; }
-  .brand .world select { width: auto; min-width: 88px; max-width: 150px; height: 32px; }
+  .corner { max-width: calc(100% - var(--left) - var(--right) - 162px); }
+  .brand { gap: 8px; min-height: var(--bar); padding: 0 10px 0 11px; }
+  .brand > div { padding: 3px 0; }
   .brand h1 { font-size: 13px; }
-  .panel { left: var(--left); width: auto; max-height: calc(100% - var(--top) - var(--bar) - var(--gap) - var(--bottom) - 60px); }
+  .brand .world select { width: auto; min-width: 76px; max-width: 128px; height: 32px; }
+  .panel { left: var(--left); width: auto; }
   .panel[data-open=false] { transform: translateY(-12px); }
-  .notice { top: auto; bottom: calc(var(--bottom) + 112px); }
-  .toast { bottom: calc(var(--bottom) + 108px); }
-  .hint { left: var(--left); transform: none; max-width: calc(100% - var(--left) - var(--right) - 64px); font-size: 12px; }
+  .panel-tabs { margin-inline: 10px; }
+  .pane { padding-inline: 12px; }
+  .notice { max-width: calc(100% - var(--left) - var(--right)); }
+  #coords { gap: 8px; font-size: 12px; }
+  #coords .alt { padding-left: 8px; }
+  .readout { padding: 0 10px 0 9px; }
+  .compass { width: 40px; }
+  .compass::before { width: 30px; height: 30px; }
+  .compass span { top: calc(50% - 18px); }
+}
+@media (max-width: 760px) and (any-pointer: coarse) { :root { --bar: 50px; } }
+/* Touch-only devices: the keyboard row of the shortcut card is noise. */
+@media (hover: none) and (pointer: coarse) {
+  .hint-keys { display: none; }
+  .hint .close { grid-row: 1; }
 }
 @media (max-width: 380px) {
-  .seg button, .controls > button { min-width: 38px; }
-  .coord-badge { gap: 6px; padding-right: 10px; padding-left: 9px; }
+  :where(.controls) :where(button) { min-width: 38px; }
   .compass { display: none; }
+  #coords .alt i { display: none; }
 }
 @media (max-height: 470px) and (any-pointer: coarse) {
-  .flight-pad { bottom: var(--bottom); } .altitude { bottom: var(--bottom); right: calc(var(--right) + 56px); }
-  body:has(#flight:not([hidden])) .hint { display: none; }
+  .flight-pad { bottom: calc(var(--bottom) + var(--dock-h) + var(--gap)); }
+  .altitude { bottom: var(--bottom); right: calc(var(--right) + 56px); }
+  body:has(#flight:not([hidden])) .hint, body:has(#flight:not([hidden])) .coord-badge { display: none; }
 }
 @media (forced-colors: active) {
   .glass, .pin, noscript { background: Canvas; color: CanvasText; border-color: CanvasText; box-shadow: none; }
-  .brand::before, .splash-card::before { background: Canvas; border: 1px solid CanvasText; }
-  .brand::after, .splash-card::after { display: none; }
+  .brand::before, .splash-card::before, .coord-badge::before, .dock::before { background: Canvas; border: 1px solid CanvasText; }
+  .brand::after, .splash-card::after, .coord-badge::after, .dock::after { display: none; }
   .panel { background: Canvas; }
   .brand-mark, .splash-mark, .compass, .splash-bar, .slider output { forced-color-adjust: none; background: CanvasText; color: Canvas; box-shadow: none; }
+  .compass::before { display: none; }
   .splash-bar i { background: Highlight; }
-  :where(.controls, .panel) :where(button[aria-pressed=true], button[aria-expanded=true]) { forced-color-adjust: none; background: Highlight; color: HighlightText; box-shadow: none; outline: 1px solid CanvasText; }
-  .seg button[aria-pressed=true] svg, #panel-toggle[aria-expanded=true] svg, .panel .chips button[aria-pressed=true], .tabs button[aria-pressed=true] b { color: HighlightText; }
-  .tabs button[aria-pressed=true] b { background: none; }
+  :where(.controls, .dock, .panel) :where(button[aria-pressed=true], button[aria-expanded=true], button[aria-selected=true]) { forced-color-adjust: none; background: Highlight; color: HighlightText; box-shadow: none; outline: 1px solid CanvasText; }
+  .seg button[aria-pressed=true] svg, #panel-toggle[aria-expanded=true] svg, .panel-tabs button[aria-selected=true] svg, .panel .chips button[aria-pressed=true], .tabs button[aria-pressed=true] b, .panel-tabs b { color: HighlightText; }
+  .tabs button[aria-pressed=true] b, .panel-tabs b { background: none; }
+  .panel-tabs button[aria-selected=false] b { color: CanvasText; }
   .panel .chips button[aria-pressed=true] { background: Highlight; border-color: CanvasText; }
   .panel .switch input { appearance: auto; -webkit-appearance: auto; width: 18px; height: 18px; border: 0; background: none; }
   .panel .switch input::before { display: none; }
   .slider input { appearance: auto; -webkit-appearance: auto; }
   .search:focus-within { outline: 2px solid Highlight; outline-offset: 1px; }
+  :where(.dock, .hint) :where(kbd) { border-color: CanvasText; background: Canvas; color: CanvasText; }
   .avatar { forced-color-adjust: none; }
   .avatar::after { display: none; }
 }

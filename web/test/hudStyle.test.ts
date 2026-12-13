@@ -34,11 +34,11 @@ function splitTopLevel(list: string): string[] {
   parts.push(cur.trim());
   return parts.filter(Boolean);
 }
-/** Declarations of the first rule whose prelude is exactly `prelude`. */
+/** Declarations of the first rule whose prelude (starting a line) is exactly `prelude`. */
 function block(prelude: string): string {
-  const at = css.indexOf(`${prelude} {`);
+  const at = css.indexOf(`\n${prelude} {`);
   expect(at, `rule ${prelude}`).toBeGreaterThanOrEqual(0);
-  return css.slice(at, css.indexOf('}', at));
+  return css.slice(at + 1, css.indexOf('}', at));
 }
 
 describe('hud.css guard rails', () => {
@@ -98,6 +98,30 @@ describe('hud.css guard rails', () => {
     expect(css).toMatch(/\.brand > div \{[^}]*min-width: 0/);
     expect(css).toMatch(/\.brand \.world \{[^}]*flex: none/);
     expect(css).toMatch(/h1 \{[^}]*text-overflow: ellipsis/);
+  });
+
+  it('anchors the tactical layout: brand top-left, telemetry bottom-left, mode dock bottom-centre', () => {
+    expect(block('.corner')).toMatch(/top: var\(--top\); left: var\(--left\)/);
+    expect(block('.coord-badge')).toMatch(/left: var\(--left\); bottom: var\(--bottom\)/);
+    expect(block('.dock')).toMatch(/left: 50%; bottom: var\(--bottom\)/);
+    expect(block('.hint')).toMatch(/bottom: calc\(var\(--bottom\) \+ var\(--dock-h\)/);
+    expect(block('.zoom')).toMatch(/right: var\(--right\); bottom: var\(--bottom\)/);
+  });
+
+  it('keeps the drawer between the top-right tools and the bottom-right zoom / 群系与结构 buttons', () => {
+    const panel = block('.panel');
+    expect(panel).toMatch(/top: calc\(var\(--top\) \+ var\(--bar\) \+ var\(--gap\) \+ var\(--ext-top\)\)/);
+    expect(panel).toMatch(/max-height: calc\([^;]*- var\(--reserve\)\)/);
+    expect(block(':root')).toMatch(/--reserve: 112px;/);
+    // Panes scroll on their own below a fixed tab strip.
+    expect(panel).toMatch(/overflow: hidden/);
+    expect(block('.pane')).toMatch(/overflow-y: auto/);
+  });
+
+  it('caps the brand ≥20px short of the YuiRoad search box (centred above 1400px, left + 286px / 276px below)', () => {
+    expect(block('.corner')).toMatch(/max-width: min\(560px, calc\(50vw - min\(12rem, 50vw - 32rem\) - var\(--left\) - 20px\)\)/);
+    expect(css).toMatch(/@media \(max-width: 1400px\) \{\s*\.corner \{ max-width: 264px; \}/);
+    expect(css).toMatch(/@media \(max-width: 1020px\) \{ \.corner \{ max-width: 254px; \} \}/);
   });
 
   it('keeps reduced-motion and forced-colors support', () => {
