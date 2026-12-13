@@ -4,7 +4,7 @@ import { clamp, lerp, mat4, multiply, normalize, ortho, smoothstep, viewRotation
 export const SHADOW_SIZE = 2048;
 /** `fancy` renders a quarter of the shadow texels: 75 % less shadow-pass fill and 12 MiB less depth storage. */
 export const SHADOW_SIZE_FANCY = 1024;
-const SHADOW_RADIUS = 160;
+export const SHADOW_RADIUS = 160;
 
 /** Shadow map edge for a quality preset (`fast` never allocates one). */
 export function shadowSizeFor(quality: 'ultra' | 'fancy' | 'fast' | undefined): number {

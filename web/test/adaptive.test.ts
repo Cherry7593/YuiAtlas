@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   detectInitialQuality, GUARD_RECOVER_MS, GUARD_SCALE_FLOOR, GUARD_SCALE_STEP1, GUARD_WARMUP_MS,
-  IdleThrottle, PerformanceGuard, type DeviceEnv,
+  IdleThrottle, MotionResolution, PerformanceGuard, type DeviceEnv,
 } from '../src/render/adaptive';
 
 const desktop = (over: Partial<DeviceEnv> = {}): DeviceEnv => ({
@@ -94,15 +94,17 @@ describe('PerformanceGuard runtime FPS guardrail', () => {
 
 describe('IdleThrottle', () => {
   it.each([60, 120, 144, 165, 240])('budgets draws at %i Hz', hz => {
-    function count(motion: boolean, loading: boolean, animated: boolean, focused = true) {
+    function count(motion: boolean, loading: boolean, animated: boolean, focused = true, powerSave = false) {
       const throttle = new IdleThrottle();
       let frames = 0;
       for (let i = 0; i < hz * 10; i++) {
-        if (throttle.shouldDraw(i * 1000 / hz, motion, loading, animated, focused)) frames++;
+        if (throttle.shouldDraw(i * 1000 / hz, motion, loading, animated, focused, powerSave)) frames++;
       }
       return frames / 10;
     }
-    expect(count(true, true, true)).toBe(60);
+    expect(count(true, true, true)).toBe(hz);
+    expect(count(true, false, false, true, true)).toBe(60);
+    expect(count(false, true, false)).toBe(30);
     expect(count(false, true, true)).toBe(30);
     expect(count(false, false, true)).toBe(5);
     expect(count(false, false, false)).toBe(0);
@@ -117,6 +119,34 @@ describe('IdleThrottle', () => {
     expect(idle.shouldDraw(50, true, false, false, false)).toBe(false);
     expect(idle.shouldDraw(60, true, false, false, true)).toBe(true);
     expect(idle.shouldDraw(3000, true, false, false, true)).toBe(true);
-    expect(idle.shouldDraw(3005, true, false, false, true)).toBe(false);
+    expect(idle.shouldDraw(3005, true, false, false, true, true)).toBe(false);
+    expect(idle.shouldDraw(3006, true, false, false, true)).toBe(true);
+    expect(idle.shouldDraw(3010, false, true, false, true)).toBe(false);
+  });
+});
+
+describe('MotionResolution', () => {
+  it('holds the reduced scale across short pauses and restores the guard scale after 140 ms', () => {
+    const resolution = new MotionResolution();
+    resolution.update(0, true, 1);
+    expect(resolution.scale(1)).toBe(0.75);
+    expect(resolution.scale(0.8)).toBeCloseTo(0.6);
+    expect(resolution.scale(0.6)).toBe(0.5);
+    resolution.update(100, true, 0.5);
+    resolution.update(239, false, 1);
+    expect(resolution.scale(1)).toBe(0.75);
+    resolution.update(240, false, 1);
+    expect(resolution.moving).toBe(false);
+    expect(resolution.scale(1)).toBe(1);
+    expect(resolution.scale(0.8)).toBe(0.8);
+  });
+
+  it('keeps pure overview sharp and cancels a pending 3D debounce', () => {
+    const resolution = new MotionResolution();
+    resolution.update(0, true, 1);
+    resolution.update(10, true, 0);
+    expect(resolution.scale(1)).toBe(1);
+    resolution.update(20, false, 1);
+    expect(resolution.moving).toBe(false);
   });
 });

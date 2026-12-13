@@ -171,7 +171,24 @@ export class PerformanceGuard {
   }
 }
 
-export const DRAW_FPS = { motion: 60, loading: 30, idle: 5 } as const;
+export const DRAW_FPS = { powerSave: 60, loading: 30, idle: 5 } as const;
+const MOTION_SETTLE_MS = 140;
+
+/** Debounce buffer resizes and shadow refreshes, never the frame rate. */
+export class MotionResolution {
+  private until = -Infinity;
+  moving = false;
+
+  update(now: number, motion: boolean, alpha: number): void {
+    if (alpha === 0) this.until = -Infinity;
+    else if (motion) this.until = now + MOTION_SETTLE_MS;
+    this.moving = now < this.until;
+  }
+
+  scale(base: number): number {
+    return Math.max(0.5, base * (this.moving ? 0.75 : 1));
+  }
+}
 
 /**
  * Keep the fractional deadline across refreshes (e.g. alternating 2/3 ticks on 144 Hz).
@@ -183,9 +200,14 @@ export class IdleThrottle {
   private rate = 0;
 
   /** Returns whether this rAF tick should render a frame. */
-  shouldDraw(now: number, motion: boolean, loading: boolean, animated: boolean, focused: boolean): boolean {
+  shouldDraw(now: number, motion: boolean, loading: boolean, animated: boolean, focused: boolean, powerSave = false): boolean {
     if (!motion && !loading && !animated) return false;
-    const rate = !focused ? DRAW_FPS.idle : motion ? DRAW_FPS.motion : loading ? DRAW_FPS.loading : DRAW_FPS.idle;
+    if (focused && motion && !powerSave) {
+      this.lastDraw = now;
+      this.rate = 0;
+      return true;
+    }
+    const rate = !focused ? DRAW_FPS.idle : motion ? DRAW_FPS.powerSave : loading ? DRAW_FPS.loading : DRAW_FPS.idle;
     const interval = 1000 / rate;
     const due = rate === this.rate ? this.deadline : this.lastDraw + interval;
     if (now + 0.25 < due) return false; // rAF timestamps are rounded

@@ -4,7 +4,7 @@ import { detectGpuRenderer, shouldUseAntialias } from './adaptive';
 import type { Camera } from './camera';
 import { boxVisible, frustumPlanes, invert, mat4, multiply, perspective, transformPoint, viewRotation, type Vec3 } from './math';
 import { Geometry, type ChunkBuffer, type LayerBuffer } from './webgl2/geometry';
-import { atmosphere, SHADOW_SIZE_FANCY, shadowMatrix, shadowSizeFor } from './webgl2/lighting';
+import { atmosphere, SHADOW_RADIUS, SHADOW_SIZE_FANCY, shadowMatrix, shadowSizeFor } from './webgl2/lighting';
 import { allocateMaterials, anisotropyFor, decodeMaterials } from './webgl2/materials';
 import { MAIN_FS, MAIN_VS, OVERVIEW_FS, OVERVIEW_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
 
@@ -18,6 +18,8 @@ export interface RenderSettings {
   quality?: Quality;
   /** Optional dynamic resolution scale in [0.5, 1.0] (default 1.0) for the runtime FPS guardrail. */
   renderScale?: number;
+  /** Includes the short resolution debounce after camera motion. */
+  moving?: boolean;
   /** 2D overview tiles to paint under the terrain (coarse first) on the plane `y`; see `stream/overviewLayer.ts`. */
   overview?: { keys: readonly string[]; y: number };
   /** 3D terrain opacity over the 2D overview in [0, 1] (default 1); 0 skips every mesh pass. */
@@ -271,7 +273,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     let materials = allocateMaterials(gl, null);
     const gpuRenderer = detectGpuRenderer(gl);
     let generation = 0, dead = false, dirty = true;
-    let animated = false, shadowPending = false;
+    let animated = false;
+    let shadowPending: 'motion' | 'casters' | null = null;
     const chunks = new Map<string, ChunkBuffer>();
     const fades = new Map<string, FadeAnim>();
     const retiring = new Map<string, RetiringChunk>();
@@ -456,7 +459,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     function draw(camera: Camera, settings: RenderSettings, visible: Set<string>): void {
       if (dead || gl.isContextLost()) return;
       stats.drawCalls = 0; stats.triangles = 0; stats.shadowDrawCalls = 0;
-      animated = shadowPending = false;
+      animated = false;
       cssW = canvas.clientWidth; cssH = canvas.clientHeight;
       if (!cssW || !cssH) { hasEye = false; return; }
       const fast = settings.quality === 'fast';
@@ -542,7 +545,10 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       forgetChanges();
 
       anchor[0] = snap(focus[0]); anchor[1] = snap(focus[1]); anchor[2] = snap(focus[2]);
-      if (shadows) {
+      const k = shadowKey;
+      const reuseShadow = shadows && settings.moving && k.valid &&
+        Math.hypot(focus[0] - k.ax, focus[1] - k.ay, focus[2] - k.az) <= SHADOW_RADIUS * 0.4;
+      if (shadows && !reuseShadow) {
         const lk = lightKey, sun = env.sun;
         if (!lk.valid || lk.ax !== anchor[0] || lk.ay !== anchor[1] || lk.az !== anchor[2] ||
             lk.sx !== sun[0] || lk.sy !== sun[1] || lk.sz !== sun[2] || lk.size !== shadow.size) {
@@ -577,7 +583,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
           // Detail coverage: the macro pass discards complementarily under every displayed detail superchunk.
           writeMask(c, retiring.has(key) ? 16 : steps);
         }
-        if (!shadows || macro || c.lod > SHADOW_CASTER_MAX_LOD) continue;
+        if (!shadows || reuseShadow || macro || c.lod > SHADOW_CASTER_MAX_LOD) continue;
         const ax = c.x - anchor[0], az = c.z - anchor[2];
         const dx = ax > 0 ? ax : ax + 64 < 0 ? -(ax + 64) : 0, dz = az > 0 ? az : az + 64 < 0 ? -(az + 64) : 0;
         if (dx * dx + dz * dz > r2) continue;
@@ -620,15 +626,14 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       gl.depthMask(true);
       gl.disable(gl.BLEND);
       bindAffines();
-      if (shadows) {
-        const k = shadowKey;
+      if (shadows && !reuseShadow) {
         const sun = env.sun;
         const turned = 1 - (k.sun[0] * sun[0] + k.sun[1] * sun[1] + k.sun[2] * sun[2]) > SUN_EPSILON;
         const moved = k.ax !== anchor[0] || k.ay !== anchor[1] || k.az !== anchor[2];
         const castersChanged = k.count !== count || k.sum !== sum || k.mix !== mix;
         const t = castersChanged && k.valid && !turned && !moved ? clock() : 0;
         // Caster-only changes (tiles streaming in) are throttled; the stale map stays until the next allowed pass.
-        if (!k.valid || turned || moved || (castersChanged && t - k.at >= SHADOW_CASTER_THROTTLE_MS)) {
+        if (!k.valid || turned || moved || shadowPending === 'motion' || (castersChanged && t - k.at >= SHADOW_CASTER_THROTTLE_MS)) {
           // Rendered relative to the anchor, so camera moves within one anchor cell reuse it unchanged.
           gl.bindFramebuffer(gl.FRAMEBUFFER, shadow.fbo);
           gl.viewport(0, 0, shadow.size, shadow.size);
@@ -644,11 +649,15 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
           k.valid = true; k.ax = anchor[0]; k.ay = anchor[1]; k.az = anchor[2];
           k.count = count; k.sum = sum; k.mix = mix; k.at = clock();
           k.sun[0] = sun[0]; k.sun[1] = sun[1]; k.sun[2] = sun[2];
-        } else shadowPending = castersChanged;
-        // Main pass vertices are eye-relative: shift them back into the anchor frame of the shadow map.
-        shift[12] = e[0] - anchor[0]; shift[13] = e[1] - anchor[1]; shift[14] = e[2] - anchor[2];
+          shadowPending = null;
+        } else shadowPending = castersChanged ? 'casters' : null;
+      } else if (reuseShadow) shadowPending = 'motion';
+      else { k.valid = false; shadowPending = null; }
+      if (shadows) {
+        // The cached matrix belongs to its original anchor, not the current focus.
+        shift[12] = e[0] - k.ax; shift[13] = e[1] - k.ay; shift[14] = e[2] - k.az;
         multiply(mainShadow, cachedLight, shift);
-      } else shadowKey.valid = false;
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
       gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -770,7 +779,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
     return {
       stats,
       gpuRenderer,
-      get needsDraw() { return dirty || shadowPending || fades.size > 0 || retiring.size > 0; },
+      // Motion debt is paid by the full-resolution restore frame, not by polling at 30 Hz.
+      get needsDraw() { return dirty || shadowPending === 'casters' || fades.size > 0 || retiring.size > 0; },
       get animated() { return animated; },
       async loadResources(json, signal) {
         if (dead) throw new Error('渲染器已释放');

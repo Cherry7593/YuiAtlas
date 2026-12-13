@@ -22,6 +22,7 @@ const COPY_LABEL = '复制坐标链接', COPIED_LABEL = '已复制链接';
 const FOLLOW_LABEL = '跟随服务器';
 const HINT_KEY = 'yuiatlas.hint.dismissed';
 const QUALITY_KEY = 'yuiatlas.quality';
+const POWER_SAVE_KEY = 'yuiatlas.powerSave';
 const HINTS = { map: '左键平移 · 右键旋转 · 滚轮拉近 · 双击聚焦', fly: '左键转向 · WASD 飞行 · 空格上升 · Shift 下降' } as const;
 const compact = () => window.matchMedia('(max-width: 760px)').matches;
 
@@ -55,6 +56,7 @@ export class Hud {
   /** Manual light time in Minecraft ticks, or null to follow the server clock. */
   time: number | null = null;
   shadows = true;
+  powerSave = false;
   /** 光影 (shadows, sharper) or 流畅 (no shadows, DPR 1) */
   quality: Quality = 'fancy';
   private canvas = byId<HTMLCanvasElement>('map');
@@ -112,6 +114,13 @@ export class Hud {
     const shadows = byId<HTMLInputElement>('shadows');
     shadows.onchange = () => { this.shadows = shadows.checked; };
     this.shadows = shadows.checked;
+    const powerSave = byId<HTMLInputElement>('power-save');
+    try { this.powerSave = localStorage.getItem(POWER_SAVE_KEY) === '1'; } catch { /* storage unavailable */ }
+    powerSave.checked = this.powerSave;
+    powerSave.onchange = () => {
+      this.powerSave = powerSave.checked;
+      try { localStorage.setItem(POWER_SAVE_KEY, this.powerSave ? '1' : '0'); } catch { /* this visit only */ }
+    };
     this.initQuality(callbacks.quality, callbacks.defaultQuality ?? 'fancy');
 
     const hint = byId('hint');

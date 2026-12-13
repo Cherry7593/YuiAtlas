@@ -4,7 +4,7 @@ import { LiveSocket } from './net/liveSocket';
 import { browserOnline, isAbort, retryTransient } from './net/retry';
 import { CancelledError, VmapClient } from './net/vmapClient';
 import { TileCache, tileCacheBytesFor, tileCachePendingBytesFor } from './net/tileCache';
-import { currentDeviceEnv, detectInitialQuality, IdleThrottle, PerformanceGuard } from './render/adaptive';
+import { currentDeviceEnv, detectInitialQuality, IdleThrottle, MotionResolution, PerformanceGuard } from './render/adaptive';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer, type RenderSettings } from './render/renderer';
 import { firstViewMoved, firstViewPlan, MACRO_MAX_RADIUS, OVERVIEW_MACRO_RADIUS, streamPresetFor, WorldStream, type FirstViewPlan } from './stream/worldStream';
@@ -56,6 +56,7 @@ async function start() {
   const guard = new PerformanceGuard(performance.now());
   if (saved) guard.onManualQuality(performance.now());
   const idle = new IdleThrottle();
+  const resolution = new MotionResolution();
   const pool = new MeshWorkerPool(() => new Worker(new URL('./worker/meshWorker.ts', import.meta.url), { type: 'module' }));
   // Shared by every world/dimension client: keys carry the world URL and the pinned ETag.
   // Low-memory devices keep a smaller in-heap tile LRU and smaller mesh caches (the disk cache is unchanged).
@@ -461,22 +462,25 @@ async function start() {
     camera.eye(eye);
     const cw = canvas.clientWidth, ch = canvas.clientHeight, shown = stream?.visible.size ?? 0, tiles = ov?.version ?? -1;
     const d = drawn;
-    const motion = eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw || camera.pitch !== d.pitch ||
-      camera.fov !== d.fov || cw !== d.w || ch !== d.h;
-    const changed = drawTime !== d.time || drawDim !== d.dimension ||
+    const motion = d.w >= 0 && (eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw ||
+      camera.pitch !== d.pitch || camera.fov !== d.fov);
+    resolution.update(now, motion && focused, alpha);
+    const restoring = settings.moving === true && !resolution.moving;
+    const changed = cw !== d.w || ch !== d.h || drawTime !== d.time || drawDim !== d.dimension ||
       hud.shadows !== d.shadows || drawRain !== d.raining || hud.quality !== d.quality || guard.renderScale !== d.scale ||
       shown !== d.visible || tiles !== d.overview || alpha !== d.alpha;
     const loading = changed || renderer.needsDraw || (focused && Boolean((alpha > 0 && stream && (stream.inFlight || stream.macroInFlight)) || ov?.inFlight));
-    if (idle.shouldDraw(now, motion, loading, renderer.animated && alpha > 0, focused)) {
+    // Wake exactly once at the end of the resize debounce, even on a static, untextured map.
+    if (idle.shouldDraw(now, motion || restoring, loading, renderer.animated && alpha > 0, focused, hud.powerSave && motion)) {
       d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov;
       d.w = cw; d.h = ch; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
-      d.quality = hud.quality; d.scale = guard.renderScale; d.visible = shown; d.overview = tiles; d.alpha = alpha;
+      d.visible = shown; d.overview = tiles; d.alpha = alpha;
       // Only continuous camera draws measure performance, not deliberate loading/idle gaps.
       if (motion && focused) {
         const elapsed = now - lastMotionDraw;
         lastMotionDraw = now;
-        if (elapsed > 250) guard.resetWindow(now);
-        const action = guard.sample(now, elapsed, hud.quality);
+        if (elapsed > 250 || settings.moving !== resolution.moving) guard.resetWindow(now);
+        const action = settings.moving === resolution.moving ? guard.sample(now, elapsed, hud.quality) : null;
         if (action?.quality) {
           hud.setQuality(action.quality, false, false);
           applyQuality(action.quality);
@@ -484,7 +488,10 @@ async function start() {
         }
       } else lastMotionDraw = -Infinity;
       settings.time = drawTime; settings.dimension = drawDim; settings.shadows = hud.shadows; settings.raining = drawRain;
-      settings.quality = hud.quality; settings.renderScale = guard.renderScale;
+      d.quality = settings.quality = hud.quality;
+      d.scale = guard.renderScale;
+      settings.moving = resolution.moving;
+      settings.renderScale = resolution.scale(guard.renderScale);
       settings.overview = ov ? { keys: ov.shown, y: OVERVIEW_PLANE_Y[drawDim] ?? 64 } : undefined;
       settings.terrainAlpha = alpha;
       renderer.draw(camera, settings, stream?.visible ?? empty);

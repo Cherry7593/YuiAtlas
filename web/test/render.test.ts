@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { decodeVertex, emptyMesh, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, VertexWriter, type MeshResult } from '../src/mesh/vertex';
 import { Camera } from '../src/render/camera';
+import { IdleThrottle, MotionResolution } from '../src/render/adaptive';
 import {
   DETAIL_FADE_IN_MS, DETAIL_FADE_OUT_MS, initRenderer, MACRO_CROSSFADE_MS, MACRO_FADE_IN_MS,
   SHADOW_CASTER_THROTTLE_MS, type RenderSettings,
@@ -164,9 +165,54 @@ describe('renderer frame costs', () => {
     camera.jumpTo([32, 64, 32], 120);
     /** A newly streamed superchunk next to the scene. */
     const stream = (x: number, z: number) => { r.put(`${x}:${z}`, chunkMesh(x, z)); visible.add(`${x}:${z}`); };
-    return { fake, r, visible, camera, stream, tick: (ms: number) => { now += ms; } };
+    return { fake, r, visible, camera, canvas, stream, tick: (ms: number) => { now += ms; } };
   }
   const noon: RenderSettings = { time: 6000, dimension: 'overworld', shadows: true, raining: false, quality: 'fancy' };
+
+  it('restores sharpness and repays motion shadow debt in one frame, even within one anchor cell', () => {
+    const { r, visible, camera, canvas, tick } = scene();
+    const resolution = new MotionResolution(), idle = new IdleThrottle();
+    const settings = { ...noon, moving: false, renderScale: 1 };
+    r.draw(camera, settings, visible);
+    tick(1000);
+    r.draw(camera, settings, visible);
+    const frame = (now: number, motion: boolean) => {
+      resolution.update(now, motion, 1);
+      const restore = settings.moving && !resolution.moving;
+      if (!idle.shouldDraw(now, motion || restore, r.needsDraw, r.animated, true)) return false;
+      settings.moving = resolution.moving;
+      settings.renderScale = resolution.scale(1);
+      r.draw(camera, settings, visible);
+      return true;
+    };
+    for (let i = 0; i < 5; i++) {
+      camera.jumpTo([32 + i, 64, 32], 120);
+      expect(frame(i * 7, true)).toBe(true);
+      expect(canvas.width).toBe(600);
+      expect(r.stats.shadowPasses).toBe(1);
+    }
+    expect(frame(167, false)).toBe(false);
+    expect(frame(168, false)).toBe(true);
+    expect(canvas.width).toBe(800);
+    expect(r.stats.shadowPasses).toBe(2);
+    expect(r.needsDraw).toBe(false);
+    expect(frame(500, false)).toBe(false);
+    r.draw(camera, settings, visible);
+    expect(r.stats.shadowPasses).toBe(2);
+  });
+
+  it('keeps the old map across anchor cells but refreshes beyond 40% of shadow coverage', () => {
+    const { r, visible, camera } = scene();
+    const moving = { ...noon, moving: true };
+    r.draw(camera, moving, visible);
+    expect(r.stats.shadowPasses).toBe(1);
+    camera.jumpTo([96, 64, 32], 120);
+    r.draw(camera, moving, visible);
+    expect(r.stats.shadowPasses).toBe(1);
+    camera.jumpTo([97, 64, 32], 120);
+    r.draw(camera, moving, visible);
+    expect(r.stats.shadowPasses).toBe(2);
+  });
 
   it('only requests texture ticks for animated meshes in the 3D frustum', () => {
     const upload = vi.spyOn(Geometry.prototype, 'upload');
