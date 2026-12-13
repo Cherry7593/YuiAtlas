@@ -44,8 +44,11 @@ function rememberHint(): void {
 function parseQuality(v: string | null | undefined, fallback: Quality = 'fancy'): Quality {
   return v === 'ultra' || v === 'fancy' || v === 'fast' ? v : fallback;
 }
-function savedQuality(fallback: Quality): Quality {
-  try { return parseQuality(localStorage.getItem(QUALITY_KEY), fallback); } catch { return fallback; }
+export function savedQuality(): Quality | null {
+  try {
+    const q = localStorage.getItem(QUALITY_KEY);
+    return q === 'fast' || q === 'fancy' || q === 'ultra' ? q : null;
+  } catch { return null; }
 }
 
 export class Hud {
@@ -165,7 +168,7 @@ export class Hud {
     this.onQualityChange = onChange;
     this.qualityChips = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-quality]'));
     for (const c of this.qualityChips) c.onclick = () => this.setQuality(parseQuality(c.dataset.quality), true, true);
-    this.setQuality(savedQuality(fallback), false, false);
+    this.setQuality(savedQuality() ?? fallback, false, false);
   }
 
   /** Switches active quality preset, updates HUD chips & root `data-quality` (toggling CSS blur). */

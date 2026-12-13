@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { decodeVertex, emptyMesh, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, VertexWriter, type MeshResult } from '../src/mesh/vertex';
 import { Camera } from '../src/render/camera';
 import {
@@ -167,6 +167,42 @@ describe('renderer frame costs', () => {
     return { fake, r, visible, camera, stream, tick: (ms: number) => { now += ms; } };
   }
   const noon: RenderSettings = { time: 6000, dimension: 'overworld', shadows: true, raining: false, quality: 'fancy' };
+
+  it('only requests texture ticks for animated meshes in the 3D frustum', () => {
+    const upload = vi.spyOn(Geometry.prototype, 'upload');
+    try {
+      const { r, visible, camera, tick } = scene();
+      for (const result of upload.mock.results) result.value.animated = true;
+      for (let i = 0; i < 10; i++) {
+        tick(200);
+        r.draw(camera, noon, visible);
+        expect(r.animated).toBe(true);
+      }
+      expect(r.stats.shadowPasses).toBe(1);
+      r.draw(camera, { ...noon, terrainAlpha: 0 }, visible);
+      expect(r.animated).toBe(false);
+      camera.jumpTo([30000, 64, 30000], 120);
+      r.draw(camera, noon, visible);
+      expect(r.animated).toBe(false);
+    } finally { upload.mockRestore(); }
+  });
+
+  it('keeps a deferred shadow update alive after removing a settled caster', () => {
+    const { r, visible, camera, tick } = scene();
+    r.draw(camera, noon, visible);
+    tick(1000);
+    const afternoon = { ...noon, time: 7000 };
+    r.draw(camera, afternoon, visible);
+    expect(r.needsDraw).toBe(false);
+    r.remove('0:0');
+    visible.delete('0:0');
+    r.draw(camera, afternoon, visible);
+    expect(r.needsDraw).toBe(true);
+    tick(SHADOW_CASTER_THROTTLE_MS);
+    r.draw(camera, afternoon, visible);
+    expect(r.stats.shadowPasses).toBe(3);
+    expect(r.needsDraw).toBe(false);
+  });
 
   it('renders the shadow map once for ten still frames and reuses it', () => {
     const { r, visible, camera } = scene();

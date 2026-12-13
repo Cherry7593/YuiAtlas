@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   detectInitialQuality, GUARD_RECOVER_MS, GUARD_SCALE_FLOOR, GUARD_SCALE_STEP1, GUARD_WARMUP_MS,
-  IDLE_DELAY_MS, IDLE_INTERVAL_MS, IdleThrottle, PerformanceGuard, type DeviceEnv,
+  IdleThrottle, PerformanceGuard, type DeviceEnv,
 } from '../src/render/adaptive';
 
 const desktop = (over: Partial<DeviceEnv> = {}): DeviceEnv => ({
@@ -17,8 +17,12 @@ describe('hardware-aware default quality detection', () => {
   it('keeps discrete GPUs, Apple Silicon and capable laptops on fancy', () => {
     expect(detectInitialQuality(desktop())).toBe('fancy');
     expect(detectInitialQuality(desktop({ renderer: 'Apple M3 Pro', cores: 12, memoryGb: 18 }))).toBe('fancy');
-    expect(detectInitialQuality(desktop({ renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics)', cores: 12, memoryGb: 16 }))).toBe('fancy');
-    expect(detectInitialQuality(desktop({ renderer: null, cores: 8, memoryGb: 8 }))).toBe('fancy');
+    expect(detectInitialQuality(desktop({ renderer: 'AMD Radeon RX 6800 XT' }))).toBe('fancy');
+    expect(detectInitialQuality(desktop({ coarsePointer: true }))).toBe('fast');
+  });
+
+  it.each([null, 'WebKit WebGL', 'Intel(R) Iris(R) Xe Graphics', 'AMD Radeon 780M', 'Radeon RX Vega 8', 'Apple GPU', 'NVIDIA'])('defaults %s to fast', renderer => {
+    expect(detectInitialQuality(desktop({ renderer }))).toBe('fast');
   });
 
   it('defaults software rasterizers, phones, low-RAM/low-core machines and weak low-RAM iGPUs to fast', () => {
@@ -89,21 +93,30 @@ describe('PerformanceGuard runtime FPS guardrail', () => {
 });
 
 describe('IdleThrottle', () => {
-  it('draws every frame while active and during grace tail, throttles to ~10 FPS when quiet, and wakes immediately', () => {
+  it.each([60, 120, 144, 165, 240])('budgets draws at %i Hz', hz => {
+    function count(motion: boolean, loading: boolean, animated: boolean, focused = true) {
+      const throttle = new IdleThrottle();
+      let frames = 0;
+      for (let i = 0; i < hz * 10; i++) {
+        if (throttle.shouldDraw(i * 1000 / hz, motion, loading, animated, focused)) frames++;
+      }
+      return frames / 10;
+    }
+    expect(count(true, true, true)).toBe(60);
+    expect(count(false, true, true)).toBe(30);
+    expect(count(false, false, true)).toBe(5);
+    expect(count(false, false, false)).toBe(0);
+    expect(count(true, true, true, false)).toBe(5);
+    expect(count(false, false, false, false)).toBe(0);
+  });
+
+  it('has no grace tail, wakes on motion and never catches up after a pause', () => {
     const idle = new IdleThrottle();
-    expect(idle.shouldDraw(1000, true)).toBe(true);
-    expect(idle.idle).toBe(false);
-    // Quiet within IDLE_DELAY_MS: still full rate.
-    expect(idle.shouldDraw(1000 + IDLE_DELAY_MS - 50, false)).toBe(true);
-    expect(idle.idle).toBe(false);
-    // Quiet past IDLE_DELAY_MS: throttled until IDLE_INTERVAL_MS elapsed since last draw.
-    const t0 = 1000 + IDLE_DELAY_MS + 10;
-    expect(idle.shouldDraw(t0, false)).toBe(false);
-    expect(idle.idle).toBe(true);
-    expect(idle.shouldDraw(t0 + IDLE_INTERVAL_MS, false)).toBe(true);
-    expect(idle.shouldDraw(t0 + IDLE_INTERVAL_MS + 16, false)).toBe(false);
-    // Instant wake-up on any active frame.
-    expect(idle.shouldDraw(t0 + IDLE_INTERVAL_MS + 32, true)).toBe(true);
-    expect(idle.idle).toBe(false);
+    expect(idle.shouldDraw(0, true, false, false, true)).toBe(true);
+    expect(idle.shouldDraw(25, false, false, false, true)).toBe(false);
+    expect(idle.shouldDraw(50, true, false, false, false)).toBe(false);
+    expect(idle.shouldDraw(60, true, false, false, true)).toBe(true);
+    expect(idle.shouldDraw(3000, true, false, false, true)).toBe(true);
+    expect(idle.shouldDraw(3005, true, false, false, true)).toBe(false);
   });
 });

@@ -12,7 +12,7 @@ import { OVERVIEW_ONLY_HEIGHT, OVERVIEW_PLANE_Y, OverviewLayer, terrainAlpha, vi
 import { MeshWorkerPool } from './worker/pool';
 import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, takeSavedPose } from './ui/contextRecovery';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
-import { Hud } from './ui/hud';
+import { Hud, savedQuality } from './ui/hud';
 import { coalesced } from './ui/placeIndex';
 import { LoadingSplash } from './ui/splash';
 import { createBridge, loadExtensions } from './ext/bridge';
@@ -51,8 +51,10 @@ async function start() {
   const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
   const renderer = createRenderer(canvas);
   const device = currentDeviceEnv(renderer.gpuRenderer);
-  const defaultQuality = detectInitialQuality(device);
+  const saved = savedQuality();
+  const defaultQuality = saved ?? detectInitialQuality(device);
   const guard = new PerformanceGuard(performance.now());
+  if (saved) guard.onManualQuality(performance.now());
   const idle = new IdleThrottle();
   const pool = new MeshWorkerPool(() => new Worker(new URL('./worker/meshWorker.ts', import.meta.url), { type: 'module' }));
   // Shared by every world/dimension client: keys carry the world URL and the pinned ETag.
@@ -348,11 +350,19 @@ async function start() {
   }
 
   let timer: number | undefined;
-  const onVisibility = () => { if (!document.hidden) guard.resetWindow(performance.now()); };
+  let focused = document.hasFocus();
+  const onFocus = () => { focused = true; guard.resetWindow(performance.now()); };
+  const onBlur = () => { focused = false; };
+  const onVisibility = () => {
+    if (document.hidden) canvas.dataset.drawFps = '0';
+    else { focused = document.hasFocus(); guard.resetWindow(performance.now()); }
+  };
   const stop = () => {
     if (stopped) return;
     stopped = true; clearPendingUpdate(); clearTimeout(setsTimer); cancelAnimationFrame(frame); clearInterval(timer);
     document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('focus', onFocus);
+    window.removeEventListener('blur', onBlur);
     // Every request still in flight (first-load retries, marker sets, atlas pages) ends here.
     worldAbort.abort(); session.abort();
     splash.dismiss();
@@ -376,6 +386,8 @@ async function start() {
   });
   window.addEventListener('pagehide', e => { if (!e.persisted) stop(); });
   document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('focus', onFocus);
+  window.addEventListener('blur', onBlur);
 
   try { await refresh(true); } catch (err) { splash.dismiss(); if (stopped) return; stop(); throw err; }
   if (stopped) return;
@@ -388,6 +400,7 @@ async function start() {
   timer = window.setInterval(scheduleMeta, 30_000);
   let last = performance.now(), lastLink = 0, lastStats = 0, lastPose = '';
   const draws: number[] = [];
+  let lastMotionDraw = -Infinity;
   // What the last drawn frame looked like, field by field: comparing numbers every frame allocates nothing
   // (a joined signature string was ~200 bytes of garbage per frame).
   const drawn = {
@@ -448,23 +461,28 @@ async function start() {
     camera.eye(eye);
     const cw = canvas.clientWidth, ch = canvas.clientHeight, shown = stream?.visible.size ?? 0, tiles = ov?.version ?? -1;
     const d = drawn;
-    const changed = eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw || camera.pitch !== d.pitch ||
-      camera.fov !== d.fov || cw !== d.w || ch !== d.h || drawTime !== d.time || drawDim !== d.dimension ||
+    const motion = eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw || camera.pitch !== d.pitch ||
+      camera.fov !== d.fov || cw !== d.w || ch !== d.h;
+    const changed = drawTime !== d.time || drawDim !== d.dimension ||
       hud.shadows !== d.shadows || drawRain !== d.raining || hud.quality !== d.quality || guard.renderScale !== d.scale ||
       shown !== d.visible || tiles !== d.overview || alpha !== d.alpha;
-    const active = changed || renderer.needsDraw || Boolean(stream && (stream.inFlight || stream.macroInFlight)) || Boolean(ov?.inFlight);
-    if (idle.shouldDraw(now, active)) {
+    const loading = changed || renderer.needsDraw || (focused && Boolean((alpha > 0 && stream && (stream.inFlight || stream.macroInFlight)) || ov?.inFlight));
+    if (idle.shouldDraw(now, motion, loading, renderer.animated && alpha > 0, focused)) {
       d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov;
       d.w = cw; d.h = ch; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
       d.quality = hud.quality; d.scale = guard.renderScale; d.visible = shown; d.overview = tiles; d.alpha = alpha;
-      if (!idle.idle) {
-        const action = guard.sample(now, dtMs, hud.quality);
+      // Only continuous camera draws measure performance, not deliberate loading/idle gaps.
+      if (motion && focused) {
+        const elapsed = now - lastMotionDraw;
+        lastMotionDraw = now;
+        if (elapsed > 250) guard.resetWindow(now);
+        const action = guard.sample(now, elapsed, hud.quality);
         if (action?.quality) {
           hud.setQuality(action.quality, false, false);
           applyQuality(action.quality);
           if (action.toast) hud.toast(action.toast);
         }
-      }
+      } else lastMotionDraw = -Infinity;
       settings.time = drawTime; settings.dimension = drawDim; settings.shadows = hud.shadows; settings.raining = drawRain;
       settings.quality = hud.quality; settings.renderScale = guard.renderScale;
       settings.overview = ov ? { keys: ov.shown, y: OVERVIEW_PLANE_Y[drawDim] ?? 64 } : undefined;

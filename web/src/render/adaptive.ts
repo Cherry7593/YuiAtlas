@@ -14,8 +14,7 @@ export interface DeviceEnv {
 }
 
 const SOFTWARE_GPU = /swiftshader|llvmpipe|softpipe|microsoft basic render|warp|subzero/i;
-const STRONG_GPU = /nvidia|geforce|rtx|gtx|quadro|radeon rx|radeon pro|\brx \d|\barc a\d|apple m\d/i;
-const WEAK_IGPU = /intel.*(hd graphics|uhd graphics|gma)|\biris\(tm\) graphics 5|vega [368]\b|mali-[4t]|mali-g[35]|adreno \(tm\) [2345]|powervr/i;
+const STRONG_GPU = /\b(?:rtx\s*\d{4}|gtx\s*1[06]\d{2}|rx\s*[5-9]\d{3}|arc(?:\(tm\))?\s+[ab]\d{3}|apple m\d)/i;
 
 /** Reads the unmasked GPU renderer string safely without throwing on privacy-hardened browsers. */
 export function detectGpuRenderer(gl: WebGL2RenderingContext): string | null {
@@ -45,22 +44,14 @@ export function currentDeviceEnv(gpuRenderer: string | null): DeviceEnv {
   };
 }
 
-/**
- * Picks a sensible default quality on first visit (before the user saves a manual choice):
- * - Discrete GPUs / Apple Silicon / capable desktops stay on `fancy` (no compromise).
- * - Software rasterizers, phones, <= 2 GB RAM, <= 2 cores, or weak low-RAM integrated GPUs start in `fast`.
- */
+/** Only opt into shadows on positively identified capable desktop GPUs. */
 export function detectInitialQuality(env: DeviceEnv): Quality {
   const gpu = env.renderer ?? '';
   if (gpu && SOFTWARE_GPU.test(gpu)) return 'fast';
   if (env.memoryGb !== undefined && env.memoryGb <= 2) return 'fast';
   if (env.cores !== undefined && env.cores <= 2) return 'fast';
-  if (env.coarsePointer && env.compactScreen) return 'fast';
-  if (gpu && STRONG_GPU.test(gpu)) return 'fancy';
-  if (gpu && WEAK_IGPU.test(gpu) && ((env.memoryGb !== undefined && env.memoryGb <= 4) || (env.cores !== undefined && env.cores <= 4))) {
-    return 'fast';
-  }
-  return 'fancy';
+  if (env.coarsePointer) return 'fast';
+  return STRONG_GPU.test(gpu) ? 'fancy' : 'fast';
 }
 
 /** Whether to request WebGL MSAA: skip on phones and <= 4 GB devices to save tile-GPU fillrate. */
@@ -180,36 +171,27 @@ export class PerformanceGuard {
   }
 }
 
-export const IDLE_DELAY_MS = 800;
-export const IDLE_INTERVAL_MS = 100;
+export const DRAW_FPS = { motion: 60, loading: 30, idle: 5 } as const;
 
 /**
- * Throttles redraws to ~10 FPS when the camera, fades and streaming are completely quiet for 800 ms,
- * preventing thermal throttling on laptops and phones while waking on the very first active frame.
+ * Keep the fractional deadline across refreshes (e.g. alternating 2/3 ticks on 144 Hz).
+ * Never bank missed draws during a stall or a quiet period.
  */
 export class IdleThrottle {
-  private lastActive = -Infinity;
   private lastDraw = -Infinity;
-  idle = false;
+  private deadline = -Infinity;
+  private rate = 0;
 
   /** Returns whether this rAF tick should render a frame. */
-  shouldDraw(now: number, active: boolean): boolean {
-    if (active) {
-      this.lastActive = now;
-      this.lastDraw = now;
-      this.idle = false;
-      return true;
-    }
-    if (now - this.lastActive < IDLE_DELAY_MS) {
-      this.lastDraw = now;
-      this.idle = false;
-      return true;
-    }
-    this.idle = true;
-    if (now - this.lastDraw >= IDLE_INTERVAL_MS) {
-      this.lastDraw = now;
-      return true;
-    }
-    return false;
+  shouldDraw(now: number, motion: boolean, loading: boolean, animated: boolean, focused: boolean): boolean {
+    if (!motion && !loading && !animated) return false;
+    const rate = !focused ? DRAW_FPS.idle : motion ? DRAW_FPS.motion : loading ? DRAW_FPS.loading : DRAW_FPS.idle;
+    const interval = 1000 / rate;
+    const due = rate === this.rate ? this.deadline : this.lastDraw + interval;
+    if (now + 0.25 < due) return false; // rAF timestamps are rounded
+    this.deadline = (now - due >= interval ? now : due) + interval;
+    this.rate = rate;
+    this.lastDraw = now;
+    return true;
   }
 }

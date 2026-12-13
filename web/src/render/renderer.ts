@@ -612,7 +612,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       // 8× / 4× / 2× anisotropic filtering for ultra / fancy / fast; touches GL only when the preset changes.
       materials.setAnisotropy(anisotropyFor(settings.quality));
       animated &&= terrainSteps > 0;
-      if (animated) materials.animate(Math.floor(performance.now() / 50));
+      if (animated) materials.animate(Math.floor(now / 50));
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
       gl.enable(gl.DEPTH_TEST);
@@ -763,7 +763,8 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: GL, options: Rendere
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       gl.bindVertexArray(null);
-      dirty = false;
+      // A rotation can leave more translucent chunks waiting for their turn.
+      dirty = sortBudget.left === 0;
     }
 
     return {
