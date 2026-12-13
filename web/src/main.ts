@@ -5,7 +5,7 @@ import { LiveSocket } from './net/liveSocket';
 import { browserOnline, isAbort, retryTransient } from './net/retry';
 import { CancelledError, VmapClient } from './net/vmapClient';
 import { TileCache, tileCacheBytesFor, tileCachePendingBytesFor } from './net/tileCache';
-import { currentDeviceEnv, detectInitialQuality, IdleThrottle, MotionResolution, PerformanceGuard } from './render/adaptive';
+import { currentDeviceEnv, detectInitialQuality, FramePacer, PerformanceGuard } from './render/adaptive';
 import { Camera, START_DISTANCE } from './render/camera';
 import { createRenderer, type Quality, type RenderSettings } from './render/renderer';
 import { streamPresetFor, WorldStream } from './stream/worldStream';
@@ -56,8 +56,11 @@ async function start() {
   const defaultQuality = saved ?? detectInitialQuality(device);
   const guard = new PerformanceGuard(performance.now());
   if (saved) guard.onManualQuality(performance.now());
-  const idle = new IdleThrottle();
-  const resolution = new MotionResolution();
+  const pacer = new FramePacer();
+  const { idle, resolution } = pacer;
+  const frameInput = {
+    drawable: false, motion: false, resized: false, alpha: 1, loading: false, animated: false, focused: false, powerSave: false,
+  };
   const pool = new MeshWorkerPool(() => new Worker(new URL('./worker/meshWorker.ts', import.meta.url), { type: 'module' }));
   // Shared by every world/dimension client: keys carry the world URL and the pinned ETag.
   // Low-memory devices keep a smaller in-heap tile LRU and smaller mesh caches (the disk cache is unchanged).
@@ -286,8 +289,16 @@ async function start() {
     // Every request still in flight (first-load retries, marker sets, atlas pages) ends here.
     worldAbort.abort(); session.abort();
     splash.dismiss();
+    hud.dispose(); overlay.dispose(); live.stop(); view?.dispose(); pool.dispose(); renderer.dispose();
+  };
+  // A lost GL session may leave the page waiting for a manual reload. Keep third-party UI mounted until navigation.
+  const page = new AbortController();
+  const disposePage = () => {
+    stop();
+    page.abort();
     if (window.yuiAtlas === ext.bridge) delete window.yuiAtlas;
-    ext.dispose(); hud.dispose(); overlay.dispose(); live.stop(); view?.dispose(); pool.dispose(); renderer.dispose();
+    ext.dispose();
+    overlay.root.remove();
   };
   // A lost context takes all GPU state with it: keep the exact view for the reload that follows its restoration.
   // A second loss within a minute means the device is not coping: no more automatic reloads (see contextRecovery).
@@ -298,19 +309,19 @@ async function start() {
     stop();
     hud.notice('error', next === 'reload' ? CONTEXT_LOST : CONTEXT_HALT);
     if (next !== 'reload') return;
-    // Restoration is the only listener that must outlive session.abort().
     const timeout = window.setTimeout(() => hud.notice('error', CONTEXT_STUCK), CONTEXT_RESTORE_WAIT_MS);
+    page.signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
     canvas.addEventListener('webglcontextrestored', () => {
       clearTimeout(timeout);
       location.reload();
-    }, { once: true });
+    }, { once: true, signal: page.signal });
   }, events);
-  window.addEventListener('pagehide', e => { if (!e.persisted) stop(); }, events);
+  window.addEventListener('pagehide', e => { if (!e.persisted) disposePage(); }, { signal: page.signal });
   document.addEventListener('visibilitychange', onVisibility, events);
   window.addEventListener('focus', onFocus, events);
   window.addEventListener('blur', onBlur, events);
 
-  try { await refresh(true); } catch (err) { splash.dismiss(); if (stopped) return; stop(); throw err; }
+  try { await refresh(true); } catch (err) { splash.dismiss(); if (stopped) return; disposePage(); throw err; }
   if (stopped) return;
   if (!world) splash.dismiss(); else splash.setStage('terrain');
   live.start();
@@ -357,15 +368,20 @@ async function start() {
     const d = drawn;
     const motion = d.w >= 0 && (eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw ||
       camera.pitch !== d.pitch || camera.fov !== d.fov);
-    resolution.update(now, motion && focused, alpha);
-    const restoring = settings.moving === true && !resolution.moving;
     const resized = cw !== d.w || ch !== d.h || window.devicePixelRatio !== d.dpr;
-    const changed = resized || drawTime !== d.time || drawDim !== d.dimension ||
+    const changed = drawTime !== d.time || drawDim !== d.dimension ||
       hud.shadows !== d.shadows || drawRain !== d.raining || hud.quality !== d.quality || guard.renderScale !== d.scale ||
       shown !== d.visible || tiles !== d.overview || alpha !== d.alpha;
-    const loading = changed || renderer.needsDraw || (focused && Boolean((alpha > 0 && stream && (stream.inFlight || stream.macroInFlight)) || ov?.inFlight));
-    // Wake exactly once at the end of the resize debounce, even on a static, untextured map.
-    const drew = idle.shouldDraw(now, motion || restoring || resized, loading, renderer.animated && alpha > 0, focused, hud.powerSave);
+    frameInput.drawable = cw > 0 && ch > 0;
+    frameInput.motion = motion;
+    frameInput.resized = resized;
+    frameInput.alpha = alpha;
+    frameInput.loading = changed || renderer.needsDraw ||
+      (focused && Boolean((alpha > 0 && stream && (stream.inFlight || stream.macroInFlight)) || ov?.inFlight));
+    frameInput.animated = renderer.animated;
+    frameInput.focused = focused;
+    frameInput.powerSave = hud.powerSave;
+    const drew = pacer.shouldDraw(now, frameInput);
     if (drew) {
       d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov;
       d.w = cw; d.h = ch; d.dpr = window.devicePixelRatio; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
@@ -408,7 +424,7 @@ async function start() {
       canvas.dataset.overviewTiles = String(s.overviewTiles);
       if (view) canvas.dataset.overviewRequests = String(view.client.stats.overview);
     }
-    const projectionChanged = drew && (motion || resized);
+    const { projectionChanged } = pacer;
     if (projectionChanged || overlay.needsUpdate) overlay.update(camera, renderer.clip, renderer.project);
     if (idle.shouldUpdateHud(now, drew, hud.needsUpdate)) hud.update(fps, hudStats, renderer.project, projectionChanged);
     if (drew && ext.listening('cameraMove') && (lastMode !== camera.mode || pose[0] !== eye[0] || pose[1] !== eye[1] ||

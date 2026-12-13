@@ -190,6 +190,44 @@ export class MotionResolution {
   }
 }
 
+/** Reused by the viewer; motion and resize are relative to the last *drawn* frame. */
+interface FrameInput {
+  drawable: boolean;
+  motion: boolean;
+  resized: boolean;
+  alpha: number;
+  loading: boolean;
+  animated: boolean;
+  focused: boolean;
+  powerSave: boolean;
+}
+
+/** Keep the resolution debounce and overlay projection on the same clock as terrain draws. */
+export class FramePacer {
+  readonly idle = new IdleThrottle();
+  readonly resolution = new MotionResolution();
+  private lastDrawMoving = false;
+  private resumePending = false;
+  projectionChanged = false;
+
+  shouldDraw(now: number, f: FrameInput): boolean {
+    this.projectionChanged = false;
+    if (!f.drawable) {
+      // Pins may be dirtied while the viewport is collapsed. Reproject even if the same size returns.
+      this.resumePending = true;
+      return false;
+    }
+    this.resolution.update(now, f.motion && f.focused, f.alpha);
+    const restoring = this.lastDrawMoving && !this.resolution.moving;
+    const reproject = f.motion || f.resized || this.resumePending;
+    if (!this.idle.shouldDraw(now, reproject || restoring, f.loading, f.animated && f.alpha > 0, f.focused, f.powerSave)) return false;
+    this.resumePending = false;
+    this.lastDrawMoving = this.resolution.moving;
+    this.projectionChanged = reproject;
+    return true;
+  }
+}
+
 /**
  * Keep the fractional deadline across refreshes (e.g. alternating 2/3 ticks on 144 Hz).
  * Never bank missed draws during a stall or a quiet period.

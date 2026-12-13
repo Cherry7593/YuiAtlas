@@ -1,10 +1,81 @@
 import { describe, expect, it, vi } from 'vitest';
+import { LayerStore } from '../src/ext/layers';
+import { ExtOverlay } from '../src/ext/overlay';
+import { Camera } from '../src/render/camera';
+import { Hud } from '../src/ui/hud';
 import { markerSync } from '../src/ext/markerSync';
 import { MapUpdates } from '../src/net/mapUpdates';
 import { initRenderer } from '../src/render/renderer';
 import { fakeGl } from './fakeGl';
 
+it('stops HUD callbacks and clears transient feedback without unmounting page extensions on GL loss', async () => {
+  class Element extends EventTarget {
+    dataset: Record<string, string> = {};
+    hidden = true;
+    append() {}
+    after() {}
+    setAttribute() {}
+    replaceChildren() {}
+    remove = vi.fn();
+    closest() { return null; }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    getContext() { return null; }
+  }
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  vi.useFakeTimers();
+  try {
+    vi.stubGlobal('document', Object.assign(new Element(), {
+      documentElement: new Element(), getElementById: get, createElement: () => new Element(),
+    }));
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, matchMedia: () => ({ matches: false }) }));
+    const copy = vi.fn(async () => {});
+    const hud = new Hud(new Camera(), { copy, world: vi.fn(), spawn: vi.fn() });
+    const overlay = new ExtOverlay(new LayerStore('https://example.org/'), vi.fn());
+    get('copy').dispatchEvent(new Event('click'));
+    await Promise.resolve();
+    expect(get('copy').dataset.done).toBe('true');
+    expect(get('toast').hidden).toBe(false);
+    hud.dispose();
+    overlay.dispose();
+    expect(get('copy').dataset.done).toBe('false');
+    expect(get('toast').hidden).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(overlay.root.remove).not.toHaveBeenCalled();
+    get('copy').dispatchEvent(new Event('click'));
+    expect(copy).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
 describe('per-world publications', () => {
+  it('postpones single-file reloads after a full change and cancels the timer on disposal', async () => {
+    vi.useFakeTimers();
+    try {
+      const mapUpdated = vi.fn(async () => {});
+      const client = { state: 'ready' as const, sharded: false, etag: '"0"', open: vi.fn(), mapUpdated, updateShards: vi.fn() };
+      const queue = new MapUpdates('world', client, vi.fn(), vi.fn());
+      queue.changed(false);
+      queue.queue('"1"', []);
+      await vi.advanceTimersByTimeAsync(20_000);
+      queue.changed(false);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(mapUpdated).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mapUpdated).toHaveBeenCalledTimes(1);
+      queue.queue('"2"', []);
+      queue.dispose();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(mapUpdated).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('waits for the first view, then serializes bursts and discards obsolete follow-ups on disposal', async () => {
     const runs: (() => void)[] = [];
     const updateShards = vi.fn(() => new Promise<void>(resolve => runs.push(resolve)));

@@ -70,10 +70,10 @@ export class ExtOverlay {
     document.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); }, { signal });
   }
 
+  /** Release map-owned content only. The extension mount belongs to the page, not the GL session. */
   dispose(): void {
     this.events.abort();
     this.layer.remove();
-    this.root.remove();
     this.toggles.replaceChildren();
     this.canvas.width = this.canvas.height = 0;
     this.pins.clear();

@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   detectInitialQuality, GUARD_RECOVER_MS, GUARD_SCALE_FLOOR, GUARD_SCALE_STEP1, GUARD_WARMUP_MS,
-  IdleThrottle, MotionResolution, PerformanceGuard, type DeviceEnv,
+  FramePacer, IdleThrottle, MotionResolution, PerformanceGuard, type DeviceEnv,
 } from '../src/render/adaptive';
 
 const desktop = (over: Partial<DeviceEnv> = {}): DeviceEnv => ({
@@ -156,6 +156,38 @@ describe('IdleThrottle', () => {
     expect(idle.shouldDraw(3009, true, false, false, true)).toBe(true);
     expect(idle.shouldDraw(3010, false, true, false, true)).toBe(false);
   });
+});
+
+it('reprojects only on drawn motion or resize and never counts a collapsed viewport as drawn', () => {
+  const pacer = new FramePacer();
+  const frame = { drawable: true, motion: true, resized: false, alpha: 1, loading: false, animated: false, focused: true, powerSave: false };
+  const check = (now: number, drew: boolean, projected: boolean) => {
+    expect(pacer.shouldDraw(now, frame)).toBe(drew);
+    expect(pacer.projectionChanged).toBe(projected);
+  };
+  check(0, true, true);
+  check(4, false, false);
+  check(9, true, true);
+  frame.motion = false;
+  check(149, true, false); // restore sharpness without moving pins
+  check(160, false, false);
+  frame.loading = true;
+  check(200, true, false);
+  frame.loading = false;
+  frame.resized = true;
+  check(210, true, true);
+  frame.resized = false;
+  frame.drawable = false;
+  check(300, false, false);
+  frame.drawable = true;
+  check(301, true, true); // same size as before the collapse
+  check(330, false, false);
+  frame.alpha = 0;
+  frame.animated = true;
+  check(600, false, false);
+  frame.motion = true;
+  check(601, true, true);
+  expect(pacer.resolution.scale(1)).toBe(1);
 });
 
 it('avoids live backdrop compositing over the map at every quality', () => {

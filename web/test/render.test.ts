@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { decodeVertex, emptyMesh, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, VertexWriter, type MeshResult } from '../src/mesh/vertex';
 import { Camera } from '../src/render/camera';
-import { IdleThrottle, MotionResolution } from '../src/render/adaptive';
+import { FramePacer } from '../src/render/adaptive';
 import {
   DETAIL_FADE_IN_MS, DETAIL_FADE_OUT_MS, initRenderer, MACRO_CROSSFADE_MS, MACRO_FADE_IN_MS,
   SHADOW_CASTER_THROTTLE_MS, type RenderSettings,
@@ -171,15 +171,16 @@ describe('renderer frame costs', () => {
 
   it('restores sharpness and repays motion shadow debt in one frame, even within one anchor cell', () => {
     const { r, visible, camera, canvas, tick } = scene();
-    const resolution = new MotionResolution(), idle = new IdleThrottle();
+    const pacer = new FramePacer();
+    const { resolution } = pacer;
     const settings = { ...noon, moving: false, renderScale: 1 };
     r.draw(camera, settings, visible);
     tick(1000);
     r.draw(camera, settings, visible);
     const frame = (now: number, motion: boolean) => {
-      resolution.update(now, motion, 1);
-      const restore = settings.moving && !resolution.moving;
-      if (!idle.shouldDraw(now, motion || restore, r.needsDraw, r.animated, true)) return false;
+      if (!pacer.shouldDraw(now, {
+        drawable: true, motion, resized: false, alpha: 1, loading: r.needsDraw, animated: r.animated, focused: true, powerSave: false,
+      })) return false;
       settings.moving = resolution.moving;
       settings.renderScale = resolution.scale(1);
       r.draw(camera, settings, visible);

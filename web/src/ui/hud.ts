@@ -88,6 +88,8 @@ export class Hud {
   private statsAt = -Infinity;
   private toastTimer: number | undefined;
   private copiedTimer: number | undefined;
+  private readonly copy = byId<HTMLButtonElement>('copy');
+  private readonly toastEl = byId('toast');
 
   constructor(private camera: Camera, callbacks: Callbacks) {
     const { signal } = this.events;
@@ -123,12 +125,11 @@ export class Hud {
     byId('zoom-in').addEventListener('click', () => camera.zoom(1 / 1.35, null), { signal });
     byId('zoom-out').addEventListener('click', () => camera.zoom(1.35, null), { signal });
 
-    const copy = byId<HTMLButtonElement>('copy');
     let copying = false;
-    copy.addEventListener('click', async () => {
+    this.copy.addEventListener('click', async () => {
       if (copying) return;
       copying = true;
-      try { await callbacks.copy(); if (signal.aborted) return; this.copied(copy); this.toast(COPIED_LABEL); }
+      try { await callbacks.copy(); if (signal.aborted) return; this.setCopied(true); this.toast(COPIED_LABEL); }
       catch { if (!signal.aborted) this.toast('复制失败，请检查浏览器剪贴板权限'); }
       finally { copying = false; }
     }, { signal });
@@ -165,8 +166,9 @@ export class Hud {
   dispose(): void {
     this.events.abort();
     clearTimeout(this.hintTimer);
-    clearTimeout(this.copiedTimer);
+    this.setCopied(false);
     clearTimeout(this.toastTimer);
+    this.toastEl.hidden = true;
     this.tabs.dispose();
     this.places.dispose();
     this.input.reset();
@@ -239,20 +241,23 @@ export class Hud {
     for (const c of this.qualityChips) c.setAttribute('aria-pressed', String(c.dataset.quality === q));
   }
 
-  private copied(button: HTMLButtonElement): void {
-    const label = button.querySelector('.label'), icon = button.querySelector('use');
-    const apply = (done: boolean) => {
-      const text = done ? COPIED_LABEL : COPY_LABEL;
-      button.title = text; if (label) label.textContent = text;
-      icon?.setAttribute('href', done ? '#check' : '#link'); button.dataset.done = String(done);
-    };
-    clearTimeout(this.copiedTimer); apply(true);
-    this.copiedTimer = window.setTimeout(() => apply(false), 2000);
+  private setCopied(done: boolean): void {
+    clearTimeout(this.copiedTimer);
+    const button = this.copy, label = button.querySelector('.label'), icon = button.querySelector('use');
+    const text = done ? COPIED_LABEL : COPY_LABEL;
+    button.title = text;
+    if (label) label.textContent = text;
+    icon?.setAttribute('href', done ? '#check' : '#link');
+    button.dataset.done = String(done);
+    if (done) this.copiedTimer = window.setTimeout(() => this.setCopied(false), 2000);
   }
 
   toast(text: string): void {
-    const el = byId('toast'); clearTimeout(this.toastTimer); el.textContent = text; el.hidden = false;
-    this.toastTimer = window.setTimeout(() => { el.hidden = true; }, 3200);
+    if (this.events.signal.aborted) return;
+    clearTimeout(this.toastTimer);
+    this.toastEl.textContent = text;
+    this.toastEl.hidden = false;
+    this.toastTimer = window.setTimeout(() => { this.toastEl.hidden = true; }, 3200);
   }
 
   /** Folds or unfolds the shortcut card; any explicit fold is remembered so it stays out of the way. */
