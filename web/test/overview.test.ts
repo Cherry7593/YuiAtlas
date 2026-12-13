@@ -303,6 +303,31 @@ describe('OverviewLayer: versions, backoff and draw bound', () => {
 });
 
 describe('WorldStream pause (2D only)', () => {
+  it('releases a queued publication when all opening tiles are backing off, not between batches', async () => {
+    let applied = 0;
+    const client = Object.assign(new BigWorld(), {
+      updateShards: async () => { applied++; },
+    }) as unknown as VmapClient;
+    const { source, layer: overview } = layer(undefined, undefined, { concurrency: 1, maxTiles: 4 });
+    source.answer = '503';
+    const stream = new WorldStream(client, pool, renderer, () => {});
+    const updates = new MapUpdates('w', client, () => {}, () => {});
+    const view = new WorldView(client, stream, overview, updates, camera(MAX_DISTANCE), () => ({}));
+    updates.queue('"2"', [], [{ x: 1, z: 1, count: 1, etag: '"a"' }]);
+    view.update(0, W, H, 'overworld');
+    expect(overview.wanted.length).toBeGreaterThan(1);
+    for (let i = 0; i < overview.wanted.length; i++) {
+      await flush();
+      expect(applied).toBe(0);
+      view.update((i + 1) * OVERVIEW_PLAN_MS, W, H, 'overworld');
+    }
+    expect(applied).toBe(1);
+    expect(view.firstView).toBe(false);
+    expect(overview.shown).toHaveLength(0);
+    expect(overview.inFlight).toBe(0);
+    view.dispose();
+  });
+
   it('resumes terrain and restores the legacy ceiling after a high opening view discovers a 404', async () => {
     const big = new BigWorld();
     const client = big as unknown as VmapClient;

@@ -130,6 +130,9 @@ export class WorldStream {
     if (!paused) { this.session.dirty = true; return; }
     this.detail.cancelAll();
     this.macro.cancelAll();
+    // No uploads run in overview-only mode. Keep resident geometry but release the CPU staging buffers.
+    this.finished.clear();
+    this.macroFinished.clear();
     if (this.client.sharded) this.client.planShards([], this.session.now);
   }
 

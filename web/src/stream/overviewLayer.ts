@@ -183,8 +183,15 @@ export class OverviewLayer {
     this.decode = options.decode ?? (blob => createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }));
   }
 
-  /** True once a plan ran (an empty `wanted` then really means nothing to show). */
-  get planned(): boolean { return this.lastPlan > -Infinity; }
+  /** Don't starve publications when the entire opening plan is empty or waiting for retry. */
+  get openingSettled(): boolean {
+    if (this.shown.length) return true;
+    if (this.lastPlan === -Infinity || this.tasks.size) return false;
+    for (const t of this.wanted) {
+      if (!this.residents.has(t.key) && (this.failures.get(t.key)?.until ?? 0) <= this.now) return false;
+    }
+    return true;
+  }
 
   /** False once the server answered 404 (no `/overview`): the page falls back to 3D only. */
   get active(): boolean {

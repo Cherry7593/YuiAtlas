@@ -14,7 +14,7 @@ None of this was measured on a physical integrated GPU or phone: frame-rate effe
 
 | State (highest priority first) | Target draws/s |
 | --- | ---: |
-| Hidden document | 0 |
+| Hidden document or zero-sized canvas | 0 |
 | Visible but unfocused, if a draw is needed | ≤5 |
 | Camera moving or buffer resize/restore | Native refresh, ≤120; ≤60 with 节能锁帧 |
 | Streaming alone, visual changes, fades or pending renderer work | ≤30 |
@@ -28,9 +28,9 @@ None of this was measured on a physical integrated GPU or phone: frame-rate effe
 
 ## Streaming and resource ownership
 
-- `stream/worldView.ts` coordinates first-view prefetch, 2D planning (100 ms minimum interval, 40 wanted tiles, six requests) and the 3D pause/blend. Overview supports a 100,000-block zoom ceiling; unsharded worlds or a missing overview route fall back to 3D and 6,000. `net/mapUpdates.ts` serializes publications and defers sharded deltas until the opening view settles. `ext/markerSync.ts` coalesces marker updates per world. Switching worlds cancels the old work.
+- `stream/worldView.ts` coordinates first-view prefetch, 2D planning (100 ms minimum interval, 40 wanted tiles, six requests) and the 3D pause/blend. Overview supports a 100,000-block zoom ceiling; unsharded worlds or a missing overview route fall back to 3D and 6,000. `net/mapUpdates.ts` serializes publications and defers sharded deltas until the opening view settles. A 2D opening plan with only empty tiles or retries in backoff also releases the queue. `ext/markerSync.ts` coalesces marker updates per world. Switching worlds cancels the old work.
 - `net/vmapClient.ts` coordinates shard changes and frame requests. `vmapProtocol`, `vmapTransport`, `vmapSnapshot` and `vmapTiles` separate packet validation, bounded HTTP reads/retries, single-file handshake/directory recovery and version-pinned cache/prefetch. An ETag change cannot reuse stale bytes. The shared tile cache has a 48 MiB heap LRU and a 192 MiB disk target; pending disk writes are capped at 16 MiB (8 MiB on ≤4 GiB devices).
-- `stream/worldStream.ts` owns residency and invalidation; `streamPlanner` and `streamIndex` select candidates every 60 ms or on invalidation. Two `streamScheduler` queues (12 macro and 12 detail tasks) share palette recovery and a `streamSession` upload allowance of 2.5 ms / 10 uploads per update, macro first. The first upload is allowed even if it exhausts the time budget. `streamMemory` includes queued and recently retired meshes in pressure estimates.
+- `stream/worldStream.ts` owns residency and invalidation; `streamPlanner` and `streamIndex` select candidates every 60 ms or on invalidation. Two `streamScheduler` queues (12 macro and 12 detail tasks) share palette recovery and a `streamSession` upload allowance of 2.5 ms / 10 uploads per update, macro first. The first upload is allowed even if it exhausts the time budget. `streamMemory` includes queued and recently retired meshes in pressure estimates. Pure overview drops unuploaded meshes but keeps resident geometry for the return to 3D.
 - `streamOptions` budgets in MiB (detail / macro / overview): `fast` 160 / 144 / 56, `fancy` 256 / 256 / 96, `ultra` 384 / 320 / 160. Wanted/visible tiles can exceed those budgets. The ready-queue high-water mark is 64 MiB, split evenly; all four budgets scale down on low-memory devices. The worker pool uses ¾ of logical cores, normally 2–8 workers, capped at 2 / 3 / 4 for ≤2 / 4 / 6 GiB, two jobs per worker. Shutdown rejects queued and posted jobs, detaches endpoints and releases palette/resource references.
 - `render/renderer.ts` orchestrates passes; `webgl2/drawLists.ts` owns culling, ordering, masks and fades, `resources.ts` owns programs and overview textures. Initialization failures roll back acquired resources. The overview closes decoded images even on cancellation or failed upload. `resources/baked.ts` compiles shared block and quad tables; `mesh/lod0*` and `mesh/lod*` share winding and tint through `mesh/surface.ts`.
 

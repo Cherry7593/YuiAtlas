@@ -56,7 +56,7 @@ export class WorldView {
 
     // An empty view settles too: a queued publication may add its very first shard.
     if (this.firstView && client.state === 'ready') {
-      const settled = ov && this.alpha === 0 ? ov.shown.length || (ov.planned && !ov.wanted.length)
+      const settled = ov && this.alpha === 0 ? ov.openingSettled
         : stream.visible.size || ov?.shown.length || (!client.loadingShardCoords && !stream.inFlight && !stream.macroInFlight);
       if (settled) {
         this.firstView = false;

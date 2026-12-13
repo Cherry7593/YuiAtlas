@@ -126,6 +126,7 @@ export class LayerScheduler<W extends Candidate, D extends FrameData | MacroData
   }
 
   private cancel(task: Task<W>): void {
+    if (this.tasks.get(task.key) !== task) return;
     this.tasks.delete(task.key);
     if (task.stage === 'fetch') this.ops.cancelFetch?.(task.want);
     else {
