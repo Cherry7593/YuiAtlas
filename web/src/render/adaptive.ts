@@ -1,4 +1,4 @@
-import type { Quality } from './renderer';
+export type Quality = 'ultra' | 'fancy' | 'fast';
 
 export interface DeviceEnv {
   /** Unmasked WebGL renderer string, or null when unavailable. */
@@ -66,13 +66,13 @@ export function shouldUseAntialias(): boolean {
 
 export const GUARD_WARMUP_MS = 2500;
 export const GUARD_WINDOW_MS = 2500;
-export const GUARD_LOW_FPS = 28;
-export const GUARD_RECOVER_FPS = 50;
+const GUARD_LOW_FPS = 28;
+const GUARD_RECOVER_FPS = 50;
 export const GUARD_RECOVER_MS = 5000;
 export const GUARD_SCALE_STEP1 = 0.8;
 export const GUARD_SCALE_FLOOR = 0.75;
 
-export interface GuardAction {
+interface GuardAction {
   renderScale: number;
   quality?: Quality;
   toast?: string;
@@ -171,7 +171,7 @@ export class PerformanceGuard {
   }
 }
 
-export const DRAW_FPS = { motion: 120, powerSave: 60, loading: 30, idle: 5 } as const;
+const DRAW_FPS = { motion: 120, powerSave: 60, loading: 30, idle: 5 } as const;
 const MOTION_SETTLE_MS = 140;
 
 /** Debounce buffer resizes and shadow refreshes, never the frame rate. */
@@ -200,6 +200,24 @@ export class IdleThrottle {
   private rate = 0;
 
   private lastHud = -Infinity;
+  private readonly draws = new Float64Array(DRAW_FPS.motion + 2);
+  private head = 0;
+  private count = 0;
+
+  /** Draws in (now − 1 s, now], not rAF ticks. Leave room for rounding at both ends. */
+  drawFps(now: number, drew: boolean): number {
+    const ring = this.draws;
+    while (this.count && ring[this.head]! <= now - 1000) {
+      this.head = (this.head + 1) % ring.length;
+      this.count--;
+    }
+    if (drew) {
+      ring[(this.head + this.count) % ring.length] = now;
+      if (this.count < ring.length) this.count++;
+      else this.head = (this.head + 1) % ring.length;
+    }
+    return this.count;
+  }
 
   /** Keep the rolling FPS display alive even when terrain stops drawing entirely. */
   shouldUpdateHud(now: number, drew: boolean, dirty: boolean): boolean {

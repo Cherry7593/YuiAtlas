@@ -6,7 +6,7 @@
  * drag keeps a decaying velocity (inertia). Long hops use an eased fly-to animation.
  * World positions are kept in float64 on the CPU; rendering is camera-relative.
  */
-import { clamp, cross, type Vec3 } from './math';
+import { clamp, copyVec3, cross, length, lerp, type Vec3 } from './math';
 
 export type ViewMode = 'orbit' | 'top' | 'fly';
 
@@ -30,7 +30,7 @@ export interface CameraPose {
 }
 
 const DEG = Math.PI / 180;
-export const PITCH_MIN = -89.5 * DEG;
+const PITCH_MIN = -89.5 * DEG;
 export const PITCH_MAX = 89.5 * DEG;
 export const TOP_PITCH = -89.4 * DEG;
 const ORBIT_FOV = 55 * DEG;
@@ -84,7 +84,7 @@ export class Camera {
   yaw = 35 * DEG;
   pitch = START_PITCH;
   distance = START_DISTANCE;
-  fov = 55 * DEG;
+  fov = ORBIT_FOV;
   flyPos: Vec3 = [0, 100, 0];
   near = 0.5;
   /** Current zoom ceiling: `MAX_DISTANCE`, or `LEGACY_MAX_DISTANCE` once the 2D overview turned out unavailable. */
@@ -104,6 +104,11 @@ export class Camera {
   private orbitPose: { pitch: number; fov: number } = { pitch: START_PITCH, fov: ORBIT_FOV };
   /** Reference ground height for orbit/top modes so exiting high-altitude flight returns to the map. */
   private groundY = 64;
+
+  /** Reference plane for the HUD, terrain streaming and the overview blend. */
+  referenceY(eyeY: number): number {
+    return this.mode === 'fly' ? Math.min(eyeY, 64) : this.target[1];
+  }
 
   /** Far plane: the whole view plus its fogged horizon (fog ends at 1.8 × distance + 2800). */
   get far(): number {
@@ -146,10 +151,7 @@ export class Camera {
 
   eye(out?: Vec3): Vec3 {
     const o: Vec3 = out ?? [0, 0, 0];
-    if (this.mode === 'fly') {
-      o[0] = this.flyPos[0]; o[1] = this.flyPos[1]; o[2] = this.flyPos[2];
-      return o;
-    }
+    if (this.mode === 'fly') return copyVec3(o, this.flyPos);
     const cp = Math.cos(this.pitch), d = this.distance;
     o[0] = this.target[0] - Math.sin(this.yaw) * cp * d;
     o[1] = this.target[1] - Math.sin(this.pitch) * d;
@@ -160,10 +162,7 @@ export class Camera {
   /** Point the camera "looks at" (orbit target, or a point ahead while flying). */
   focus(out?: Vec3): Vec3 {
     const o: Vec3 = out ?? [0, 0, 0];
-    if (this.mode !== 'fly') {
-      o[0] = this.target[0]; o[1] = this.target[1]; o[2] = this.target[2];
-      return o;
-    }
+    if (this.mode !== 'fly') return copyVec3(o, this.target);
     const cp = Math.cos(this.pitch), d = 48;
     o[0] = this.flyPos[0] + Math.sin(this.yaw) * cp * d;
     o[1] = this.flyPos[1] + Math.sin(this.pitch) * d;
@@ -181,7 +180,7 @@ export class Camera {
     const g = this.goal;
     return Math.abs(g.distance - this.distance) > SETTLED * this.distance || Math.abs(wrap(g.yaw - this.yaw)) > SETTLED ||
       Math.abs(g.pitch - this.pitch) > SETTLED || Math.hypot(g.target[0] - this.target[0], g.target[1] - this.target[1], g.target[2] - this.target[2]) > SETTLED ||
-      Math.hypot(...this.velocity) > 0.01 || Math.abs(this.yawVelocity) > 1e-4;
+      length(this.velocity) > 0.01 || Math.abs(this.yawVelocity) > 1e-4;
   }
 
   /** Make the goal equal the rendered pose (after direct assignments) and stop any inertia. */
@@ -261,11 +260,11 @@ export class Camera {
       // fly-to arcs slightly outward for long hops
       const hop = Math.hypot(to.target[0] - from.target[0], to.target[2] - from.target[2]);
       const lift = Math.sin(Math.PI * e) * Math.min(400, hop * 0.35);
-      for (let i = 0; i < 3; i++) this.target[i] = from.target[i]! + (to.target[i]! - from.target[i]!) * e;
-      this.yaw = from.yaw + (to.yaw - from.yaw) * e;
-      this.pitch = from.pitch + (to.pitch - from.pitch) * e;
-      this.distance = Math.min(this.maxDistance, from.distance + (to.distance - from.distance) * e + lift);
-      this.fov = from.fov + (to.fov - from.fov) * e;
+      for (let i = 0; i < 3; i++) this.target[i] = lerp(from.target[i]!, to.target[i]!, e);
+      this.yaw = lerp(from.yaw, to.yaw, e);
+      this.pitch = lerp(from.pitch, to.pitch, e);
+      this.distance = Math.min(this.maxDistance, lerp(from.distance, to.distance, e) + lift);
+      this.fov = lerp(from.fov, to.fov, e);
       if (t >= 1) this.anim = null;
       this.settle();
       return true;
@@ -274,10 +273,10 @@ export class Camera {
     const g = this.goal;
     // inertia keeps gliding the goal after a released drag
     const decay = Math.exp(-K_FLING * dt);
-    if (Math.hypot(...this.velocity) > 0.01) {
+    if (length(this.velocity) > 0.01) {
       for (let i = 0; i < 3; i++) g.target[i]! += this.velocity[i]! * dt;
       for (let i = 0; i < 3; i++) this.velocity[i]! *= decay;
-    } else this.velocity = [0, 0, 0];
+    } else this.velocity.fill(0);
     if (Math.abs(this.yawVelocity) > 1e-4) {
       g.yaw += this.yawVelocity * dt;
       this.yawVelocity *= decay;
@@ -286,7 +285,7 @@ export class Camera {
     const was = this.moving;
     for (let i = 0; i < 3; i++) this.target[i]! += (g.target[i]! - this.target[i]!) * move;
     // ease the distance in log space: zooming feels even at every scale
-    this.distance = Math.exp(Math.log(this.distance) + (Math.log(g.distance) - Math.log(this.distance)) * move);
+    this.distance = Math.exp(lerp(Math.log(this.distance), Math.log(g.distance), move));
     this.yaw += wrap(g.yaw - this.yaw) * turn;
     this.pitch += (g.pitch - this.pitch) * turn;
     if (!this.moving) {
@@ -465,7 +464,7 @@ export class Camera {
     if (dir[1] > -1e-4) return null;
     const t = (plane - eye[1]) / dir[1];
     const reach = Math.max(this.distance, 60) * 6;
-    if (!(t > 0) || t * Math.hypot(...dir) > reach) return null;
+    if (!(t > 0) || t * length(dir) > reach) return null;
     return [eye[0] + t * dir[0], plane, eye[2] + t * dir[2]];
   }
 

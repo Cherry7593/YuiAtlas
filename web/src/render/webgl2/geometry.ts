@@ -49,7 +49,7 @@ function indices(dst: Uint32Array, at: number, q: number): void {
 }
 
 /** Bind the compact 20-byte vertex layout (see mesh/vertex.ts) on the current VAO. */
-export function bindVertexLayout(gl: GL): void {
+function bindVertexLayout(gl: GL): void {
   const S = VERTEX_BYTES;
   const float = (i: number, size: number, type: number, off: number, normalized: boolean) => {
     gl.enableVertexAttribArray(i);
@@ -134,22 +134,28 @@ export class Geometry {
       for (let k = 0; k < 4; k++) local[(dst * QUAD_BYTES + k * VERTEX_BYTES + LAYER_OFFSET) / 2] = slice;
     }
     if (!blended) this.ensure(n);
-    const vao = gl.createVertexArray(), vertices = gl.createBuffer();
-    const dynamic = blended ? gl.createBuffer() : null;
-    if (!vao || !vertices || (blended && !dynamic)) {
-      gl.deleteBuffer(vertices); gl.deleteBuffer(dynamic); gl.deleteVertexArray(vao);
-      throw new Error('无法分配地形缓冲');
+    const vao = gl.createVertexArray();
+    let vertices: WebGLBuffer | null = null, dynamic: WebGLBuffer | null = null;
+    try {
+      vertices = gl.createBuffer();
+      if (blended) dynamic = gl.createBuffer();
+      if (!vao || !vertices || (blended && !dynamic)) throw new Error('无法分配地形缓冲');
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynamic ?? this.shared);
+      if (dynamic) gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, n * 24, gl.DYNAMIC_DRAW);
+      bindVertexLayout(gl);
+      gl.bindVertexArray(null);
+      const layer: LayerBuffer = { vao, vertices, indices: dynamic, quads: n, runs };
+      if (dynamic) layer.sort = makeSorter(gl, vao, data, pages, runs, this.sortScratch);
+      return layer;
+    } catch (err) {
+      // upload() owns completed layers only. Never delete the shared index buffer here.
+      gl.bindVertexArray(null);
+      gl.deleteVertexArray(vao); gl.deleteBuffer(vertices); gl.deleteBuffer(dynamic);
+      throw err;
     }
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynamic ?? this.shared);
-    if (dynamic) gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, n * 24, gl.DYNAMIC_DRAW);
-    bindVertexLayout(gl);
-    gl.bindVertexArray(null);
-    const layer: LayerBuffer = { vao, vertices, indices: dynamic, quads: n, runs };
-    if (dynamic) layer.sort = makeSorter(gl, vao, data, pages, runs, this.sortScratch);
-    return layer;
   }
 
   upload(mesh: MeshResult, m: Materials): ChunkBuffer {
@@ -243,9 +249,6 @@ export class SortScratch {
   }
 }
 
-/** Fallback workspace for sorters created outside a `Geometry` (tests, tools). */
-const sharedScratch = new SortScratch();
-
 /**
  * Back-to-front sorter for one translucent layer. Uses an O(n) 512-bucket counting sort (zero JS
  * comparator callbacks, zero per-sort heap allocations), quantizes rotation by ~7.2° (dot ≥ 0.992),
@@ -255,8 +258,8 @@ const sharedScratch = new SortScratch();
  * The layer itself only keeps its read-only quad centres (12 bytes per quad), plus one page id per quad when it
  * really spans several texture pages; every working array is borrowed from `scratch` for the duration of a sort.
  */
-export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[],
-  scratch: SortScratch = sharedScratch): (forward: Vec3, budget?: { left: number }) => void {
+function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[],
+  scratch: SortScratch): (forward: Vec3, budget?: { left: number }) => void {
   const n = pages.length;
   const centers = quadCenters(data, n);
   runs.sort((a, b) => a.page - b.page);
@@ -276,8 +279,6 @@ export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array
         budget.left--;
       }
     }
-    hasSorted = true;
-    lastFx = f[0]; lastFy = f[1]; lastFz = f[2];
     scratch.reserve(n, pageOf !== null, pageOf ? pageCount : 0);
     const { depths, bucketOf, counts, elements } = scratch;
     let minD = Infinity, maxD = -Infinity;
@@ -329,5 +330,7 @@ export function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array
     // The workspace is larger than this layer: upload exactly its n quads (WebGL2 srcOffset / length overloads).
     if (typeof gl.bufferSubData === 'function') gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, elements, 0, n * 6);
     else gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.DYNAMIC_DRAW, 0, n * 6);
+    hasSorted = true;
+    lastFx = f[0]; lastFy = f[1]; lastFz = f[2];
   };
 }

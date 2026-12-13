@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   detectInitialQuality, GUARD_RECOVER_MS, GUARD_SCALE_FLOOR, GUARD_SCALE_STEP1, GUARD_WARMUP_MS,
@@ -114,6 +114,16 @@ describe('IdleThrottle', () => {
     expect(count(false, false, false, false)).toBe(0);
   });
 
+  it('counts actual draws across multiple ring wraps and decays to zero at rest', () => {
+    const idle = new IdleThrottle();
+    for (let tick = 0; tick < 2400; tick++) {
+      const now = tick * 1000 / 240;
+      const fps = idle.drawFps(now, idle.shouldDraw(now, true, false, false, true));
+      if (tick % 240 === 0 && tick > 0) expect(fps).toBe(120);
+    }
+    expect(idle.drawFps(11_000, false)).toBe(0);
+  });
+
   it('draws every other tick at 240 Hz', () => {
     const idle = new IdleThrottle();
     for (let i = 0; i < 240; i++) {
@@ -149,7 +159,12 @@ describe('IdleThrottle', () => {
 });
 
 it('avoids live backdrop compositing over the map at every quality', () => {
-  expect(readFileSync(new URL('../src/ui/hud.css', import.meta.url), 'utf8')).not.toMatch(/backdrop-filter/i);
+  const src = new URL('../src/', import.meta.url);
+  for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' })) {
+    if (/\.(css|ts)$/.test(file) && !file.endsWith('.test.ts')) {
+      expect(readFileSync(new URL(file, src), 'utf8'), file).not.toMatch(/backdrop-filter|backdropFilter/i);
+    }
+  }
 });
 
 describe('MotionResolution', () => {

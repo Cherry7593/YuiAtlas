@@ -61,7 +61,7 @@ export function averageRGB(px: Uint8Array): number {
   return a ? ((r / a) << 16) | ((g / a) << 8) | ((b / a) | 0) : 0;
 }
 
-export function mipLevels(width: number, height: number): number {
+function mipLevels(width: number, height: number): number {
   return 1 + Math.floor(Math.log2(Math.max(width, height)));
 }
 
@@ -94,8 +94,6 @@ function upload(gl: WebGL2RenderingContext, p: Page, z: number, rgba: Uint8Array
 }
 
 function affineTexture(gl: WebGL2RenderingContext, flat: ArrayLike<number>): WebGLTexture {
-  const texture = gl.createTexture();
-  if (!texture) throw new Error('无法分配贴图仿射表');
   const count = Math.max(1, Math.floor(flat.length / QT));
   const data = new Float32Array(count * 8);
   for (let i = 0; i * QT < flat.length; i++) {
@@ -103,12 +101,16 @@ function affineTexture(gl: WebGL2RenderingContext, flat: ArrayLike<number>): Web
     data[i * 8 + 4] = flat[i * QT + 4]!;
     data[i * 8 + 5] = flat[i * QT + 5]!;
   }
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, count * 2, 1, 0, gl.RGBA, gl.FLOAT, data);
-  gl.bindTexture(gl.TEXTURE_2D, null);
-  return texture;
+  const texture = gl.createTexture();
+  if (!texture) throw new Error('无法分配贴图仿射表');
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, count * 2, 1, 0, gl.RGBA, gl.FLOAT, data);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return texture;
+  } catch (err) { gl.deleteTexture(texture); throw err; }
 }
 
 /**
