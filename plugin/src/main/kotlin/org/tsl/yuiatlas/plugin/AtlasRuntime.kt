@@ -85,7 +85,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         checkLive("starting the pipeline")
         extensions.attach(onMarkerSets)
         pipeline.start()
-        for (w in worlds.values) (w.store as? ShardedVmapStore)?.let { overviewTiles.warm(w.id, it) }
+        if (enabled) for (w in worlds.values) (w.store as? ShardedVmapStore)?.let { overviewTiles.warm(w.id, it) }
         packWatch.scheduleWithFixedDelay({
             if (stale()) return@scheduleWithFixedDelay
             try { resources.refresh(states.toSet()) } catch (e: Exception) { warn("Resource refresh failed: ${e.javaClass.simpleName}") }

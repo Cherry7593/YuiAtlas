@@ -36,6 +36,9 @@ export class CancelledError extends Error {
 }
 
 /** One `/macro` response (YMCR v1 bytes, decoded and meshed in a worker). */
+/** One `/overview` answer: the image (null = empty tile) and the version the server served. */
+export interface OverviewTileBody { body: Blob | null; etag: string }
+
 export interface MacroData {
   lod: number;
   span: number;
@@ -537,18 +540,24 @@ export class VmapClient {
 
   /**
    * One overview tile image (§5.8), version-pinned by `v=<etag>` (an immutable HTTP-cache hit once fetched).
-   * Resolves the image bytes, null for an empty tile (204), or undefined when the server has no `/overview` (404:
-   * `overviewSupported` turns false and the caller falls back to 3D only). 503 and other errors throw `HttpError`.
+   * Resolves the image bytes (null for an empty tile, 204) with the ETag the server answered for: a different one
+   * means it served a newer version than the URL names. Undefined when the server has no `/overview` (404:
+   * `overviewSupported` turns false and the caller falls back to 3D only). Other statuses throw `HttpError`, with
+   * `retryAfterMs` from `Retry-After` when present (503 while a tile is still being generated).
    */
-  async fetchOverview(level: number, x: number, z: number, etag: string, signal?: AbortSignal): Promise<Blob | null | undefined> {
+  async fetchOverview(level: number, x: number, z: number, etag: string, signal?: AbortSignal): Promise<OverviewTileBody | undefined> {
     if (!this.overviewUrl || this.overviewSupported === false) return undefined;
     const url = versioned(`${this.overviewUrl}?level=${level}&x=${x}&z=${z}`, etag);
     const res = await this.fetchFn(url, { signal });
     if (res.status === 404) { this.overviewSupported = false; return undefined; }
-    if (res.status !== 200 && res.status !== 204) throw new HttpError(res.status, `overview ${res.status}`);
+    if (res.status !== 200 && res.status !== 204) {
+      const retry = Number(res.headers.get('Retry-After'));
+      throw Object.assign(new HttpError(res.status, `overview ${res.status}`), Number.isFinite(retry) && retry > 0 ? { retryAfterMs: retry * 1000 } : {});
+    }
     this.overviewSupported = true;
     this.stats.overview++;
-    return res.status === 204 ? null : await res.blob();
+    const served = res.headers.get('ETag') ?? etag;
+    return { body: res.status === 204 ? null : await res.blob(), etag: served };
   }
 
   /** Number of superchunks in the pinned snapshot (0 while not ready); sharded worlds: the manifest total. */

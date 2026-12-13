@@ -66,10 +66,11 @@ function easeInOut(t: number): number {
  * Pitch the orbit camera settles to at a distance while the player has not set one by hand: close views
  * flatten toward building facades, far views tilt up to overlook the map. About -58° at the 860-block start.
  */
-export function autoPitch(distance: number): number {
+export function autoPitch(distance: number, top = true): number {
   const d = Math.max(1, distance);
   const t = clamp((Math.log(d) - Math.log(30)) / (Math.log(1200) - Math.log(30)), 0, 1);
   const oblique = (-22 - 40 * t) * DEG;
+  if (!top) return oblique;
   // High above the map the view turns smoothly to straight down (the 2D overview reads like a map from there).
   const u = clamp((Math.log(d) - Math.log(AUTO_TOP_START)) / (Math.log(AUTO_TOP_END) - Math.log(AUTO_TOP_START)), 0, 1);
   return oblique + (TOP_PITCH - oblique) * u * u * (3 - 2 * u);
@@ -88,6 +89,8 @@ export class Camera {
   near = 0.5;
   /** Current zoom ceiling: `MAX_DISTANCE`, or `LEGACY_MAX_DISTANCE` once the 2D overview turned out unavailable. */
   maxDistance = MAX_DISTANCE;
+  /** High views turn straight down (only while the 2D overview is served; see `setOverview`). */
+  autoTop = true;
   /** Pose the damped orbit/top view is easing toward. */
   readonly goal: { target: Vec3; yaw: number; pitch: number; distance: number } = {
     target: [0, 64, 0], yaw: 35 * DEG, pitch: START_PITCH, distance: START_DISTANCE,
@@ -108,11 +111,20 @@ export class Camera {
     return Math.max(20000, d * 3 + 6000);
   }
 
-  /** Lowers or raises the zoom ceiling; a farther current or goal distance is pulled in. */
-  setMaxDistance(max: number): void {
-    this.maxDistance = Math.max(MIN_DISTANCE, max);
+  /**
+   * Whether the 2D overview is served: it sets the zoom ceiling (`MAX_DISTANCE` / `LEGACY_MAX_DISTANCE`) and the
+   * straight-down high view. Without it the camera behaves exactly as before the overview: a farther current, goal
+   * or animated distance is pulled in.
+   */
+  setOverview(available: boolean): void {
+    this.autoTop = available;
+    this.maxDistance = available ? MAX_DISTANCE : LEGACY_MAX_DISTANCE;
     if (this.distance > this.maxDistance) this.distance = this.maxDistance;
     if (this.goal.distance > this.maxDistance) this.goal.distance = this.maxDistance;
+    if (this.anim) {
+      this.anim.from.distance = Math.min(this.anim.from.distance, this.maxDistance);
+      this.anim.to.distance = Math.min(this.anim.to.distance, this.maxDistance);
+    }
   }
 
   /**
@@ -252,7 +264,7 @@ export class Camera {
       for (let i = 0; i < 3; i++) this.target[i] = from.target[i]! + (to.target[i]! - from.target[i]!) * e;
       this.yaw = from.yaw + (to.yaw - from.yaw) * e;
       this.pitch = from.pitch + (to.pitch - from.pitch) * e;
-      this.distance = from.distance + (to.distance - from.distance) * e + lift;
+      this.distance = Math.min(this.maxDistance, from.distance + (to.distance - from.distance) * e + lift);
       this.fov = from.fov + (to.fov - from.fov) * e;
       if (t >= 1) this.anim = null;
       this.settle();
@@ -289,7 +301,7 @@ export class Camera {
     this.groundY = p[1];
     if (this.mode === 'fly') this.setMode('orbit');
     const d = this.mode === 'top' ? Math.max(distance, topMin) : distance;
-    const pitch = this.mode === 'orbit' && this.pitchFollowsZoom ? autoPitch(d) : undefined;
+    const pitch = this.mode === 'orbit' && this.pitchFollowsZoom ? autoPitch(d, this.autoTop) : undefined;
     this.animateTo({ target: [...p], distance: d, pitch });
   }
 
@@ -304,7 +316,7 @@ export class Camera {
     this.groundY = p[1];
     this.target = [...p];
     this.distance = distance;
-    if (this.mode === 'orbit' && this.pitchFollowsZoom) this.pitch = autoPitch(distance);
+    if (this.mode === 'orbit' && this.pitchFollowsZoom) this.pitch = autoPitch(distance, this.autoTop);
     if (this.mode === 'fly') this.flyPos = [...p];
     this.settle();
   }
@@ -435,9 +447,9 @@ export class Camera {
     }
     // Zooming out past the top-down band hands the pitch back to the zoom (a hand tilt made lower down would
     // otherwise keep the overview oblique); zooming in again then flattens it naturally.
-    if (factor > 1 && next >= AUTO_TOP_END && g.distance < AUTO_TOP_END) this.pitchFollowsZoom = true;
+    if (this.autoTop && factor > 1 && next >= AUTO_TOP_END && g.distance < AUTO_TOP_END) this.pitchFollowsZoom = true;
     g.distance = next;
-    if (this.mode === 'orbit' && this.pitchFollowsZoom) g.pitch = autoPitch(next);
+    if (this.mode === 'orbit' && this.pitchFollowsZoom) g.pitch = autoPitch(next, this.autoTop);
   }
 
   /**

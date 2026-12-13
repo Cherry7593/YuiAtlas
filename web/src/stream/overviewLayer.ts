@@ -11,13 +11,15 @@
  *   wanted set never exceeds `OVERVIEW_MAX_TILES`, whatever the height or tilt.
  * - Loading: version-pinned URLs (immutable HTTP cache), at most `OVERVIEW_CONCURRENCY` in flight, nearest first;
  *   requests whose tile left the plan are aborted; 503 (still generating) and errors back off per tile.
- * - Display: every wanted resident tile, plus the nearest resident ancestor (and resident descendants) of a wanted
- *   tile still loading, coarse first so finer tiles paint over coarser ones.
+ * - Display: every wanted resident tile, plus the nearest resident ancestor of a wanted tile still loading (its resident
+ *   children only when no ancestor is resident), coarse first so finer tiles paint over coarser ones; never more
+ *   than twice `OVERVIEW_MAX_TILES` draws.
  * - Residency: GPU textures under a byte budget, least recently used first out; shown and wanted tiles stay.
  *   A tile whose shards changed keeps showing until its refreshed image arrives (at most every 20 s per tile).
  */
 import { HttpError } from '../net/api';
 import { OVERVIEW_MAX_LEVEL, OVERVIEW_PX, overviewEtag, tileBlocks, type OverviewMember } from '../net/overview';
+import type { OverviewTileBody } from '../net/vmapClient';
 import type { Camera } from '../render/camera';
 import { boxVisible, frustumPlanes, mat4, multiply, perspective, viewRotation } from '../render/math';
 
@@ -134,7 +136,7 @@ export interface OverviewSource {
   overviewSupported: boolean | null;
   readonly shardVersion: string | null;
   overviewMembers(level: number, x: number, z: number): OverviewMember[] | null;
-  fetchOverview(level: number, x: number, z: number, etag: string, signal?: AbortSignal): Promise<Blob | null | undefined>;
+  fetchOverview(level: number, x: number, z: number, etag: string, signal?: AbortSignal): Promise<OverviewTileBody | undefined>;
 }
 
 /** What the layer needs from the renderer. */
@@ -184,6 +186,9 @@ export class OverviewLayer {
     this.concurrency = options.concurrency ?? OVERVIEW_CONCURRENCY;
     this.decode = options.decode ?? (blob => createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }));
   }
+
+  /** True once a plan ran (an empty `wanted` then really means nothing to show). */
+  get planned(): boolean { return this.lastPlan > -Infinity; }
 
   /** False once the server answered 404 (no `/overview`): the page falls back to 3D only. */
   get active(): boolean {
@@ -265,26 +270,30 @@ export class OverviewLayer {
     const task: Task = { abort: new AbortController() };
     this.tasks.set(t.key, task);
     try {
-      const blob = await this.source.fetchOverview(t.level, t.x, t.z, etag, task.abort.signal);
+      const res = await this.source.fetchOverview(t.level, t.x, t.z, etag, task.abort.signal);
       if (this.tasks.get(t.key) !== task || this.disposed) return;
-      if (blob === undefined) return; // 404: the layer turns inactive
+      if (res === undefined) return; // 404: the layer turns inactive
       this.fetched++;
+      // Recorded under the version the server actually served: a newer one than the URL named is refetched once the
+      // local shard table catches up, never mistaken for the requested version.
+      const served = res.etag;
       const size = tileBlocks(t.level);
-      if (blob === null) {
-        this.install(t.key, { etag, bytes: 0, used: this.now, loadedAt: this.now, empty: true });
+      if (res.body === null) {
+        this.install(t.key, { etag: served, bytes: 0, used: this.now, loadedAt: this.now, empty: true });
         return;
       }
-      const image = await this.decode(blob);
+      const image = await this.decode(res.body);
       if (this.tasks.get(t.key) !== task || this.disposed) { (image as { close?: () => void }).close?.(); return; }
       this.target.putOverview(t.key, image, t.x * size, t.z * size, size);
       (image as { close?: () => void }).close?.();
-      this.install(t.key, { etag, bytes: OVERVIEW_TILE_BYTES, used: this.now, loadedAt: this.now, empty: false });
+      this.install(t.key, { etag: served, bytes: OVERVIEW_TILE_BYTES, used: this.now, loadedAt: this.now, empty: false });
     } catch (e) {
       if (task.abort.signal.aborted || this.disposed) return;
       const prev = this.failures.get(t.key);
       const count = (prev?.count ?? 0) + 1;
-      // 503: the server is still generating; anything else backs off exponentially (at most a minute).
-      const wait = e instanceof HttpError && e.status === 503 ? 1000 * Math.min(4, count) : Math.min(60_000, 2000 * 2 ** (count - 1));
+      // 503: the server is still generating (honour its Retry-After); anything else backs off exponentially (≤ 1 min).
+      const retryAfter = (e as { retryAfterMs?: number }).retryAfterMs ?? 1000;
+      const wait = e instanceof HttpError && e.status === 503 ? Math.max(retryAfter, 1000 * Math.min(4, count)) : Math.min(60_000, 2000 * 2 ** (count - 1));
       this.failures.set(t.key, { count, until: this.now + wait });
     } finally {
       if (this.tasks.get(t.key) === task) this.tasks.delete(t.key);
@@ -316,11 +325,13 @@ export class OverviewLayer {
     for (const t of wanted) {
       const r = this.residents.get(t.key);
       if (r) { add(t.key); continue; }
-      loading.push(t);
-      for (let l = t.level + 1, x = t.x, z = t.z; l <= OVERVIEW_MAX_LEVEL; l++) {
+      let covered = false;
+      for (let l = t.level + 1, x = t.x, z = t.z; l <= OVERVIEW_MAX_LEVEL && !covered; l++) {
         x = Math.floor(x / 2); z = Math.floor(z / 2);
-        if (add(tileKey(l, x, z))) break;
+        covered = add(tileKey(l, x, z));
       }
+      // Zooming out: no coarser tile yet, so the finer ones already resident keep the ground covered meanwhile.
+      if (!covered) loading.push(t);
     }
     if (loading.length) {
       for (const k of this.residents.keys()) {
@@ -333,6 +344,8 @@ export class OverviewLayer {
       }
     }
     const next = [...out].sort((a, b) => Number(b.split('/')[0]) - Number(a.split('/')[0]) || (a < b ? -1 : a > b ? 1 : 0));
+    // Coarse first: dropping the finest extras keeps every wanted tile covered (by its ancestor) at bounded draws.
+    if (next.length > 2 * this.maxTiles) next.length = 2 * this.maxTiles;
     if (next.length !== this.shown.length || next.some((k, i) => k !== this.shown[i])) {
       this.shown = next;
       this.version++;

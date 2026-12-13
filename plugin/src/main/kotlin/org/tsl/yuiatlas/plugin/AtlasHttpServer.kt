@@ -1031,12 +1031,14 @@ class AtlasHttpServer(
     /**
      * 2D 俯视瓦片 `GET /api/v1/worlds/{world}/overview?level=&x=&z=`（见 [OverviewTiles]）：JPEG/PNG，强 ETag 为所含分片
      * ETag 与 resourcesHash 的复合摘要，条件请求与 `v=`/`if-match=v` 同其它快照派生路由；没有所含分片回 204。
-     * 生成在 [OverviewService] 的后台线程，本线程至多等 [overviewWaitMillis]。未分片世界或未启用 404。
+     * 生成在 [OverviewService] 的后台线程，本请求（含分片换代重试）合计至多等 [overviewWaitMillis]。未分片世界或未启用 404。
      */
     private fun serveOverview(ex: Exchange, world: String) {
         val store = api.map(world) as? ShardedVmapStore ?: return sendError(ex, 404)
         val service = api.overview() ?: return sendError(ex, 404)
         val tile = OverviewTiles.parse(ex.req!!.query) ?: return sendError(ex, 400)
+        // One wait budget for the whole request, even when a shard changes mid-build and the tile is retried.
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(overviewWaitMillis)
         repeat(SHARD_ATTEMPTS) {
             val baked = api.baked()
             val colors = baked.overview ?: return unavailable(ex, 2)
@@ -1045,7 +1047,9 @@ class AtlasHttpServer(
             val etag = OverviewTiles.etag(baked.hash, tile, members)
             val v = validate(ex, listOf(etag), CACHE_REVALIDATE, identity = false) ?: return
             if (members.isEmpty()) return send(ex, v.head(204), null)
-            when (val r = service.image(world, store, view, tile, etag, OverviewService.Colors(baked.hash, colors), overviewWaitMillis)) {
+            val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (left <= 0) return unavailable(ex, 1)
+            when (val r = service.image(world, store, view, tile, etag, OverviewService.Colors(baked.hash, colors), left)) {
                 is OverviewService.Result.Ready -> return send(ex, v.head(200).set("Content-Type", r.image.contentType), r.image.bytes)
                 OverviewService.Result.Busy -> return unavailable(ex, 1)
                 OverviewService.Result.Stale -> {}

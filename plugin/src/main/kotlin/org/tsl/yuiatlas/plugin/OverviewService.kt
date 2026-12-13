@@ -54,6 +54,8 @@ class OverviewService(
     class Colors(val hash: String, val table: OverviewColors)
 
     private class StaleView : RuntimeException(null, null, false, false)
+    /** 服务已关闭：递归构建在下一个瓦片边界放弃 */
+    private class Closed : RuntimeException(null, null, false, false)
 
     private val seq = AtomicLong()
     private abstract inner class Job(val priority: Int) : Runnable, Comparable<Job> {
@@ -80,12 +82,12 @@ class OverviewService(
     private val active = AtomicInteger()
     /** 同时在跑的生成任务峰值（≤ [threads]） */
     val peakActive = AtomicInteger()
-    /** 真正构建过栅格的瓦片（按顺序） */
-    val rasterBuilds: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
-    /** 生成线程名（测试断言不在调用线程上生成） */
-    val builderThreads: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    /** 仅供测试：每个任务开始时回调 */
-    @Volatile var beforeJob: ((Tile) -> Unit)? = null
+    /** 真正构建过的栅格数 */
+    val rasterBuildCount = AtomicLong()
+    /** 仅供测试观察：每次真正构建栅格时回调瓦片（`level/x/z`） */
+    @Volatile var onRasterBuild: ((String) -> Unit)? = null
+    /** 仅供测试观察：每个任务开始时回调所在线程名与瓦片（断言不在调用线程上生成） */
+    @Volatile var beforeJob: ((String, Tile) -> Unit)? = null
 
     /**
      * 取瓦片图片：内存命中立即返回；否则排队生成并至多等 [waitMillis]。
@@ -115,6 +117,8 @@ class OverviewService(
                         tracked(tile) { render(world, store, view, tile, slot, etag, colors) }
                     } catch (_: StaleView) {
                         Result.Stale
+                    } catch (_: Closed) {
+                        Result.Busy
                     } catch (t: Throwable) {
                         flight.completeExceptionally(t); flights.remove(key, flight); return
                     }
@@ -155,6 +159,7 @@ class OverviewService(
                     override fun run() {
                         if (closed) return
                         try { tracked(t) { val v = store.view(); raster(world, store, v, t, key(world, store, v, t)) } } catch (_: StaleView) {
+                        } catch (_: Closed) {
                         } catch (e: Exception) { warn("YuiAtlas overview warm-up $world $t failed: ${e.javaClass.simpleName}") }
                     }
                 })
@@ -163,11 +168,10 @@ class OverviewService(
     }
 
     private inline fun <T> tracked(tile: Tile, body: () -> T): T {
-        builderThreads += Thread.currentThread().name
         val now = active.incrementAndGet()
         peakActive.accumulateAndGet(now, ::maxOf)
         try {
-            beforeJob?.invoke(tile)
+            beforeJob?.invoke(Thread.currentThread().name, tile)
             return body()
         } finally {
             active.decrementAndGet()
@@ -216,7 +220,9 @@ class OverviewService(
         prints[k]?.takeIf { it.first == m.etag }?.let { return it.second }
         val result = store.shardSnapshot(m.x, m.z) { s ->
             if (s.etag != m.etag) return@shardSnapshot null
-            val digests = Array(4) { MessageDigest.getInstance("SHA-256") }
+            // 指纹还绑定该分片自带的调色板（全局调色板的前缀）：同名世界离线重建后，相同的帧字节可能指向不同的方块名
+            val palette = "p:${s.header.paletteRawSize}:${s.header.paletteCrc32}".toByteArray(Charsets.US_ASCII)
+            val digests = Array(4) { MessageDigest.getInstance("SHA-256").apply { update(palette) } }
             val e = lod2Entries(s.header.indexOffset, s.header.indexCount) { o, n -> s.read(o, n) }
             for (i in 0 until e.count) {
                 val q = quadrant(e.x(i), e.z(i))
@@ -240,7 +246,9 @@ class OverviewService(
     }
 
     private fun buildRaster(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile): OverviewGrid.Packed {
-        rasterBuilds += tile.toString()
+        if (closed) throw Closed()
+        rasterBuildCount.incrementAndGet()
+        onRasterBuild?.invoke(tile.toString())
         if (tile.level > 0) {
             val kids = tile.children().map { c -> raster(world, store, view, c, key(world, store, view, c))?.let(OverviewGrid::unpack) }
             return OverviewGrid.merge(kids).pack()
@@ -289,9 +297,11 @@ class OverviewService(
     private fun file(world: String, tile: Tile, ext: String): Path? =
         root?.takeIf { safe(world) }?.resolve(world)?.resolve(tile.level.toString())?.resolve("${tile.x}.${tile.z}.$ext")
 
+    /** 磁盘命中先验 CRC；损坏的条目当作未命中重建（随后被新文件覆盖） */
     private fun readRaster(world: String, tile: Tile, key: String): OverviewGrid.Packed? = read(world, tile, "grid", key) { b ->
         val raw = b.int; val crc = b.int
-        OverviewGrid.Packed(ByteArray(b.remaining()).also(b::get), raw, crc)
+        val bytes = ByteArray(b.remaining()).also(b::get)
+        OverviewGrid.Packed(bytes, raw, crc).takeIf { crc32(bytes) == crc }
     }
 
     private fun writeRaster(world: String, tile: Tile, key: String, p: OverviewGrid.Packed) =
@@ -299,13 +309,17 @@ class OverviewService(
 
     private fun readImage(world: String, tile: Tile, key: String): OverviewTiles.Image? = read(world, tile, "img", key) { b ->
         val type = if (b.get().toInt() == 1) OverviewTiles.PNG else OverviewTiles.JPEG
-        OverviewTiles.Image(ByteArray(b.remaining()).also(b::get), type)
+        val crc = b.int
+        val bytes = ByteArray(b.remaining()).also(b::get)
+        OverviewTiles.Image(bytes, type).takeIf { crc32(bytes) == crc }
     }
 
     private fun writeImage(world: String, tile: Tile, key: String, img: OverviewTiles.Image) =
-        write(world, tile, "img", key, 1 + img.bytes.size) { it.put(if (img.contentType == OverviewTiles.PNG) 1 else 0).put(img.bytes) }
+        write(world, tile, "img", key, 5 + img.bytes.size) {
+            it.put(if (img.contentType == OverviewTiles.PNG) 1 else 0).putInt(crc32(img.bytes)).put(img.bytes)
+        }
 
-    /** 文件：`YOV1`、u16 键长、键（ASCII）、正文；键不符视为未命中 */
+    /** 文件：`YOV2`、u16 键长、键（ASCII）、正文；键不符视为未命中 */
     private fun <T> read(world: String, tile: Tile, ext: String, key: String, body: (ByteBuffer) -> T): T? {
         val f = file(world, tile, ext) ?: return null
         return try {
@@ -334,7 +348,8 @@ class OverviewService(
             val tmp = Files.createTempFile(f.parent, ".${f.fileName}", ".tmp")
             try {
                 Files.write(tmp, b.array())
-                Files.move(tmp, f, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                // 关闭之后完成的旧任务不再替换文件（新一代可能已在用同一目录）
+                if (!closed) Files.move(tmp, f, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } finally {
                 Files.deleteIfExists(tmp)
             }
@@ -346,13 +361,20 @@ class OverviewService(
     private val warned = ConcurrentHashMap.newKeySet<String>()
     private fun warnOnce(k: String, msg: String) { if (warned.add(k)) warn(msg) }
 
+    /** 停止接收任务、唤醒等待者，并至多等 [CLOSE_WAIT_MILLIS] 让在跑的任务在瓦片边界退出 */
     override fun close() {
         closed = true
         executor.shutdownNow()
+        pendingRequests.set(0)
         for (f in flights.values) f.complete(Result.Busy)
         flights.clear()
         images.clear()
         rasters.clear()
+        try {
+            if (!executor.awaitTermination(CLOSE_WAIT_MILLIS, TimeUnit.MILLISECONDS)) warn("YuiAtlas overview: a tile build is still running at shutdown")
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     companion object {
@@ -363,12 +385,14 @@ class OverviewService(
         /** 内存图片缓存（编码后字节）与栅格缓存（zstd）的估算上限 */
         const val IMAGE_BUDGET = 48L * 1024 * 1024
         const val RASTER_BUDGET = 64L * 1024 * 1024
+        const val CLOSE_WAIT_MILLIS = 2_000L
         private const val NONE = "-"
-        private const val FILE_MAGIC = 0x31564f59 // "YOV1"
+        private const val FILE_MAGIC = 0x32564f59 // "YOV2"
 
         private val SAFE = Regex("[A-Za-z0-9_.-]{1,64}")
         private fun safe(world: String) = SAFE.matches(world) && world != "." && world != ".."
         private fun slot(world: String, t: Tile) = "$world\u0000$t"
+        private fun crc32(b: ByteArray): Int = java.util.zip.CRC32().apply { update(b) }.value.toInt()
         private fun sha(s: String): String = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8)))
     }
 }

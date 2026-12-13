@@ -62,6 +62,10 @@ class OverviewRouteTest {
 
     private fun store(dir: String = "world") = ShardedVmapStore(temp.resolve(dir), Dimension.OVERWORLD)
 
+    /** Tiles whose raster was really built, in order. */
+    private fun OverviewService.builds(): MutableList<String> =
+        java.util.Collections.synchronizedList(ArrayList<String>()).also { list -> onRasterBuild = { list += it } }
+
     private fun path(level: Int, x: Int, z: Int, extra: String = "") = "/api/v1/worlds/world/overview?level=$level&x=$x&z=$z$extra"
 
     @Test fun `tiles are images with a composite ETag, versioned caching and strict parameters`() {
@@ -123,21 +127,22 @@ class OverviewRouteTest {
         val st = store()
         st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64)), 1)
         val (_, probe, service) = serve(st)
+        val builds = service.builds()
         val l0 = ImageIO.read(probe.exchange("GET", path(0, 0, 0)).body().inputStream())
         val l1 = ImageIO.read(probe.exchange("GET", path(1, 0, 0)).body().inputStream())
         assertEquals(l0.getRGB(0, 0), l1.getRGB(0, 0)) // superchunk (0,0) at half scale
         assertEquals(0, l1.getRGB(8, 0) ushr 24)
         assertEquals(0xff808080.toInt(), l1.getRGB(40 * 8 + 1, 1)) // superchunk (40,0) lies in the other level-0 child
         assertEquals(200, probe.exchange("GET", path(3, 0, 0)).statusCode())
-        assertTrue(service.rasterBuilds.containsAll(listOf("0/0/0", "0/1/0", "1/0/0", "2/0/0", "3/0/0")))
+        assertTrue(builds.containsAll(listOf("0/0/0", "0/1/0", "1/0/0", "2/0/0", "3/0/0")))
 
-        service.rasterBuilds.clear()
+        builds.clear()
         st.putAll(listOf(sc(1, 0, 90)), 2) // inside level-0 tile (0, 0) only
         assertEquals(200, probe.exchange("GET", path(3, 0, 0)).statusCode())
-        assertEquals(listOf("3/0/0", "2/0/0", "1/0/0", "0/0/0"), service.rasterBuilds.toList())
-        service.rasterBuilds.clear()
+        assertEquals(listOf("3/0/0", "2/0/0", "1/0/0", "0/0/0"), builds.toList())
+        builds.clear()
         assertEquals(200, probe.exchange("GET", path(0, 1, 0)).statusCode()) // new ETag (shard changed) but same raster
-        assertEquals(emptyList(), service.rasterBuilds.toList())
+        assertEquals(emptyList(), builds.toList())
     }
 
     @Test fun `generation runs on a bounded background pool and never blocks the request past its wait`() {
@@ -145,7 +150,8 @@ class OverviewRouteTest {
         st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64), sc(10, 40, 64), sc(40, 40, 64)), 1)
         val service = OverviewService(temp.resolve("overview"), threads = 2)
         val gate = CountDownLatch(1)
-        service.beforeJob = { gate.await(10, TimeUnit.SECONDS) }
+        val threads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        service.beforeJob = { thread, _ -> threads += thread; gate.await(10, TimeUnit.SECONDS) }
         val (server, probe, _) = serve(st, service)
         server.overviewWaitMillis = 100
         val tiles = listOf(0 to 0, 1 to 0, 0 to 1, 1 to 1).map { (x, z) -> path(0, x, z) } + listOf(path(1, 0, 0), path(2, 0, 0))
@@ -162,7 +168,7 @@ class OverviewRouteTest {
             Thread.sleep(20)
         }
         assertTrue(service.peakActive.get() in 1..2, "peak ${service.peakActive.get()}")
-        assertTrue(service.builderThreads.isNotEmpty() && service.builderThreads.all { it.startsWith("YuiAtlas-overview-") }, "${service.builderThreads}")
+        assertTrue(threads.isNotEmpty() && threads.all { it.startsWith("YuiAtlas-overview-") }, "$threads")
     }
 
     @Test fun `a reload reuses the disk cache without rebuilding rasters`() {
@@ -171,10 +177,62 @@ class OverviewRouteTest {
         val (_, probe, _) = serve(first)
         val before = probe.exchange("GET", path(2, 0, 0)).body()
         // a plugin reload: new HTTP server and a new service (empty memory) on the same cache directory
-        val (_, probe2, service2) = serve(first, OverviewService(temp.resolve("overview")))
+        val service2 = OverviewService(temp.resolve("overview"))
+        val builds2 = service2.builds()
+        val (_, probe2, _) = serve(first, service2)
         val after = probe2.exchange("GET", path(2, 0, 0))
         assertEquals(200, after.statusCode())
         assertEquals(before.toList(), after.body().toList())
-        assertEquals(emptyList(), service2.rasterBuilds.toList())
+        assertEquals(emptyList(), builds2.toList())
+    }
+
+    @Test fun `a rebuilt world with the same frame bytes but another palette never reuses the old disk images`() {
+        // Same world id and cache directory, identical LOD2 frame bytes (id 0 everywhere), different palettes.
+        val a = store("a").also { it.putAll(listOf(sc(0, 0, 64, "minecraft:stone")), 1) }
+        val (sa, pa, svcA) = serve(a)
+        assertEquals(0xff808080.toInt(), ImageIO.read(pa.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3))
+        sa.close(); svcA.close()
+        val b = store("b").also { it.putAll(listOf(sc(0, 0, 64, "minecraft:water")), 1) }
+        val (_, pb, _) = serve(b, OverviewService(temp.resolve("overview")))
+        val water = ImageIO.read(pb.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3)
+        assertEquals(0xff000000.toInt() or 4159204, water)
+    }
+
+    @Test fun `corrupt cache files are rebuilt instead of served`() {
+        val st = store()
+        st.putAll(listOf(sc(0, 0, 64)), 1)
+        val (s1, p1, svc1) = serve(st)
+        val good = p1.exchange("GET", path(1, 0, 0)).body()
+        s1.close(); svc1.close()
+        val dir = temp.resolve("overview").resolve("world")
+        java.nio.file.Files.walk(dir).use { files ->
+            files.filter { java.nio.file.Files.isRegularFile(it) }.forEach { f ->
+                val bytes = java.nio.file.Files.readAllBytes(f)
+                java.nio.file.Files.write(f, bytes.copyOf(bytes.size - 7)) // truncated tail, header and key intact
+            }
+        }
+        val svc2 = OverviewService(temp.resolve("overview"))
+        val builds = svc2.builds()
+        val (_, p2, _) = serve(st, svc2)
+        val again = p2.exchange("GET", path(1, 0, 0))
+        assertEquals(200, again.statusCode())
+        assertEquals(good.toList(), again.body().toList())
+        assertEquals("1/0/0", builds.first()) // nothing usable on disk: the whole subtree is rebuilt
+        assertTrue(builds.containsAll(listOf("0/0/0", "0/1/0", "0/0/1", "0/1/1")))
+    }
+
+    @Test fun `shard changes during a build never stretch the wait beyond one budget`() {
+        val st = store()
+        st.putAll(listOf(sc(0, 0, 64)), 1)
+        val service = OverviewService(temp.resolve("overview"))
+        var height = 65
+        // every build sleeps just under the wait budget, then the shard changes under it (→ stale, retried)
+        service.beforeJob = { _, _ -> Thread.sleep(280); synchronized(this) { st.putAll(listOf(sc(1, 0, height++)), 2) } }
+        val (server, probe, _) = serve(st, service)
+        server.overviewWaitMillis = 300
+        val t0 = System.nanoTime()
+        assertEquals(503, probe.exchange("GET", path(0, 0, 0)).statusCode())
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+        assertTrue(ms < 650, "waited $ms ms") // three full waits would be ~900 ms
     }
 }

@@ -86,12 +86,29 @@ describe('BlueMap-style camera', () => {
     expect(c.pitch).toBeGreaterThan(-70 * DEG);
   });
 
-  it('falls back to the 3D-only ceiling without the 2D overview', () => {
+  it('falls back to the 3D-only camera without the 2D overview', () => {
     const { camera: c } = rig(0, 0, 20_000);
-    c.setMaxDistance(LEGACY_MAX_DISTANCE);
+    c.setOverview(false);
     expect(c.distance).toBe(LEGACY_MAX_DISTANCE);
     c.zoom(10, null);
     expect(c.goal.distance).toBe(LEGACY_MAX_DISTANCE);
+    // no straight-down takeover: the old oblique overview, and a hand tilt survives zooming out
+    let t = settle(c, 0);
+    expect(c.pitch).toBeCloseTo(autoPitch(LEGACY_MAX_DISTANCE, false), 3);
+    expect(c.pitch).toBeGreaterThan(-63 * DEG);
+    c.rotate(0, 40);
+    t = settle(c, t);
+    const manual = c.pitch;
+    c.zoom(0.5, null); t = settle(c, t);
+    c.zoom(4, null); settle(c, t);
+    expect(c.pitchFollowsZoom).toBe(false);
+    expect(c.pitch).toBeCloseTo(manual, 6);
+    // an animation started under the 100k ceiling never overshoots the fallback ceiling
+    const d = rig(0, 0, 800).camera;
+    d.flyTo([0, 64, 0], 40_000);
+    d.update(0); d.update(200);
+    d.setOverview(false);
+    for (let now = 216; now < 1500; now += 16) { d.update(now); expect(d.distance).toBeLessThanOrEqual(LEGACY_MAX_DISTANCE); }
   });
 
   it('zooming in flattens the pitch toward facades and zooming out tilts it up, until tilted by hand', () => {

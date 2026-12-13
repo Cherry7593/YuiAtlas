@@ -778,6 +778,8 @@ export class WorldStream {
   private macroMaxRadius: number;
   private readonly maxMacroTasks: number;
   private macroBudget: number;
+  /** 2D-only heights (`setPaused`): nothing new is fetched and running work was cancelled. */
+  private paused = false;
   /** Set once `/macro` turned out unavailable: the detail layer alone streams every LOD from then on. */
   private macroOff = false;
   private macroIndex: MacroIndex | null = null;
@@ -862,6 +864,19 @@ export class WorldStream {
     this.dirty = true;
     this.evict();
     this.evictMacro();
+  }
+
+  /**
+   * Pauses streaming while only the 2D overview is drawn: running fetches are cancelled, no queued work starts (also
+   * not from a task finishing later) and no shard coordinates are requested. Resident meshes stay for the way down.
+   */
+  setPaused(paused: boolean): void {
+    if (paused === this.paused || this.disposed) return;
+    this.paused = paused;
+    if (!paused) { this.dirty = true; return; }
+    for (const t of [...this.tasks.values()]) this.cancel(t);
+    for (const t of [...this.macroTasks.values()]) this.cancelMacro(t);
+    if (this.client.sharded) this.client.planShards([], this.now);
   }
 
   /** Resident superchunk meshes (visible or cached). */
@@ -1565,7 +1580,7 @@ export class WorldStream {
   }
 
   private pumpMacro(): void {
-    if (!this.ready() || !this.macroActive) return;
+    if (!this.ready() || !this.macroActive || this.paused) return;
     while (this.macroTasks.size + this.macroOrphans < this.maxMacroTasks &&
         this.macroFinished.size + this.macroTasks.size < this.maxMacroTasks * 2 &&
         this.roomFor(this.macroFinished) && this.macroHead < this.macroQueue.length) {
@@ -1756,7 +1771,7 @@ export class WorldStream {
   }
 
   private pump(): void {
-    if (!this.ready()) return;
+    if (!this.ready() || this.paused) return;
     // Reserve a queue slot for every running task: finished meshes can never exceed 2 × maxTasks.
     while (this.tasks.size + this.orphans < this.maxTasks && this.finished.size + this.tasks.size < this.maxTasks * 2 &&
         this.roomFor(this.finished) && this.head < this.queue.length) {

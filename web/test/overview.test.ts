@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { emptyMesh, type MeshResult } from '../src/mesh/vertex';
 import { overviewEtag, sha256Hex, tileBlocks, tileShards, type OverviewMember } from '../src/net/overview';
 import type { ShardView } from '../src/net/shards';
-import { VmapClient, type ClientState, type FrameData, type MacroData, type SnapshotChange } from '../src/net/vmapClient';
+import { HttpError } from '../src/net/api';
+import { CancelledError, VmapClient, type ClientState, type FrameData, type MacroData, type OverviewTileBody, type SnapshotChange } from '../src/net/vmapClient';
 import { Camera, MAX_DISTANCE } from '../src/render/camera';
 import { initRenderer, type Renderer } from '../src/render/renderer';
 import {
@@ -34,15 +35,19 @@ class Source implements OverviewSource {
   overviewSupported: boolean | null = null;
   shardVersion: string | null = '1:0';
   fetches: string[] = [];
-  pending = new Map<string, (v: Blob | null | undefined) => void>();
+  pending = new Map<string, (v: OverviewTileBody | undefined) => void>();
   auto = true;
-  answer: 'image' | '404' = 'image';
+  answer: 'image' | '404' | '503' = 'image';
+  /** ETag the server claims to have served (default: the requested one). */
+  served: ((etag: string) => string) | null = null;
   overviewMembers(level: number, x: number, z: number) { return members(level, x, z); }
-  fetchOverview(level: number, x: number, z: number, _etag: string, signal?: AbortSignal): Promise<Blob | null | undefined> {
+  fetchOverview(level: number, x: number, z: number, etag: string, signal?: AbortSignal): Promise<OverviewTileBody | undefined> {
     const k = tileKey(level, x, z);
     this.fetches.push(k);
     if (this.answer === '404') { this.overviewSupported = false; return Promise.resolve(undefined); }
-    if (this.auto) { this.overviewSupported = true; return Promise.resolve(new Blob([new Uint8Array(4)])); }
+    if (this.answer === '503') return Promise.reject(Object.assign(new HttpError(503, 'busy'), { retryAfterMs: 5000 }));
+    const body = { body: new Blob([new Uint8Array(4)]), etag: this.served ? this.served(etag) : etag };
+    if (this.auto) { this.overviewSupported = true; return Promise.resolve(body); }
     return new Promise((resolve, reject) => {
       this.pending.set(k, resolve);
       signal?.addEventListener('abort', () => { this.pending.delete(k); reject(new DOMException('aborted', 'AbortError')); }, { once: true });
@@ -160,7 +165,7 @@ describe('OverviewLayer', () => {
     l.update(viewOfCamera(c, W, H, 64), 0);
     expect(source.fetches.length).toBeLessThanOrEqual(OVERVIEW_CONCURRENCY);
     source.auto = true;
-    for (const [, resolve] of source.pending) resolve(new Blob([new Uint8Array(4)]));
+    for (const [, resolve] of source.pending) resolve({ body: new Blob([new Uint8Array(4)]), etag: '"x"' });
     await settle(l, c, OVERVIEW_PLAN_MS);
     expect(source.fetches.length).toBe(l.wanted.length);
     expect(source.fetches.length).toBeLessThanOrEqual(OVERVIEW_MAX_TILES);
@@ -237,22 +242,92 @@ describe('OverviewLayer', () => {
   });
 });
 
+describe('OverviewLayer: versions, backoff and draw bound', () => {
+  it('records the version the server served and refetches once the local version differs', async () => {
+    const source = new Source();
+    source.served = () => '"server-newer"';
+    const { layer: l } = layer(source);
+    const c = camera(30_000);
+    let t = await settle(l, c, 0, 5);
+    const first = source.fetches.length;
+    expect(first).toBeGreaterThan(0);
+    t = await settle(l, c, t, 5);
+    expect(source.fetches.length).toBe(first); // within the refresh window: kept on screen
+    source.served = null;
+    await settle(l, c, t + 20_000, 3);
+    expect(source.fetches.length).toBe(first * 2); // differs from the local version: refreshed
+  });
+
+  it('honours Retry-After on 503 while a tile is still generated', async () => {
+    const source = new Source();
+    source.answer = '503';
+    const { layer: l } = layer(source);
+    const c = camera(30_000);
+    const perTile = () => Math.max(...[...new Set(source.fetches)].map(k => source.fetches.filter(f => f === k).length));
+    await settle(l, c, 0, 40); // 4 s: every tile asked once, none again inside its 5 s Retry-After
+    expect(source.fetches.length).toBeGreaterThan(0);
+    expect(perTile()).toBe(1);
+    await settle(l, c, 6000, 10);
+    expect(perTile()).toBe(2);
+  });
+
+  it('never draws more than twice the tile cap, even after panning around and zooming out', async () => {
+    const { layer: l } = layer(undefined, undefined, { budgetBytes: 1e12 });
+    let t = 0;
+    for (let x = -40_000; x <= 40_000; x += 8000) {
+      const c = new Camera();
+      c.jumpTo([x, 64, x / 2], 3500);
+      t = await settle(l, c, t, 4);
+    }
+    // zoom out while the coarse tiles are still loading: resident fine tiles are many
+    const source = (l as unknown as { source: Source }).source;
+    source.auto = false;
+    l.update(viewOfCamera(camera(MAX_DISTANCE), W, H, 64), t + OVERVIEW_PLAN_MS);
+    expect(l.shown.length).toBeLessThanOrEqual(2 * OVERVIEW_MAX_TILES);
+  });
+});
+
+describe('WorldStream pause (2D only)', () => {
+  it('cancels running 3D work and starts nothing new, also when cancelled tasks settle', async () => {
+    const client = new BigWorld();
+    client.hold = true;
+    const stream = new WorldStream(client as unknown as VmapClient, pool, renderer, () => {}, { macroMaxRadius: OVERVIEW_MACRO_RADIUS });
+    const c = camera(860);
+    stream.update(c, 0);
+    await flush();
+    const started = client.macroRequests;
+    expect(started).toBeGreaterThan(0);
+    expect(client.held.size).toBe(started);
+    stream.setPaused(true);
+    expect(client.held.size).toBe(0); // every in-flight fetch aborted
+    await flush(); await flush();
+    expect(client.macroRequests).toBe(started);
+    expect(client.views.at(-1)).toEqual([]); // no shard coordinates wanted any more
+    stream.setPaused(false);
+    stream.update(c, 1000);
+    await flush();
+    expect(client.macroRequests).toBeGreaterThan(started);
+  });
+});
+
 describe('VmapClient /overview', () => {
   it('pins tiles with v= and marks the route unsupported on 404', async () => {
     const calls: string[] = [];
     let status = 200;
     const fetchFn = async (url: string) => {
       calls.push(url);
-      return new Response(status === 200 ? new Uint8Array([1, 2]) : null, { status });
+      const headers: Record<string, string> = status === 503 ? { 'Retry-After': '2' } : status === 200 ? { ETag: '"onewer"' } : {};
+      return new Response(status === 200 ? new Uint8Array([1, 2]) : null, { status, headers });
     };
     const client = new VmapClient('/api/v1/worlds/w/map.vmap', fetchFn);
-    const blob = await client.fetchOverview(3, -1, 2, '"oabc"');
+    const tile = await client.fetchOverview(3, -1, 2, '"oabc"');
     expect(calls[0]).toBe('/api/v1/worlds/w/overview?level=3&x=-1&z=2&v=oabc');
-    expect(blob?.size).toBe(2);
+    expect(tile?.body?.size).toBe(2);
+    expect(tile?.etag).toBe('"onewer"'); // the version actually served, not the one the URL named
     status = 204;
-    expect(await client.fetchOverview(0, 0, 0, '"o1"')).toBeNull();
+    expect(await client.fetchOverview(0, 0, 0, '"o1"')).toEqual({ body: null, etag: '"o1"' });
     status = 503;
-    await expect(client.fetchOverview(0, 0, 0, '"o1"')).rejects.toMatchObject({ status: 503 });
+    await expect(client.fetchOverview(0, 0, 0, '"o1"')).rejects.toMatchObject({ status: 503, retryAfterMs: 2000 });
     expect(client.overviewSupported).toBe(true);
     status = 404;
     expect(await client.fetchOverview(0, 0, 0, '"o1"')).toBeUndefined();
@@ -322,6 +397,10 @@ class BigWorld {
   macroSupported: boolean | null = true;
   loaded = new Map<string, Coord[]>();
   coordsLoads = 0;
+  /** Keep macro fetches pending (abortable) instead of answering at once. */
+  hold = false;
+  held = new Map<number, () => void>();
+  views: ShardView[][] = [];
   macroRequests = 0;
   frameRequests = 0;
   private listeners: ((c: SnapshotChange) => void)[] = [];
@@ -331,6 +410,7 @@ class BigWorld {
   get superChunkCount() { return SHARDS * SHARDS * 4096; }
   shardCoords(x: number, z: number) { const c = this.loaded.get(`${x}:${z}`); return c ? Int32Array.from(c.flat()) : undefined; }
   planShards(views: readonly ShardView[]): void {
+    this.views.push([...views]);
     for (const v of views) {
       for (let sx = Math.floor((v.x - v.radius) / 4096); sx <= Math.floor((v.x + v.radius) / 4096); sx++) {
         for (let sz = Math.floor((v.z - v.radius) / 4096); sz <= Math.floor((v.z + v.radius) / 4096); sz++) {
@@ -355,9 +435,14 @@ class BigWorld {
   }
   setPriority() {}
   cancel() {}
-  fetchMacro(lod: number, mx: number, mz: number, span: number): Promise<MacroData | null> {
-    this.macroRequests++;
-    return Promise.resolve({ lod, span, mx, mz, bytes: new ArrayBuffer(18), etag: '"s"', snapshot: this.snapshot });
+  fetchMacro(lod: number, mx: number, mz: number, span: number, signal?: AbortSignal): Promise<MacroData | null> {
+    const id = this.macroRequests++;
+    const data = { lod, span, mx, mz, bytes: new ArrayBuffer(18), etag: '"s"', snapshot: this.snapshot };
+    if (!this.hold) return Promise.resolve(data);
+    return new Promise((_resolve, reject) => {
+      this.held.set(id, () => reject(new CancelledError()));
+      signal?.addEventListener('abort', () => { this.held.delete(id); reject(new CancelledError()); }, { once: true });
+    });
   }
   refreshPalette() { return Promise.resolve(); }
 }
