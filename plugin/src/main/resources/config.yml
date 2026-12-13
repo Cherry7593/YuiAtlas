@@ -15,6 +15,8 @@ web:
   api-token: ''
   # 自定义前端目录，相对插件数据目录；留空使用内置前端
   static-override-dir: ''
+  # 网页地图左上角与浏览器标签页显示的标题，留空默认显示 YuiAtlas 3D 地图
+  title: ''
 
 render:
   # 后台渲染线程数

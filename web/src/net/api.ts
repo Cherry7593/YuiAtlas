@@ -19,6 +19,8 @@ export interface WorldMeta {
 export interface Meta {
   version: string;
   serverName: string;
+  /** Configured page title (`web.title`); empty or missing means the default `YuiAtlas 3D 地图`. */
+  title?: string;
   avatarUrl?: string;
   resourcesHash: string;
   onlinePlayers: number;

@@ -26,6 +26,33 @@ const POWER_SAVE_KEY = 'yuiatlas.powerSave';
 const HINTS = { map: '左键平移 · 右键旋转 · 滚轮拉近 · 双击聚焦', fly: '左键转向 · WASD 飞行 · 空格上升 · Shift 下降' } as const;
 const compact = () => window.matchMedia('(max-width: 760px)').matches;
 
+/** Open-source default title, used when the server leaves `web.title` empty. */
+export const DEFAULT_TITLE = 'YuiAtlas 3D 地图';
+
+/** Minimal DOM surface touched by [applyTitle] (lets tests run without a browser). */
+export interface TitleTarget {
+  title: string;
+  querySelector(selector: string): { textContent: string | null; setAttribute?(name: string, value: string): void } | null;
+}
+
+/** Resolves the configured title: trimmed server value, or [DEFAULT_TITLE] when blank/missing. */
+export function resolveTitle(title: string | null | undefined): string {
+  const t = (title ?? '').replace(/\s+/g, ' ').trim();
+  return t || DEFAULT_TITLE;
+}
+
+/** Writes the title into the tab, the brand heading, the splash card and the main landmark label. */
+export function applyTitle(doc: TitleTarget, title: string | null | undefined): string {
+  const text = resolveTitle(title);
+  doc.title = text;
+  for (const sel of ['.brand h1', '.splash-title']) {
+    const node = doc.querySelector(sel);
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+  doc.querySelector('main')?.setAttribute?.('aria-label', text);
+  return text;
+}
+
 function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
   if (!node) throw new Error(`地图页面缺少元素：${id}`);
@@ -148,6 +175,9 @@ export class Hud {
   }
 
   setAvatarUrl(template: string): void { this.places.avatarUrl = template; }
+
+  /** Applies the server-configured `web.title`; blank keeps [DEFAULT_TITLE]. */
+  setTitle(title: string): void { applyTitle(document, title); }
 
   live(players: readonly Player[], markers: readonly Marker[], world: string, listed?: readonly Marker[]): void { this.places.live(players, markers, world, listed); }
 

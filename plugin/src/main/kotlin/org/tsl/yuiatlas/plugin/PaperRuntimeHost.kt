@@ -264,6 +264,7 @@ class PaperRuntimeHost(
                 version = plugin.pluginMeta.version,
                 serverName = plugin.server.name,
                 avatarUrl = config.live.avatarUrl,
+                title = config.web.title,
                 worlds = worlds.worlds,
                 threads = config.render.workerThreads,
                 flushSeconds = config.render.flushIntervalSeconds,

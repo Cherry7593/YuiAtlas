@@ -306,6 +306,7 @@ async function start() {
     overview?.setResources(resourcesHash);
     // Start the snapshot handshake now. The animation loop (and thus meshing) starts after setResources.
     if (initial) {
+      hud.setTitle(meta.title ?? '');
       hud.setAvatarUrl(meta.avatarUrl ?? '');
       worlds = meta.worlds;
       select(restored && worlds.some(w => w.id === restored!.world) ? restored.world : link.world ?? '', true);

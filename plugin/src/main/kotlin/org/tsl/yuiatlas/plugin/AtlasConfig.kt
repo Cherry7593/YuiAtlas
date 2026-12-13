@@ -14,6 +14,8 @@ data class WebSettings(
     val corsOrigins: List<String>,
     val apiToken: String,
     val staticOverrideDir: Path?,
+    /** Page title shown in the browser tab and map header; empty means the web default `YuiAtlas 3D 地图`. */
+    val title: String = "",
 )
 
 data class RenderSettings(
@@ -81,6 +83,9 @@ data class AtlasConfig(
         const val DEFAULT_COMPACT_DEAD_RATIO = 0.35
         const val DEFAULT_PLAYER_UPDATE_INTERVAL_MS = 1000L
         const val MAX_THREADS = 64
+        /** Longest accepted `web.title`, in Unicode code points. */
+        const val MAX_TITLE_LENGTH = 64
+        private val LINE_BREAKS = Regex("[\\r\\n]+")
         private const val DEFAULTS_KEY = "default"
         private val AVATAR_URL = Regex("https?://[^\\s/?#]+\\S*", RegexOption.IGNORE_CASE)
         private val PUBLIC_URL = Regex("https?://[^\\s/?#]+(/[^\\s?#]*)?", RegexOption.IGNORE_CASE)
@@ -112,6 +117,13 @@ data class AtlasConfig(
                     val p = resolve(dataFolder, raw)
                     if (!checkFiles || Files.isDirectory(p)) p
                     else null.also { warn("web.static-override-dir 指向的目录不存在：$p，已改用内置前端") }
+                },
+                title = r.string(root, "web.title", "").replace(LINE_BREAKS, " ").trim().let { title ->
+                    val length = title.codePointCount(0, title.length)
+                    if (length <= MAX_TITLE_LENGTH) title
+                    else title.substring(0, title.offsetByCodePoints(0, MAX_TITLE_LENGTH)).trimEnd().also {
+                        warn("配置 web.title 过长（$length 字符），已截断为前 $MAX_TITLE_LENGTH 个字符")
+                    }
                 },
             )
 

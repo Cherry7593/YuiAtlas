@@ -37,6 +37,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
                    private val extensions: AtlasExtensions = AtlasExtensions(),
                    bakeGate: BakedResourceManager.CacheDir = BakedResourceManager.CacheDir(),
                    private val avatarUrl: String = "",
+                   private val title: String = "",
                    private val cancelled: () -> Boolean = { false }) : AtlasApi, AutoCloseable {
     @Volatile private var closed = false
     private val json = com.google.gson.GsonBuilder().serializeNulls().create()
@@ -176,7 +177,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     override fun overview() = overviewTiles
     override fun players(): String = json.toJson(online)
     override fun meta(): String = json.toJson(mapOf("version" to version, "serverName" to serverName,
-        "avatarUrl" to avatarUrl, "resourcesHash" to baked().hash, "worlds" to worldStats(), "onlinePlayers" to online.size,
+        "title" to title, "avatarUrl" to avatarUrl, "resourcesHash" to baked().hash, "worlds" to worldStats(), "onlinePlayers" to online.size,
         "timeMs" to System.currentTimeMillis()))
     override fun status(): String = pipeline.progress().let { progress ->
         json.toJson(mapOf("running" to progress.running, "version" to version, "queueSize" to progress.queueSize,

@@ -72,6 +72,7 @@ class AtlasServiceTest {
         assertEquals(200, meta.statusCode())
         assertTrue(version in meta.text() && serverName in meta.text() && worldId in meta.text(), meta.text())
         assertEquals("https://example.org/{uuid}", JsonParser.parseString(meta.text()).asJsonObject.get("avatarUrl").asString)
+        assertEquals("TSL 3D 地图", JsonParser.parseString(meta.text()).asJsonObject.get("title").asString)
         assertRedacted(meta)
 
         assertEquals(200, http.exchange("GET", "/api/v1/players").statusCode())
@@ -302,7 +303,16 @@ class AtlasServiceTest {
         assertFalse(text.contains(temp.resolve("world").toAbsolutePath().normalize().toString()))
     }
 
-    private fun startRuntime(): AtlasRuntime {
+    @Test fun `meta publishes an empty title when web title is not configured`() {
+        val rt = startRuntime(title = "")
+        val meta = Probe(rt.localPort).exchange("GET", "/api/v1/meta")
+        assertEquals(200, meta.statusCode())
+        val title = JsonParser.parseString(meta.text()).asJsonObject.get("title")
+        assertTrue(title.isJsonPrimitive && title.asJsonPrimitive.isString, meta.text())
+        assertEquals("", title.asString)
+    }
+
+    private fun startRuntime(title: String = "TSL 3D 地图"): AtlasRuntime {
         val folder = temp.resolve("world")
         val region = folder.resolve("region")
         TestRegions.writeFlat(region, (0..3).flatMap { x -> (0..3).map { z -> x to z } })
@@ -334,6 +344,7 @@ class AtlasServiceTest {
             packs = emptyList(),
             warn = { warnings += it },
             avatarUrl = "https://example.org/{uuid}",
+            title = title,
         )
         rt.start("127.0.0.1", 0, listOf(origin), token, null, true)
         assertTrue(rt.localPort > 0)

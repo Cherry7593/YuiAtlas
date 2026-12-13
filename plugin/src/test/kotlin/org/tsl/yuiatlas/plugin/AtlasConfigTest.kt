@@ -46,7 +46,7 @@ class AtlasConfigTest {
         val root = yaml(Files.readString(Paths.get("src/main/resources/config.yml")))
         assertEquals(setOf("web", "render", "resources", "live", "worlds"), root.getKeys(false))
         assertEquals(
-            setOf("enabled", "bind", "port", "public-url", "cors-origins", "api-token", "static-override-dir"),
+            setOf("enabled", "bind", "port", "public-url", "cors-origins", "api-token", "static-override-dir", "title"),
             root.getConfigurationSection("web")!!.getKeys(false),
         )
         assertEquals(
@@ -69,6 +69,37 @@ class AtlasConfigTest {
         assertEquals(ResourceSettings(null, emptyList()), cfg.resources)
         assertEquals(LiveSettings(1000L, true, true), cfg.live)
         assertEquals(WorldSettings(), cfg.world("world"))
+    }
+
+    @Test
+    fun `web title defaults to empty and is trimmed`() {
+        assertEquals("", parse("").first.web.title)
+        assertEquals("", parse("web:\n  title: '   '").first.web.title)
+        val (cfg, warnings) = parse("web:\n  title: '  TSL 3D 地图  '")
+        assertEquals("TSL 3D 地图", cfg.web.title)
+        assertTrue(warnings.isEmpty())
+    }
+
+    @Test
+    fun `web title line breaks become spaces`() {
+        val (cfg, warnings) = parse("web:\n  title: \"TSL\\n3D\\r\\n地图\"")
+        assertEquals("TSL 3D 地图", cfg.web.title)
+        assertTrue(warnings.isEmpty())
+    }
+
+    @Test
+    fun `overlong web title is truncated with a warning`() {
+        val long = "地".repeat(70) + "😀"
+        val (cfg, warnings) = parse("web:\n  title: '$long'")
+        assertEquals("地".repeat(AtlasConfig.MAX_TITLE_LENGTH), cfg.web.title)
+        assertTrue(warnings.single().contains("web.title"), warnings.toString())
+        val emoji = "地".repeat(AtlasConfig.MAX_TITLE_LENGTH - 1) + "😀😀"
+        assertEquals("地".repeat(AtlasConfig.MAX_TITLE_LENGTH - 1) + "😀", parse("web:\n  title: '$emoji'").first.web.title,
+            "truncation never splits a surrogate pair")
+        val exact = "a".repeat(AtlasConfig.MAX_TITLE_LENGTH)
+        val (ok, none) = parse("web:\n  title: '$exact'")
+        assertEquals(exact, ok.web.title)
+        assertTrue(none.isEmpty())
     }
 
     @Test
