@@ -210,7 +210,7 @@ export class Hud {
     this.setQuality(savedQuality() ?? fallback, false, false);
   }
 
-  /** Switches active quality preset, updates HUD chips & root `data-quality` (toggling CSS blur). */
+  /** Switches active quality preset, updates HUD chips & root `data-quality`. */
   setQuality(q: Quality, persist = false, manual = false): void {
     this.quality = q;
     document.documentElement.dataset.quality = q;

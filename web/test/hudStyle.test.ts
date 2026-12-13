@@ -6,21 +6,91 @@ const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.met
 const css = read('../src/ui/hud.css');
 const html = read('../index.html');
 
+/** Style-rule selectors (one entry per comma-separated selector), skipping at-rules and keyframe steps. */
+function selectors(src: string): string[] {
+  const text = src.replace(/\/\*[\s\S]*?\*\//g, '');
+  const out: string[] = [], stack: string[] = [];
+  let buf = '';
+  for (const ch of text) {
+    if (ch === '{') {
+      const prelude = buf.trim(); buf = '';
+      const inKeyframes = stack.some(p => p.startsWith('@keyframes'));
+      stack.push(prelude);
+      if (!prelude.startsWith('@') && !inKeyframes) out.push(...splitTopLevel(prelude));
+    } else if (ch === '}') { stack.pop(); buf = ''; }
+    else if (ch === ';') buf = '';
+    else buf += ch;
+  }
+  return out;
+}
+function splitTopLevel(list: string): string[] {
+  const parts: string[] = [];
+  let depth = 0, cur = '';
+  for (const ch of list) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; } else cur += ch;
+  }
+  parts.push(cur.trim());
+  return parts.filter(Boolean);
+}
+/** Declarations of the first rule whose prelude is exactly `prelude`. */
+function block(prelude: string): string {
+  const at = css.indexOf(`${prelude} {`);
+  expect(at, `rule ${prelude}`).toBeGreaterThanOrEqual(0);
+  return css.slice(at, css.indexOf('}', at));
+}
+
 describe('hud.css guard rails', () => {
   it('never uses live backdrop blur (keeps GPU cost of overlays flat)', () => {
     expect(css).not.toMatch(/backdrop-filter/i);
+    expect(css).not.toMatch(/-webkit-backdrop-filter/i);
     expect(html).not.toMatch(/backdrop-filter/i);
   });
 
   it('ships the single light theme', () => {
     expect(css).toMatch(/color-scheme:\s*light/);
-    expect(html).toContain('<meta name="theme-color" content="#f4f6f9">');
+    expect(html).toContain('<meta name="theme-color" content="#f6f7f9">');
   });
 
-  it('reserves pill radii for the switch track and tab count badge only', () => {
-    const pills = css.split('}').filter(rule => /border-radius:\s*999px/.test(rule))
-      .map(rule => rule.slice(0, rule.indexOf('{')).trim());
-    expect(pills).toEqual(['.switch input', '.tabs b']);
+  it('declares the BlueMap theme variables extension UI reads, as a high-contrast light pair', () => {
+    const root = block(':root');
+    expect(root).toMatch(/--theme-bg:\s*#f6f7f9;/);
+    expect(root).toMatch(/--theme-bg-light:\s*#e4e7ec;/);
+    expect(root).toMatch(/--theme-fg:\s*#14171a;/);
+    expect(root).toMatch(/--theme-fg-light:\s*#5c646e;/);
+  });
+
+  it('never styles bare elements globally (third-party buttons in .ext-overlay stay untouched)', () => {
+    const all = selectors(css);
+    expect(all.length).toBeGreaterThan(100);
+    const bare = /^(?:button|select|input|summary|option|svg|h1|h2|p|a|img|label|\*|:(?!root\b|where\()|::|\[(?!hidden\]$))/;
+    expect(all.filter(s => bare.test(s))).toEqual([]);
+    // Element rules must hang off a YuiAtlas-owned class/id scope.
+    const elementRules = all.filter(s => /(^|[\s>+~(,])(button|select|input|svg|h1|h2)\b/.test(s));
+    expect(elementRules.length).toBeGreaterThan(10);
+    for (const s of elementRules) expect(s, s).toMatch(/^(?::where\(|[.#]|body:has)/);
+  });
+
+  it('keeps the own-UI scope lists free of the third-party overlay root', () => {
+    const scopes = css.match(/:where\([^)]*\)/g) ?? [];
+    expect(scopes.some(s => s.includes('.controls'))).toBe(true);
+    for (const s of scopes) {
+      expect(s).not.toContain('ext-overlay');
+      // Pseudo-elements are invalid inside :where() and would be silently dropped.
+      expect(s).not.toContain('::');
+    }
+    // The overlay root is only positioned; its children only regain pointer events.
+    const overlay = selectors(css).filter(s => s.includes('ext-overlay'));
+    expect(overlay.sort()).toEqual(['.ext-overlay', '.ext-overlay', '.ext-overlay > *']);
+    expect(block('.ext-overlay > *')).toMatch(/\{\s*pointer-events: auto;\s*$/);
+  });
+
+  it('uses sharp industrial corners (2px max, circles only for the compass)', () => {
+    const radii = [...css.matchAll(/border-radius:\s*([^;}]+)/g)].map(m => m[1]!.trim());
+    for (const r of radii) expect(['0', '1px', '2px', 'var(--r)', 'inherit', '50%'], r).toContain(r);
+    expect(block(':root')).toMatch(/--r:\s*2px;/);
+    expect(css).not.toMatch(/999px/);
   });
 
   it('lets long titles ellipsize instead of pushing the world picker away', () => {
