@@ -70,9 +70,9 @@ class OverviewRouteTest {
 
     private fun path(level: Int, x: Int, z: Int, extra: String = "") = "/api/v1/worlds/world/overview?level=$level&x=$x&z=$z$extra"
 
-    @Test fun `v2 ETag matches the web client including quoted shard tags`() {
+    @Test fun `v3 ETag matches the web client including quoted shard tags`() {
         val members = listOf(ShardMeta(0, -2, "\"a\"", 1, 1, 1, 1), ShardMeta(0, -1, "\"b\"", 1, 1, 1, 1))
-        assertEquals("\"oe62e693a7ee2eb9c3c4d168dec9f9528\"", OverviewTiles.etag("res1", OverviewTiles.Tile(2, 0, -1), members))
+        assertEquals("\"oa39b18ce4f5cbf41f0992ab20622fb1e\"", OverviewTiles.etag("res1", OverviewTiles.Tile(2, 0, -1), members))
     }
 
     @Test fun `tiles are images with a composite ETag, versioned caching and strict parameters`() {
@@ -228,7 +228,30 @@ class OverviewRouteTest {
         val b = store("b").also { it.putAll(listOf(sc(0, 0, 64, "minecraft:water")), 1) }
         val (_, pb, _) = serve(b, OverviewService(temp.resolve("overview")))
         val water = ImageIO.read(pb.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3)
-        assertEquals(0x8c000000.toInt() or 4159204, water)
+        assertEquals(0x8c578be9.toInt(), water)
+    }
+
+    @Test fun `legacy unversioned image keys are replaced without rebuilding the grid`() {
+        val st = store().also { it.putAll(listOf(sc(0, 0, 64, slope = true)), 1) }
+        val (server, probe, old) = serve(st)
+        assertEquals(200, probe.exchange("GET", path(0, 0, 0)).statusCode())
+        server.close(); old.close()
+        val file = temp.resolve("overview/world/0/0.0.img")
+        val current = Files.readAllBytes(file)
+        // Restore the old gridKey:colorsHash header, retaining a valid image and CRC.
+        val prefix = "yuiatlas-overview-v3:"
+        assertEquals(prefix, String(current, 6, prefix.length, UTF_8))
+        val legacy = current.copyOfRange(0, 6) + current.copyOfRange(6 + prefix.length, current.size)
+        val header = java.nio.ByteBuffer.wrap(legacy).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        header.putShort(4, (header.getShort(4) - prefix.length).toShort())
+        Files.write(file, legacy)
+
+        val service = OverviewService(temp.resolve("overview"))
+        val builds = service.builds()
+        val (_, fresh, _) = serve(st, service)
+        assertEquals(200, fresh.exchange("GET", path(0, 0, 0)).statusCode())
+        assertTrue(current.contentEquals(Files.readAllBytes(file)))
+        assertTrue(builds.isEmpty())
     }
 
     @Test fun `YOV2 images and rasters are rebuilt on demand even with matching keys`() {

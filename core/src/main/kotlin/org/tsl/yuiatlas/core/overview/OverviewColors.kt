@@ -29,7 +29,12 @@ class OverviewColors private constructor(
         val e = states[state] ?: return UNKNOWN
         if (e.kind == EMPTY) return -1
         val b = biomes[biomeKey(biome)] ?: defaultBiome
-        if (e.kind == WATER) return multiply(e.rgb, b[3])
+        if (e.kind == WATER) {
+            // A faint sky reflection over the biome-tinted sprite, before real-time lighting.
+            val water = multiply(e.rgb, b[3])
+            fun reflect(shift: Int, sky: Int) = (4 * ((water shr shift) and 255) + sky + 2) / 5
+            return (reflect(16, 185) shl 16) or (reflect(8, 223) shl 8) or reflect(0, 255)
+        }
         val tint = when (TintKind.entries[e.tint]) {
             TintKind.NONE -> return e.rgb
             TintKind.GRASS -> b[0]

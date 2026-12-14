@@ -190,7 +190,7 @@ class OverviewService(
 
     private fun render(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, slot: String, etag: String, colors: Colors): Result {
         val gridKey = key(world, store, view, tile)
-        val imageKey = "$gridKey:${colors.hash}"
+        val imageKey = "${OverviewTiles.IMAGE_VERSION}:$gridKey:${colors.hash}"
         val image = readImage(world, tile, imageKey) ?: run {
             val packed = raster(world, store, view, tile, gridKey)
             val argb = if (packed == null) IntArray(OverviewGrid.PX * OverviewGrid.PX)

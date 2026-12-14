@@ -24,6 +24,7 @@ object OverviewTiles {
     const val MAX_LEVEL = 7
     const val BASE_SPAN = OverviewGrid.LEVEL0_SPAN
     const val JPEG = "image/jpeg"
+    const val IMAGE_VERSION = "yuiatlas-overview-v3"
     const val PNG = "image/png"
     private const val JPEG_QUALITY = 0.88f
 
@@ -67,11 +68,11 @@ object OverviewTiles {
 
     /**
      * 复合强 ETag：`"o" + SHA-256(UTF-8 文本) 前 32 个十六进制字符`，文本为
-     * `yuiatlas-overview-v2:{resourcesHash}:{level}:{x}:{z}`，后接每个所含分片（(x, z) 升序）一行 `\n{sx},{sz},{分片 ETag 含引号}`。
+     * `yuiatlas-overview-v3:{resourcesHash}:{level}:{x}:{z}`，后接每个所含分片（(x, z) 升序）一行 `\n{sx},{sz},{分片 ETag 含引号}`。
      * 客户端据 `/meta` 的 `resourcesHash` 与 `/shards` 清单自行算出同一值放进 `v=`。
      */
     fun etag(resources: String, t: Tile, members: List<ShardMeta>): String {
-        val text = StringBuilder("yuiatlas-overview-v2:$resources:${t.level}:${t.x}:${t.z}")
+        val text = StringBuilder("$IMAGE_VERSION:$resources:${t.level}:${t.x}:${t.z}")
         for (m in members) text.append('\n').append(m.x).append(',').append(m.z).append(',').append(m.etag)
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toString().toByteArray(Charsets.UTF_8))
         return "\"o" + HexFormat.of().formatHex(digest, 0, 16) + "\""

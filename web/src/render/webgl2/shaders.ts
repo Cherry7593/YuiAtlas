@@ -1,3 +1,5 @@
+import { SHADOW_BOUNCE, SHADOW_MIN, TOP_HEMI_TINT } from './lighting';
+
 /** GLSL ES 3.00 programs for the WebGL2 backend. */
 
 /** Compact 20-byte vertex (see mesh/vertex.ts), decoded once per vertex. */
@@ -261,12 +263,12 @@ void main() {
   // Macro tiles sit outside the near shadow caster frustum: skip shadow projection & PCF completely.
   float sh = (ndl > 0.0 && uMacro < 0.5) ? shadowFactor(n) : 1.0;
   // Hemisphere fill: cool sky bounce on top faces, subtle warm ground bounce on sides/undersides.
-  vec3 hemiTint = mix(vec3(1.03, 0.99, 0.94), vec3(0.95, 1.0, 1.06), n.y * 0.5 + 0.5);
+  vec3 hemiTint = mix(vec3(1.03, 0.99, 0.94), vec3(${TOP_HEMI_TINT.join(', ')}), n.y * 0.5 + 0.5);
   float dirShade = mix(0.68, 1.0, shade);
   vec3 amb = uAmbient * hemiTint * dirShade;
   vec3 sunDirect = uSunColor * ndl * sh * smoothstep(0.3, 0.88, vLight.x + uSkyless);
   // Keep deep/overhang shadows readable like in-game brightness + shader bounce, never crushed pure black.
-  vec3 shadowFloor = max(amb * 0.46, vec3(0.14, 0.16, 0.21));
+  vec3 shadowFloor = max(amb * ${SHADOW_BOUNCE}, vec3(${SHADOW_MIN.join(', ')}));
   vec3 skyLight = max(sky * amb, shadowFloor) + sky * sunDirect;
   // Torches / lamps / windows: warm, slightly boosted so lit buildings read clearly at night.
   vec3 blockLight = blk * uBlockColor * (0.68 + 0.32 * shade) * 1.15;

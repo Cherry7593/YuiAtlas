@@ -14,12 +14,12 @@ object OverviewImage {
 
     /** Light direction (towards the light): from the north-west (−X, −Z), 45° above the horizon. */
     private val LIGHT = doubleArrayOf(-0.5, sqrt(0.5), -0.5)
-    private const val MIN_SHADE = 0.45
-    private const val MAX_SHADE = 1.3
+    private const val MIN_SHADE = 0.74
+    private const val MAX_SHADE = 1.12
 
     /**
      * `0xAARRGGBB` pixels, row-major (z rows, x columns); alpha 0 where nothing is mapped. [level] sets the scale
-     * (`4 << level` blocks per pixel); coarse levels exaggerate relief (×(1 + level/2)) so mountains still read.
+     * (`4 << level` blocks per pixel); coarse levels exaggerate relief (up to 2×) so mountains still read.
      */
     fun render(g: OverviewGrid, level: Int, colors: OverviewColors, states: List<String>, biomes: List<String>): IntArray {
         val n = g.size
@@ -28,7 +28,7 @@ object OverviewImage {
         val keys = LongArray(1024) { -1L }
         val values = IntArray(keys.size)
         val blocksPerPx = (4 shl level).toDouble()
-        val exaggeration = 1.0 + level / 2.0
+        val exaggeration = (1.0 + level * 0.22).coerceAtMost(2.0)
         val k = exaggeration / (2 * blocksPerPx)
         for (z in 0 until n) for (x in 0 until n) {
             val i = z * n + x

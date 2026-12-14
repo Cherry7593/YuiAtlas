@@ -12,6 +12,20 @@ export function shadowSizeFor(quality: 'ultra' | 'fancy' | 'fast' | undefined): 
 }
 const mix = (a: Vec3, b: Vec3, t: number): Vec3 => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
 
+// Shared with MAIN_FS. The overview is an unoccluded, fully skylit upward face.
+export const TOP_HEMI_TINT: Vec3 = [0.98, 1, 1.03];
+export const SHADOW_MIN: Vec3 = [0.14, 0.16, 0.21];
+export const SHADOW_BOUNCE = 0.46;
+
+function topLight(ambient: Vec3, direct: Vec3, sun: Vec3): Vec3 {
+  const ndl = Math.max(sun[1], 0);
+  function channel(i: 0 | 1 | 2) {
+    const amb = ambient[i] * TOP_HEMI_TINT[i];
+    return Math.max(amb, amb * SHADOW_BOUNCE, SHADOW_MIN[i]) + direct[i] * ndl;
+  }
+  return [channel(0), channel(1), channel(2)];
+}
+
 /** MC tick 0 = sunrise in the east (+X), 6000 = noon, 18000 = midnight. */
 export function atmosphere(time: number, dimension: string, raining: boolean) {
   const phase = time % 24000 / 24000 * Math.PI * 2;
@@ -26,7 +40,7 @@ export function atmosphere(time: number, dimension: string, raining: boolean) {
   horizon = mix(horizon, [0.93, 0.55, 0.38], dusk);
   let zenith = mix([0.015, 0.023, 0.062], [0.37, 0.62, 0.96], day);
   // Cool sky-tinted ambient + warm sunlight create crisp, readable shadows closer to modern shader packs.
-  let ambient = mix([0.25, 0.3, 0.44], [0.56, 0.65, 0.79], day);
+  let ambient = mix([0.25, 0.3, 0.44], [0.63, 0.68, 0.76], day);
   const sunScale = smoothstep(-0.02, 0.18, h) * (raining ? 0.18 : 0.64);
   const direct: Vec3 = [sunScale * 1.02, sunScale * (0.95 - dusk * 0.35), sunScale * (0.82 - dusk * 0.56)];
   if (raining) {
@@ -42,7 +56,7 @@ export function atmosphere(time: number, dimension: string, raining: boolean) {
   }
   const glow: Vec3 = [1, 0.77 - dusk * 0.31, 0.48 - dusk * 0.2];
   const glowScale = clamp(day * (raining ? 0.06 : 0.53), 0, 1);
-  return { sun, direct, ambient, horizon, zenith, glow: glow.map(v => v * glowScale), night: 1 - day, skyless, castsShadow: !skyless && sun[1] > 0.055 };
+  return { sun, direct, ambient, topLight: topLight(ambient, direct, sun), horizon, zenith, glow: glow.map(v => v * glowScale), night: 1 - day, skyless, castsShadow: !skyless && sun[1] > 0.055 };
 }
 
 /** Snap the *absolute* light-space XY to its texel grid. Subtract the camera in CPU doubles

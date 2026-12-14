@@ -8,7 +8,7 @@ import { MacroIndex } from '../src/stream/streamIndex';
 import { StreamMemory } from '../src/stream/streamMemory';
 import { firstViewPlan, StreamPlanner } from '../src/stream/streamPlanner';
 import { FrameUploads } from '../src/stream/streamSession';
-import { OVERVIEW_FS } from '../src/render/webgl2/shaders';
+import { MAIN_FS, OVERVIEW_FS } from '../src/render/webgl2/shaders';
 import { WorldView } from '../src/stream/worldView';
 import { CancelledError, VmapClient, type ClientState, type FrameData, type MacroData, type OverviewTileBody, type SnapshotChange } from '../src/net/vmapClient';
 import { Camera, MAX_DISTANCE } from '../src/render/camera';
@@ -104,8 +104,8 @@ describe('composite tile version', () => {
   it('matches the server (SHA-256 over resourcesHash, tile and member shard ETags)', () => {
     expect(sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
     expect(sha256Hex('a'.repeat(1000))).toHaveLength(64);
-    // Same vector as the Kotlin side builds from `yuiatlas-overview-v2:res1:2:0:-1` + two members.
-    expect(overviewEtag('res1', 2, 0, -1, [{ x: 0, z: -2, etag: '"a"' }, { x: 0, z: -1, etag: '"b"' }])).toBe('"oe62e693a7ee2eb9c3c4d168dec9f9528"');
+    // Same vector as the Kotlin side builds from `yuiatlas-overview-v3:res1:2:0:-1` + two members.
+    expect(overviewEtag('res1', 2, 0, -1, [{ x: 0, z: -2, etag: '"a"' }, { x: 0, z: -1, etag: '"b"' }])).toBe('"oa39b18ce4f5cbf41f0992ab20622fb1e"');
     expect(tileShards(0, -3, 5)).toEqual({ sx: -2, sz: 2, n: 1 });
     expect(tileShards(3, -1, 2)).toEqual({ sx: -4, sz: 8, n: 4 });
     expect(tileBlocks(0)).toBe(2048);
@@ -607,9 +607,12 @@ describe('renderer: 2D under 3D', () => {
 
   it('relights the same overview texture through twilight and keeps skyless dimensions time-independent', () => {
     const { f, r } = rig();
-    function lighting(time: number, dimension = 'overworld') {
+    const tint = [0.98, 1, 1.03] as const, minimum = [0.14, 0.16, 0.21] as const;
+    expect(MAIN_FS).toContain(`vec3(${tint.join(', ')}), n.y * 0.5 + 0.5`);
+    expect(MAIN_FS).toContain(`max(amb * 0.46, vec3(${minimum.join(', ')}))`);
+    function lighting(time: number, dimension = 'overworld', raining = false) {
       f.reset();
-      r.draw(camera(20_000), { ...settings, time, dimension, overview: { keys: ['0/0/0'], y: 64 }, terrainAlpha: 0 }, new Set());
+      r.draw(camera(900), { ...settings, time, dimension, raining, overview: { keys: ['0/0/0'], y: 64 }, terrainAlpha: 0.5 }, new Set());
       expect(f.count('texImage2D')).toBe(0);
       expect(f.count('createTexture')).toBe(0);
       expect(r.stats.overviewTiles).toBe(1);
@@ -618,18 +621,35 @@ describe('renderer: 2D under 3D', () => {
       expect(uniform('uMap')).toEqual([3]);
       expect(uniform('uBlockColor')).toEqual([[1, 0.8, 0.56]]);
       expect(uniform('uSkyless')).toEqual([+(dimension !== 'overworld')]);
-      return { night: uniform('uNight')?.[0], light: uniform('uLight') as [number, number, number] };
+      const light = uniform('uLight') as [number, number, number];
+      const vec = (name: string) => uniform(name)?.[0] as [number, number, number];
+      const sunY = Math.max(vec('uSunDir')[1], 0);
+      // Evaluate MAIN_FS with sky, shade, AO and shadow visibility all equal to one.
+      for (const i of [0, 1, 2] as const) {
+        const amb = vec('uAmbient')[i] * tint[i];
+        const floor = Math.max(amb * 0.46, minimum[i]);
+        expect(light[i]).toBeCloseTo(Math.max(amb, floor) + vec('uSunColor')[i] * sunY, 8);
+      }
+      const fog = ground.filter(c => c.name === 'uniform2f' && (c.args[0] as { name: string }).name === 'uFog');
+      expect(fog[0]!.args.slice(1)).toEqual(fog[1]!.args.slice(1));
+      return { night: uniform('uNight')?.[0], light };
     }
-    expect(lighting(6000)).toEqual({ night: 0, light: [1, 1, 1] });
+    const noon = lighting(6000);
+    expect(noon.night).toBe(0);
+    expect(Math.max(...noon.light) - Math.min(...noon.light)).toBeLessThan(0.06);
+    expect(lighting(6000, 'overworld', true).light[0]).toBeLessThan(noon.light[0]);
+    lighting(0);
     const dusk = lighting(12000);
     expect(dusk.night).toBeGreaterThan(0);
     expect(dusk.night).toBeLessThan(1);
-    expect(dusk.light[0]).toBeGreaterThan(dusk.light[2]);
+    expect(dusk.light[0]).toBeLessThan(noon.light[0]);
     const moon = lighting(18000);
     expect(moon.night).toBe(1);
-    expect(moon.light[0]).toBeCloseTo(0.2);
+    expect(moon.light[0]).toBeCloseTo(0.245);
+    expect(Math.max(...moon.light)).toBeLessThan(0.46);
     expect(moon.light[2]).toBeGreaterThan(moon.light[0]);
     for (const d of ['nether', 'end']) expect(lighting(6000, d).light).toEqual(lighting(18000, d).light);
+    r.dispose();
   });
 
   it('paints the overview before any mesh, without depth, and keeps the 3D terrain on top', () => {

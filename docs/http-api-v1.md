@@ -496,7 +496,7 @@ ETag: "…"
 - 方块光：上层取有效子像素的最大方块光，只有一个子像素亮灯时衰减一级。v2 将光级 `bl`（0..15）编码为 `alpha = 140 + floor((bl·115 + 7)/15)`，无数据为 0。客户端不预乘 alpha，采样值低于 0.5 时丢弃，否则按 `clamp((alpha - 140)/115, 0, 1)`（字节值）解码并不透明绘制。
 - 编码：含任意 alpha 非 255 的像素→ `image/png`（带 alpha）；整张不透明时服务端取 PNG 与 JPEG 中较小的一个（`Content-Type: image/png` 或 `image/jpeg`）。客户端按 `Content-Type` 或直接交给图片解码器。
 - 瓦片内没有任何分片 → `204`（带 ETag，无实体）。其余 `200`。
-- **复合强 ETag**：`"o" + SHA-256(文本) 的前 32 个小写十六进制字符`，UTF-8 文本为 `yuiatlas-overview-v2:{resourcesHash}:{level}:{x}:{z}`，后接瓦片内每个分片（按分片 `(x, z)` 有符号升序）一行 `\n{sx},{sz},{分片 ETag，含双引号}`。`resourcesHash` 同 `/meta`，分片 ETag 同 `/shards` 清单或 WebSocket `shards`。level 0 所含分片为 `(floor(x/2), floor(z/2))`，level `k ≥ 1` 为 `sx ∈ [x·2^(k-1), (x+1)·2^(k-1))`（z 同理）。任一所含分片换代或资源包变化，该瓦片的 ETag 即变；别的分片不影响它。客户端据清单自行算出该值放进 `v=`。
+- **复合强 ETag**：`"o" + SHA-256(文本) 的前 32 个小写十六进制字符`，UTF-8 文本为 `yuiatlas-overview-v3:{resourcesHash}:{level}:{x}:{z}`，后接瓦片内每个分片（按分片 `(x, z)` 有符号升序）一行 `\n{sx},{sz},{分片 ETag，含双引号}`。`resourcesHash` 同 `/meta`，分片 ETag 同 `/shards` 清单或 WebSocket `shards`。level 0 所含分片为 `(floor(x/2), floor(z/2))`，level `k ≥ 1` 为 `sx ∈ [x·2^(k-1), (x+1)·2^(k-1))`（z 同理）。任一所含分片换代或资源包变化，该瓦片的 ETag 即变；别的分片不影响它。客户端据清单自行算出该值放进 `v=`。
 - 条件请求与版本缓存同 5.6：`If-Match` / `v=…&if-match=v` 不符 `412`；`If-None-Match` 命中 `304`；`v` 等于当前复合 ETag（去引号）时 `Cache-Control: public, max-age=604800, immutable, no-transform`，否则 `no-cache`。不支持 Range。
 - 生成在后台有界线程池里进行（不碰游戏线程），结果按内容寻址落盘缓存，插件重载、服务器重启后直接复用；增量更新只让变动超区块所在的 level 0 瓦片及其祖先重新生成。还没生成好的瓦片回 `503` + `Retry-After: 1`（颜色表尚未就绪时为 `Retry-After: 2`），客户端退避重试即可，期间可先显示上层或已缓存的瓦片。
 

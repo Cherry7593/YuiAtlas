@@ -270,26 +270,24 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       stats.drawCalls++;
       stats.overviewTiles = 0;
       const tiles = settings.overview;
+      // Both passes need the same fog at the seam, including in rain and skyless dimensions.
+      const distance = tiles?.keys.length ? Math.max(focusDistance, e[1] - tiles.y) : focusDistance;
+      const farFog = Math.min(far, distance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
       if (tiles && tiles.keys.length) {
         // The 2D map: painted before any mesh and without depth, so resident 3D terrain always covers it.
         ground.use();
         gl.disable(gl.CULL_FACE);
         gl.uniformMatrix4fv(ground.u('uViewProj'), false, vp);
         if (groundEnv !== env) {
-          // Warm the relief around sunrise/sunset; skyless worlds use their fixed dimension tint.
-          const n = env.night;
-          const dusk = 4 * n * (1 - n) * (settings.raining ? 0.2 : 1);
-          if (env.skyless) gl.uniform3f(ground.u('uLight'), ...env.ambient);
-          else gl.uniform3f(ground.u('uLight'), 1 - 0.8 * n + 0.22 * dusk, 1 - 0.76 * n, 1 - 0.64 * n - 0.19 * dusk);
-          gl.uniform1f(ground.u('uNight'), n);
+          gl.uniform3f(ground.u('uLight'), ...env.topLight);
+          gl.uniform1f(ground.u('uNight'), env.night);
           gl.uniform1f(ground.u('uSkyless'), +env.skyless);
           gl.uniform3fv(ground.u('uBlockColor'), BLOCK_COLOR);
           gl.uniform3fv(ground.u('uFogColor'), env.horizon);
           gl.uniform1i(ground.u('uMap'), 3);
           groundEnv = env;
         }
-        const fogEnd = Math.min(far, Math.max(focusDistance, tiles.y < e[1] ? e[1] - tiles.y : 0) * 1.8 + 2800);
-        gl.uniform2f(ground.u('uFog'), fogEnd * 0.66, fogEnd);
+        gl.uniform2f(ground.u('uFog'), farFog * 0.66, farFog);
         gl.activeTexture(gl.TEXTURE3);
         for (const key of tiles.keys) {
           const t = overviewTex.get(key);
@@ -325,8 +323,6 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
         gl.uniform3fv(main.u('uFogColor'), env.horizon);
         mainEnv = env;
       }
-      // Voxy-style distant clarity: keep near & mid-field fog-free and push horizon fade far out.
-      const farFog = Math.min(far, focusDistance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
       gl.uniform2f(main.u('uFog'), farFog * 0.66, farFog);
       gl.uniform1f(main.u('uShadowOn'), shadow.enabled ? (settings.quality === 'ultra' ? 2 : 1) : 0);
       gl.uniform1f(main.u('uShadowTexel'), 1 / shadow.size);

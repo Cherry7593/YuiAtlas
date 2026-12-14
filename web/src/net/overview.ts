@@ -21,7 +21,7 @@ export function tileShards(level: number, x: number, z: number): { sx: number; s
 
 /** Composite strong ETag of a tile: `"o" + first 32 hex digits of SHA-256(text)` (members in (x, z) order). */
 export function overviewEtag(resourcesHash: string, level: number, x: number, z: number, members: readonly OverviewMember[]): string {
-  let text = `yuiatlas-overview-v2:${resourcesHash}:${level}:${x}:${z}`;
+  let text = `yuiatlas-overview-v3:${resourcesHash}:${level}:${x}:${z}`;
   for (const m of members) text += `\n${m.x},${m.z},${m.etag}`;
   return `"o${sha256Hex(text).slice(0, 32)}"`;
 }

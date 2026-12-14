@@ -145,15 +145,15 @@ class OverviewGridTest {
         }
         val flat = shadeOf { 64 }
         assertEquals(0x80, flat)
-        assertTrue(shadeOf { 64 + 4 * it } > flat)
-        assertTrue(shadeOf { 64 - 4 * it } < flat)
+        assertEquals(143, shadeOf { 64 + 4 * it }) // round(128 × 1.12)
+        assertEquals(95, shadeOf { 64 - 4 * it }) // round(128 × 0.74)
         // water is never shaded; tint follows the biome
         val w = OverviewGrid(OverviewGrid.PX).also { for (i in 0 until 3) { it.present[i] = true; it.heights[i] = 62 + 9 * i; it.states[i] = 3 } }
-        assertEquals(0x8c000000.toInt() or 4159204, OverviewImage.render(w, 0, colors, states, biomes)[1])
+        assertEquals(0x8c578be9.toInt(), OverviewImage.render(w, 0, colors, states, biomes)[1])
         assertEquals(0, OverviewImage.render(w, 0, colors, states, biomes)[3]) // empty pixel: transparent
     }
 
     private companion object {
-        const val PIXEL_HASH = "e44ed049ad9aa06a2f2f86825c564157e56081f32696d092c713d00e82680823"
+        const val PIXEL_HASH = "38ce35dfabbe28a7210398c660ae52685633e27a397b5ac99268edca673fc83f"
     }
 }
