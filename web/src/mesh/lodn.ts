@@ -55,7 +55,7 @@ function lodYBase(lo: number, hi: number, skirt: number): number {
 function meshCells(
   scX: number, scZ: number, lod: number, w: number, step: number, scale: number,
   styles: readonly CellStyle[], lights: Uint8Array, voxels: number,
-  under: (Underlay | undefined)[], legacy: Uint8Array, mergeFlat = true,
+  under: (Underlay | undefined)[], legacy: Uint8Array, skyDefault: number, mergeFlat = true,
 ): MeshResult {
   if (legacy.some((v) => v !== 0)) {
     const floatBase = detectFloatingSpans(w, step, styles);
@@ -247,7 +247,11 @@ function meshCells(
       const st = styles[i]!;
       if (st.empty) continue;
       const light = lights[i]!;
-      const sky = (light >> 4) * 17;
+      // Top-surface cells in an open-sky world sit directly beneath the sky; Minecraft stores sky light in the
+      // air voxel above an opaque block rather than inside the block itself, so recorded sky=0 on a top cell
+      // falls back to opts.skyDefault to match LOD0's top-face sampling while preserving non-zero recorded sky.
+      const recordedSky = light >> 4;
+      const sky = (recordedSky > 0 ? recordedSky : skyDefault) * 17;
       const blk = Math.max(light & 15, st.emission) * 17;
       const level = regionLevel[i]!;
       if (level) {
@@ -312,7 +316,7 @@ export function meshLodGrid(scX: number, scZ: number, g: LodGrid, pal: PaletteMa
   for (const u of records) applyUnderlay(u, u.cell, styles, lights, under, pal, res);
   if (styles.every((st) => st.empty)) return emptyMesh(scX, scZ, g.lod);
   const legacy = new Uint8Array(w * w).fill(records.length === 0 ? 1 : 0);
-  return meshCells(scX, scZ, g.lod, w, 64 / w, 1, styles, lights, w * w, under, legacy, opts.mergeFlat !== false);
+  return meshCells(scX, scZ, g.lod, w, 64 / w, 1, styles, lights, w * w, under, legacy, opts.skyDefault, opts.mergeFlat !== false);
 }
 
 /**
@@ -375,7 +379,7 @@ export function meshMacroLodN(
     empty.unitScale = span;
     return empty;
   }
-  const mesh = meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels, under, legacy, opts.mergeFlat !== false);
+  const mesh = meshCells(scX, scZ, lod, W, 64 / w, span, styles, lights, voxels, under, legacy, opts.skyDefault, opts.mergeFlat !== false);
   mesh.scMaxY = scMaxY;
   return mesh;
 }

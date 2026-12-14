@@ -299,6 +299,15 @@ describe('LOD1–4 grid mesh', () => {
     expect(m).toMatchObject({ lod, minY: -2 - (step * 2 + 6), maxY: -2 });
   });
 
+  it('applies skyDefault to solid top cells whose recorded voxel sky light is zero', () => {
+    const { pal, res } = resources();
+    const g = grid(1, [{ x: 0, z: 0, state: STONE, y: 64, light: 0x00 }]);
+    const overworld = atDir(readQuads(meshLodGrid(0, 0, g, pal, res, { skyDefault: 15 }).solid), Dir.UP)[0]!;
+    const nether = atDir(readQuads(meshLodGrid(0, 0, g, pal, res, { skyDefault: 0 }).solid), Dir.UP)[0]!;
+    for (const v of overworld) expect(v.sky).toBe(255);
+    for (const v of nether) expect(v.sky).toBe(0);
+  });
+
   it('only skirts toward lower neighbors and flattens cutouts using the tinted texture average', () => {
     const { pal, res } = resources();
     const g = grid(4, [{ x: 0, z: 0, state: STONE, y: 5 }, { x: 1, z: 0, state: PLANT, y: 1 }]);
