@@ -3,6 +3,7 @@ package org.tsl.yuiatlas.plugin
 import org.bukkit.command.PluginCommand
 import org.bukkit.event.HandlerList
 import org.bukkit.plugin.java.JavaPlugin
+import java.util.concurrent.CompletableFuture
 import java.util.logging.Level
 
 /**
@@ -69,12 +70,26 @@ class YuiAtlasPlugin : JavaPlugin() {
         val gate = gate
         val services = server.servicesManager
         try {
-            server.globalRegionScheduler.execute(plugin) {
-                gate.runIfOpen(epoch) { AtlasServices.register(services, plugin, api) }
+            gate.runIfOpen(epoch) {
+                server.globalRegionScheduler.run(plugin) {
+                    gate.runIfOpen(epoch) { AtlasServices.register(services, plugin, api) }
+                }
             }
         } catch (t: Throwable) {
             // Disabled in between (scheduler rejects disabled plugins): nothing to register.
         }
+    }
+
+    /** Irreversible pre-disable hook. Bukkit service events and listener removal stay on onDisable's thread. */
+    fun prepareHotUnload(): CompletableFuture<Void> {
+        gate.close()
+        val current = host ?: return CompletableFuture.completedFuture(null)
+        val failure = ShutdownSteps.run(listOf(
+            ShutdownSteps.Step("stop publishing generations") { current.beginShutdown() },
+            ShutdownSteps.Step("stop live collector") { live?.stop() },
+        )) { step, t -> logger.log(Level.WARNING, "YuiAtlas hot unload step '$step' failed", t) }
+        val drain = current.prepareHotUnload()
+        return if (failure == null) drain else drain.thenRun { throw failure }
     }
 
     override fun onDisable() {
@@ -94,12 +109,12 @@ class YuiAtlasPlugin : JavaPlugin() {
                 ShutdownSteps.Step("unregister services") { server.servicesManager.unregisterAll(plugin) },
                 ShutdownSteps.Step("close extension API") { extensions?.close() },
                 ShutdownSteps.Step("stop live collector") { live?.stop() },
-                ShutdownSteps.Step("shut down runtime host") { host?.shutdown() },
                 ShutdownSteps.Step("cancel global region tasks") { server.globalRegionScheduler.cancelTasks(plugin) },
                 ShutdownSteps.Step("cancel async tasks") { server.asyncScheduler.cancelTasks(plugin) },
                 ShutdownSteps.Step("unregister listeners") { HandlerList.unregisterAll(plugin) },
                 ShutdownSteps.Step("unregister command executor") { command?.setExecutor(null) },
                 ShutdownSteps.Step("unregister command completer") { command?.tabCompleter = null },
+                ShutdownSteps.Step("shut down runtime host") { host?.shutdown() },
             ),
         ) { step, t -> logger.log(Level.WARNING, "YuiAtlas shutdown step '$step' failed", t) }
         if (failure != null) {

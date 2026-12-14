@@ -1,6 +1,10 @@
 package org.tsl.yuiatlas.plugin
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertFailsWith
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.test.Test
@@ -13,6 +17,29 @@ import kotlin.test.assertTrue
 
 /** onDisable ordering rules: every teardown step runs, failures are kept, late enable callbacks are fenced. */
 class PluginShutdownTest {
+    @Test
+    fun `hot unload timeout never releases the real writer barrier or repeats teardown`() {
+        val release = CountDownLatch(1)
+        val runs = AtomicInteger()
+        val drain = HotUnloadDrain(50) {
+            runs.incrementAndGet()
+            release.await(5, TimeUnit.SECONDS)
+        }
+        val bounded = drain.prepare()
+        val disable = thread { drain.finish() }
+        try {
+            assertSame(bounded, drain.prepare())
+            assertTrue(assertFailsWith<ExecutionException> { bounded.get(2, TimeUnit.SECONDS) }.cause is TimeoutException)
+            assertTrue(disable.isAlive)
+        } finally {
+            release.countDown()
+            disable.join(5_000)
+        }
+        assertFalse(disable.isAlive)
+        drain.finish()
+        assertEquals(1, runs.get())
+    }
+
     @Test
     fun `every step runs in order even when earlier ones fail`() {
         val ran = ArrayList<String>()

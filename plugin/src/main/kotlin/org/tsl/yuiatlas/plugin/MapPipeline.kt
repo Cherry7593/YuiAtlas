@@ -94,6 +94,7 @@ class MapPipeline(
     }
 
     private val closing = AtomicBoolean()
+    private val draining = AtomicBoolean()
     private val stores = PipelineStores(closing, compactRatio, compactCooldownMillis, warn, ::notifyUpdated)
     private val states = worlds.mapValues { WorldState(it.value) }
     private val queue = DirtySuperChunkQueue()
@@ -151,6 +152,16 @@ class MapPipeline(
     fun progress(): PipelineProgress =
         PipelineProgress(started.get() && !closing.get(), queue.size, states.values.map { it.snapshot() })
 
+    /** Stop producers before HTTP grace so no new captures or scans start while connections drain. */
+    @Synchronized
+    internal fun beginShutdown() {
+        if (!closing.compareAndSet(false, true)) return
+        pendingCaptures.forEach { it.cancel(false) }
+        ticker?.cancel(false)
+        maintenance.shutdown()
+        scanners.shutdown()
+    }
+
     /**
      * Stops the periodic flush and scans without starting new IO: write transactions already running are
      * allowed to finish (never interrupted), still-queued dirty marks are dropped with a warning (the next
@@ -162,11 +173,8 @@ class MapPipeline(
      * waiting (the flag is restored); running tasks still finish in the background.
      */
     override fun close() {
-        if (!closing.compareAndSet(false, true)) return stores.awaitIdle()
-        pendingCaptures.forEach { it.cancel(false) }
-        ticker?.cancel(false)
-        maintenance.shutdown()
-        scanners.shutdown()
+        beginShutdown()
+        if (!draining.compareAndSet(false, true)) return stores.awaitIdle()
         try {
             stores.awaitIdle()
             if (!maintenance.awaitTermination(15, TimeUnit.SECONDS)) warn("YuiAtlas map: a flush/compaction is still running at shutdown; not interrupting it")
@@ -449,7 +457,9 @@ class MapPipeline(
                     window.addLast((rx to rz) to CompletableFuture.supplyAsync({
                         // A region still queued when the pipeline closes never starts its IO.
                         if (closing.get()) throw java.util.concurrent.CancellationException("pipeline closing")
-                        s.scanner.scanRegion(rx, rz)
+                        s.scanner.scanRegion(rx, rz) {
+                            if (closing.get()) throw java.util.concurrent.CancellationException("pipeline closing")
+                        }
                     }, workers))
                 }
                 val (pos, job) = window.removeFirst()
@@ -489,6 +499,7 @@ class MapPipeline(
                         if (!commit()) break
                     }
                 } catch (e: Exception) {
+                    if (closing.get()) break
                     regionsSkipped++
                     s.chunkErrors.incrementAndGet()
                     warn("YuiAtlas map: $world region (${pos.first},${pos.second}) skipped, previous render kept: ${pipelineRootMessage(e)}")
@@ -600,9 +611,7 @@ class MapPipeline(
     private companion object {
         fun pack(scX: Int, scZ: Int): Long = (scX.toLong() shl 32) or (scZ.toLong() and 0xFFFF_FFFFL)
 
-        fun daemon(name: String): ThreadFactory {
-            val n = AtomicInteger()
-            return ThreadFactory { r -> Thread(r, "$name-${n.incrementAndGet()}").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
-        }
+        fun daemon(name: String): ThreadFactory = Thread.ofPlatform().inheritInheritableThreadLocals(false)
+            .daemon().priority(Thread.MIN_PRIORITY).name("$name-", 1).factory()
     }
 }

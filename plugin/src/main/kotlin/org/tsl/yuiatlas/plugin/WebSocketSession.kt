@@ -87,7 +87,7 @@ internal class WebSocketSession(
         if (!open) return
         writerCount.incrementAndGet()
         try {
-            writer = Thread.ofVirtual().name("YuiAtlas-ws-writer").start { runWriter() }
+            writer = Thread.ofVirtual().inheritInheritableThreadLocals(false).name("YuiAtlas-ws-writer").start { runWriter() }
         } catch (t: Throwable) {
             writerCount.decrementAndGet()
             throw t

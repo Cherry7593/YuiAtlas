@@ -342,10 +342,16 @@ class PaperCommands(
         val owner = (sender as? ProxiedCommandSender)?.caller ?: sender
         try {
             when (owner) {
-                is Entity -> owner.scheduler.execute(plugin, send, null, 1L)
+                is Entity -> host.pendingTasks.schedule { done ->
+                    owner.scheduler.run(plugin, { if (done()) send.run() }, { done() })
+                }
                 is BlockCommandSender -> {
                     val block = owner.block
-                    plugin.server.regionScheduler.execute(plugin, block.world, block.x shr 4, block.z shr 4, send)
+                    host.pendingTasks.schedule { done ->
+                        plugin.server.regionScheduler.run(plugin, block.world, block.x shr 4, block.z shr 4) {
+                            if (done()) send.run()
+                        }
+                    }
                 }
                 else -> send.run()
             }

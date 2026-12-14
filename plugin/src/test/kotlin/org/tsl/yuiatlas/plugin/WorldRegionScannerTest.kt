@@ -46,6 +46,21 @@ class WorldRegionScannerTest {
         assertEquals(direct, WorldRegionScanner.regionDirectory(direct, Dimension.OVERWORLD))
     }
 
+    @Test fun `cancellation during reading or extraction never returns partial region data`() {
+        writeFlat(root.resolve("region"), inner8)
+        val scanner = scanner(root)
+        for (stopAt in listOf(2, inner8.size + 3)) {
+            var checks = 0
+            assertFailsWith<java.util.concurrent.CancellationException> {
+                scanner.scanRegion(0, 0) {
+                    if (++checks == stopAt) throw java.util.concurrent.CancellationException()
+                }
+            }
+            assertEquals(stopAt, checks)
+        }
+        assertEquals(4, scanner.scanRegion(0, 0).superChunks.size)
+    }
+
     @Test fun `lists region files sorted and ignores other files`() {
         val dir = root.resolve("region")
         writeFlat(dir, listOf(0 to 0, -32 to 0, 0 to -32))

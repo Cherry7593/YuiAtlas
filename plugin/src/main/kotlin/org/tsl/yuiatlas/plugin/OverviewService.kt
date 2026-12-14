@@ -63,10 +63,11 @@ class OverviewService(
         override fun compareTo(other: Job) = compareValuesBy(this, other, Job::priority, Job::order)
     }
 
-    private val workerIds = AtomicInteger()
-    private val executor = ThreadPoolExecutor(threads, threads, 30, TimeUnit.SECONDS, PriorityBlockingQueue()) { r ->
-        Thread(r, "YuiAtlas-overview-${workerIds.incrementAndGet()}").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
-    }.apply { allowCoreThreadTimeOut(true) }
+    private val executor = ThreadPoolExecutor(
+        threads, threads, 30, TimeUnit.SECONDS, PriorityBlockingQueue(),
+        Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon().priority(Thread.MIN_PRIORITY)
+            .name("YuiAtlas-overview-", 1).factory(),
+    ).apply { allowCoreThreadTimeOut(true) }
     private val pendingRequests = AtomicInteger()
     private val flights = ConcurrentHashMap<String, CompletableFuture<Result>>()
     @Volatile private var closed = false
@@ -260,6 +261,7 @@ class OverviewService(
             val parent = OverviewGrid()
             val half = OverviewGrid.PX / 2
             for ((i, kid) in kids.withIndex()) if (kid != null) {
+                if (closed) throw Closed()
                 parent.downsampleFrom(OverviewGrid.unpack(kid), (i and 1) * half, (i shr 1) * half)
             }
             return parent.pack()
@@ -271,6 +273,7 @@ class OverviewService(
         val grid = store.shardSnapshot(m.x, m.z) { s ->
             if (s.etag != m.etag) return@shardSnapshot null
             val frames = (0 until e.count).asSequence().filter { quadrant(e.x(it), e.z(it)) == q }.map { i ->
+                if (closed) throw Closed()
                 OverviewGrid.Frame(
                     Math.floorMod(e.x(i), OverviewTiles.BASE_SPAN), Math.floorMod(e.z(i), OverviewTiles.BASE_SPAN),
                     s.read(e.offset(i), e.csize(i)), e.usize(i), e.crc(i),
@@ -372,13 +375,17 @@ class OverviewService(
     private val warned = ConcurrentHashMap.newKeySet<String>()
     private fun warnOnce(k: String, msg: String) { if (warned.add(k)) warn(msg) }
 
-    /** 停止接收任务、唤醒等待者，并至多等 [CLOSE_WAIT_MILLIS] 让在跑的任务在瓦片边界退出 */
-    override fun close() {
+    /** Wake requests before HTTP starts waiting for in-flight handlers. */
+    internal fun beginShutdown() {
         closed = true
         executor.shutdownNow()
         pendingRequests.set(0)
         for (f in flights.values) f.complete(Result.Busy)
         flights.clear()
+    }
+
+    override fun close() {
+        beginShutdown()
         images.clear()
         rasters.clear()
         keys.clear()

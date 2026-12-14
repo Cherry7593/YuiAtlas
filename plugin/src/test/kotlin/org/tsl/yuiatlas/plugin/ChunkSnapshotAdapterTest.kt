@@ -1,6 +1,8 @@
 package org.tsl.yuiatlas.plugin
 
 import io.papermc.paper.threadedregions.scheduler.RegionScheduler
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask
+import java.util.function.Consumer
 import org.bukkit.Server
 import org.bukkit.World
 import org.bukkit.plugin.Plugin
@@ -37,8 +39,17 @@ class ChunkSnapshotAdapterTest {
         }
     }
     private val scheduler: RegionScheduler = fake { name, args ->
-        if (name == "execute" && args.size == 5) regionTasks += args[4] as Runnable
-        null
+        check(name == "run" && args.size == 5)
+        @Suppress("UNCHECKED_CAST")
+        val callback = args[4] as Consumer<ScheduledTask>
+        lateinit var task: ScheduledTask
+        val queued = Runnable { callback.accept(task) }
+        task = fake { method, _ ->
+            if (method == "cancel") regionTasks.remove(queued)
+            null
+        }
+        regionTasks += queued
+        task
     }
     private val server: Server = fake { name, _ -> if (name == "getRegionScheduler") scheduler else null }
     private val plugin: Plugin = fake { name, _ ->
@@ -50,6 +61,24 @@ class ChunkSnapshotAdapterTest {
     }
 
     private fun adapter() = ChunkSnapshotAdapter(plugin, 1, resolveWorld = { world })
+
+    @Test
+    fun `unload cancels outstanding entity tasks even if it races scheduler return`() {
+        val tasks = PendingFoliaTasks()
+        val cancelled = AtomicInteger()
+        fun handle() = fake<ScheduledTask> { method, _ ->
+            if (method == "cancel") cancelled.incrementAndGet()
+            null
+        }
+        lateinit var late: () -> Boolean
+        assertTrue(tasks.schedule { done -> late = done; handle() })
+        assertTrue(tasks.schedule { done -> check(done()); handle() })
+        assertTrue(!tasks.schedule { tasks.close(); handle() })
+        tasks.close()
+        assertEquals(2, cancelled.get())
+        assertTrue(!late())
+        assertTrue(!tasks.schedule { error("submitted after unload") })
+    }
 
     private fun runRegionTasks(threadName: String = "Region Thread") {
         thread(name = threadName) { while (true) (regionTasks.poll() ?: break).run() }.join(5_000)
@@ -87,11 +116,13 @@ class ChunkSnapshotAdapterTest {
     fun `close fails pending captures at once and the late region task does nothing`() {
         val adapter = adapter()
         val future = adapter.capture("overworld", 0, 0)
+        val late = regionTasks.single()
         adapter.close()
         val e = assertFailsWith<CompletionException> { future.join() }
         assertIs<CaptureClosedException>(e.cause)
 
-        runRegionTasks() // the region thread gets to the task only after close
+        assertTrue(regionTasks.isEmpty())
+        late.run() // cancellation raced a task already dequeued
         assertEquals(0, chunkReads.get(), "no snapshot after close")
         assertIs<CaptureClosedException>(assertFailsWith<CompletionException> { future.join() }.cause)
     }
@@ -101,7 +132,7 @@ class ChunkSnapshotAdapterTest {
         // Long timeout: before the fix the common-pool delay scheduler kept the uncompleted snapshot (and
         // through its callback the adapter, i.e. the plugin class loader) reachable for this long.
         val (adapterRef, future) = captureThenClose()
-        assertEquals(1, regionTasks.size) // even a stalled task must not retain the adapter
+        assertTrue(regionTasks.isEmpty(), "stalled region still holds the plugin callback")
         assertIs<CaptureClosedException>(assertFailsWith<CompletionException> { future.join() }.cause)
         assertTrue(awaitCollected(adapterRef), "closed adapter is still strongly reachable")
     }

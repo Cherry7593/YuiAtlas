@@ -193,6 +193,31 @@ class GenerationLifecycleTest {
     }
 
     @Test
+    fun `executor timeout cannot bypass a build still writing shared files`() {
+        val lc = lifecycle()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val build = lc.replace({ token ->
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            token.check("after migration")
+            Gen("late")
+        })
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        val stopper = thread { lc.shutdown(0) }
+        try {
+            while (!lc.isShutdown) Thread.sleep(1)
+            stopper.join(100)
+            assertTrue(stopper.isAlive)
+        } finally {
+            release.countDown()
+        }
+        stopper.join(5_000)
+        assertFalse(stopper.isAlive)
+        assertNull(build.get(5, TimeUnit.SECONDS))
+    }
+
+    @Test
     fun `shutdown cannot bypass a detached generation still draining a writer`() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
