@@ -350,10 +350,10 @@ class IncrementalWriteTest {
         var indexReads = 0
         shard.store.snapshot { s ->
             val h = s.header
-            val counted = VmapSnapshot(s.length, s.etag, s.updatedAt, h) { offset, size ->
+            val counted = VmapSnapshot(s.length, s.etag, s.updatedAt, h) { offset, dest, start, size ->
                 if (offset == h.indexOffset) indexReads++
                 assertTrue(offset == 0L || offset >= h.paletteOffset, "no terrain reads at open")
-                s.read(offset, size)
+                s.readInto(offset, dest, start, size)
             }
             val bytes = validateShard(counted, shard, store.view().palette)
             assertEquals(liveBytesOf(path), VMAP_HEADER_SIZE + bytes + h.paletteSize + h.indexCount * VMAP_ENTRY_SIZE)

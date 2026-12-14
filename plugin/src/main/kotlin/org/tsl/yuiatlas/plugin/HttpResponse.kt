@@ -69,7 +69,14 @@ internal object HttpDates {
     private val FORMAT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
 
-    fun now(): String = FORMAT.format(Instant.now())
+    private class Stamp(val second: Long, val text: String)
+    @Volatile private var last: Stamp? = null
+
+    fun now(): String {
+        val second = Math.floorDiv(System.currentTimeMillis(), 1000L)
+        last?.let { if (it.second == second) return it.text }
+        return FORMAT.format(Instant.ofEpochSecond(second)).also { last = Stamp(second, it) }
+    }
 }
 
 internal object HttpEncoding {

@@ -36,6 +36,17 @@ import java.nio.ByteBuffer
 /** Above this many super-chunks the legacy single-file view is refused; clients must use the sharded API. */
 internal const val COMPAT_MAX_SUPER_CHUNKS = MAX_ENTRIES / 5 // 200k: the most the existing web M3d decoder can handle
 
+/** Enough to serve HEAD and validators without assembling a merged directory or opening any shards. */
+class CompatMetadata internal constructor(val etag: String, val length: Long, val indexSize: Long)
+
+fun ShardedVmapStore.compatMetadata(): CompatMetadata {
+    val state = compatState()
+    val layout = state.layout ?: throw VmapCompatTooLargeException("World exceeds the legacy map.vmap limit")
+    val view = state.view
+    val indexSize = view.totalSuperChunks.toLong() * 5 * VMAP_ENTRY_SIZE
+    return CompatMetadata(view.etag, layout.payloadEnd + (view.paletteFrame.size - PALETTE_FRAME_PREFIX) + indexSize, indexSize)
+}
+
 /** A shard or the world moved to another generation while a compat image/range was being read. Map to HTTP 412. */
 class VmapStaleSnapshotException(message: String) : IllegalStateException(message)
 
@@ -57,7 +68,7 @@ internal fun <T> ShardedVmapStore.compatSnapshot(action: (VmapSnapshot) -> T): T
         break
     }
     val img = image!!
-    return action(VmapSnapshot(img.length, img.etag, img.updatedAt, img.header, range = img::read))
+    return action(VmapSnapshot(img.length, img.etag, img.updatedAt, img.header, range = img::readInto))
 }
 
 private const val BUILD_ATTEMPTS = 3
@@ -121,23 +132,22 @@ internal class CompatImage private constructor(
     private val columns = colStart.size - 1
     val length: Long = header.indexOffset + header.indexCount.toLong() * VMAP_ENTRY_SIZE
 
-    fun read(offset: Long, size: Int): ByteArray {
-        val out = ByteArray(size)
+    fun readInto(offset: Long, out: ByteArray, dest: Int, size: Int) {
+        val outBase = offset - dest
         val end = offset + size
         fun span(start: Long, stop: Long, copy: (from: Long, to: Long) -> Unit) {
             val from = maxOf(offset, start); val to = minOf(end, stop)
             if (from < to) copy(from, to)
         }
         span(0, VMAP_HEADER_SIZE.toLong()) { from, to ->
-            headerBytes.copyInto(out, (from - offset).toInt(), from.toInt(), to.toInt())
+            headerBytes.copyInto(out, (from - outBase).toInt(), from.toInt(), to.toInt())
         }
-        span(VMAP_HEADER_SIZE.toLong(), header.paletteOffset) { from, to -> readPayload(from, to, out, offset) }
+        span(VMAP_HEADER_SIZE.toLong(), header.paletteOffset) { from, to -> readPayload(from, to, out, outBase) }
         span(header.paletteOffset, header.indexOffset) { from, to ->
             val base = PALETTE_FRAME_PREFIX - header.paletteOffset
-            state.view.paletteFrame.copyInto(out, (from - offset).toInt(), (from + base).toInt(), (to + base).toInt())
+            state.view.paletteFrame.copyInto(out, (from - outBase).toInt(), (from + base).toInt(), (to + base).toInt())
         }
-        span(header.indexOffset, length) { from, to -> readIndex(from, to, out, offset) }
-        return out
+        span(header.indexOffset, length) { from, to -> readIndex(from, to, out, outBase) }
     }
 
     /** Payload area: segment bytes from their shard files (one pin per shard per call), holes stay zero. */
@@ -147,13 +157,21 @@ internal class CompatImage private constructor(
         while (lo < hi) { val mid = (lo + hi) ushr 1; if (segs[mid].virt + segs[mid].len <= from) lo = mid + 1 else hi = mid }
         val byShard = LinkedHashMap<Shard, MutableList<VSeg>>()
         var i = lo
-        while (i < segs.size && segs[i].virt < to) { byShard.getOrPut(segs[i].shard) { ArrayList() } += segs[i]; i++ }
+        var cursor = from
+        while (i < segs.size && segs[i].virt < to) {
+            val seg = segs[i++]
+            // Reused buffers, unlike freshly allocated arrays, can contain earlier response bytes.
+            if (cursor < seg.virt) out.fill(0, (cursor - outBase).toInt(), (seg.virt - outBase).toInt())
+            cursor = seg.virt + seg.len
+            byShard.getOrPut(seg.shard) { ArrayList() } += seg
+        }
+        if (cursor < to) out.fill(0, (cursor - outBase).toInt(), (to - outBase).toInt())
         for ((shard, list) in byShard) {
             val e = state.entries[shard.x to shard.z] ?: throw VmapStaleSnapshotException("Shard (${shard.x},${shard.z}) vanished")
             e.pinned { s ->
                 for (seg in list) {
                     val a = maxOf(from, seg.virt); val b = minOf(to, seg.virt + seg.len)
-                    s.read(seg.phys + (a - seg.virt), (b - a).toInt()).copyInto(out, (a - outBase).toInt())
+                    s.readInto(seg.phys + (a - seg.virt), out, (a - outBase).toInt(), (b - a).toInt())
                 }
             }
         }

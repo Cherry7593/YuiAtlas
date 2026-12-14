@@ -485,14 +485,19 @@ impl Image {
     }
     fn frame(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let bytes = read_at(&mut self.file, e.offset, e.size as usize)?;
+        Self::verify_frame(e, &bytes)?;
+        Ok(bytes)
+    }
+
+    fn verify_frame(e: &Entry, bytes: &[u8]) -> Result<()> {
         ensure!(
-            crc(&bytes) == e.crc,
+            crc(bytes) == e.crc,
             "Frame CRC32 mismatch at ({}, {}) LOD{}",
             e.x,
             e.z,
             e.lod
         );
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -713,6 +718,9 @@ impl Writer {
         );
         let dir = img.directory()?;
         let n = dir.len() / LOD_COUNT;
+        // LODs for one superchunk are usually adjacent. Read each contiguous run
+        // once, but never pull in holes or coalesce large frames into a huge buffer.
+        let mut buf = Vec::new();
         for i in 0..n {
             let sc = (dir[i].x, dir[i].z);
             ensure!(
@@ -723,11 +731,33 @@ impl Writer {
             if replace.contains(&region_of(sc)) {
                 continue;
             }
-            for lod in 0..LOD_COUNT {
-                let e = dir[i + lod * n];
-                let bytes = img.frame(&e)?;
-                let offset = self.append(&bytes)?;
-                self.entries.insert(e.key(), Entry { offset, ..e });
+            let mut lod = 0;
+            while lod < LOD_COUNT {
+                let first = dir[i + lod * n];
+                let mut size = first.size as usize;
+                let mut end = lod + 1;
+                while end < LOD_COUNT {
+                    let next = dir[i + end * n];
+                    if next.offset != first.offset + size as u64
+                        || size + next.size as usize > WRITE_BUFFER
+                    {
+                        break;
+                    }
+                    size += next.size as usize;
+                    end += 1;
+                }
+                buf.resize(size, 0);
+                img.file.seek(SeekFrom::Start(first.offset))?;
+                img.file.read_exact(&mut buf).context("Short VMAP read")?;
+                for j in lod..end {
+                    let e = dir[i + j * n];
+                    let at = (e.offset - first.offset) as usize;
+                    let bytes = &buf[at..at + e.size as usize];
+                    Image::verify_frame(&e, bytes)?;
+                    let offset = self.append(bytes)?;
+                    self.entries.insert(e.key(), Entry { offset, ..e });
+                }
+                lod = end;
             }
         }
         self.generation = h

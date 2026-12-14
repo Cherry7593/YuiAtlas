@@ -1,6 +1,7 @@
 package org.tsl.yuiatlas.plugin
 
 import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
+import org.tsl.yuiatlas.core.vmap.VmapSnapshot
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.CRC32
@@ -163,25 +164,21 @@ internal object MacroTiles {
         "mac\u0000$world\u0000$shardTag\u0000${q.lod}\u0000${q.span}\u0000${q.mx}\u0000${q.mz}"
 
     /** 一条记录的 14 字节头：`u8 localScX, u8 localScZ, u32 compressedSize, u32 uncompressedSize, u32 crc32` */
-    fun recordHeader(r: Record): ByteArray =
-        ByteBuffer.allocate(RECORD_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-            .put(r.localX.toByte()).put(r.localZ.toByte())
-            .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32).array()
+    fun recordHeader(r: Record, buf: ByteBuffer) {
+        buf.put(r.localX.toByte()).put(r.localZ.toByte())
+            .putInt(r.compressedSize).putInt(r.uncompressedSize).putInt(r.crc32)
+    }
 
-    /**
-     * 在内存编码整包（与流式输出逐字节相同的 YMCR v1）。[read] 必须来自同一个已钉住的快照，
-     * 并恰好返回 `compressedSize` 字节，否则抛 [java.io.EOFException]。
-     */
-    fun encode(q: Query, records: List<Record>, read: (Record) -> ByteArray): ByteArray {
+    /** 帧直接读到最终 YMCR 缓冲区，不为每条记录分配头和正文副本。 */
+    fun encode(q: Query, records: List<Record>, snapshot: VmapSnapshot): ByteArray {
         val total = responseSize(records)
         require(total <= Int.MAX_VALUE) { "macro packet too large to buffer" }
-        val buf = ByteBuffer.allocate(total.toInt())
+        val buf = ByteBuffer.allocate(total.toInt()).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(header(q, records.size))
         for (r in records) {
-            buf.put(recordHeader(r))
-            val bytes = read(r)
-            if (bytes.size != r.compressedSize) throw java.io.EOFException("short macro frame read")
-            buf.put(bytes)
+            recordHeader(r, buf)
+            snapshot.readInto(r.offset, buf.array(), buf.position(), r.compressedSize)
+            buf.position(buf.position() + r.compressedSize)
         }
         check(!buf.hasRemaining()) { "macro packet length mismatch" }
         return buf.array()
@@ -192,8 +189,8 @@ internal object MacroTiles {
         HEADER_SIZE + records.sumOf { RECORD_HEADER_SIZE.toLong() + it.compressedSize }
 
     /** 单帧响应头 */
-    fun frameHeader(r: Record): ByteArray =
-        ByteBuffer.allocate(FRAME_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+    fun frameHeader(r: Record, payloadSize: Int = 0): ByteArray =
+        ByteBuffer.allocate(FRAME_HEADER_SIZE + payloadSize).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(r.uncompressedSize).putInt(r.crc32).array()
 
     fun header(q: Query, count: Int): ByteArray {

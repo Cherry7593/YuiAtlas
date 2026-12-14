@@ -56,6 +56,22 @@ class ChunkSnapshotAdapterTest {
     }
 
     @Test
+    fun `uniform light stays recorded and mixed pairs preserve the prefix and nibble order`() {
+        for (value in 0..15) {
+            val light = SnapshotConverter.light(-64) { _, _, _ -> value }
+            assertTrue(light.isConstant)
+            assertEquals(value, light[4095])
+        }
+        for (firstChange in listOf(0, 1, 2047, 4094, 4095)) {
+            val light = SnapshotConverter.light(-64) { x, y, z ->
+                val index = ((y + 64) * 16 + z) * 16 + x
+                if (index == firstChange) 2 else 13
+            }
+            for (i in 0 until 4096) assertEquals(if (i == firstChange) 2 else 13, light[i])
+        }
+    }
+
+    @Test
     fun `result is completed on the conversion pool, never on the region thread`() {
         val adapter = adapter()
         val completedOn = AtomicReference<String>()

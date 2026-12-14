@@ -48,7 +48,11 @@ data class VmapHeader(
 }
 
 data class VmapKey(val lodLevel: Int, val scX: Int, val scZ: Int) : Comparable<VmapKey> {
-    override fun compareTo(other: VmapKey) = compareValuesBy(this, other, VmapKey::lodLevel, VmapKey::scX, VmapKey::scZ)
+    override fun compareTo(other: VmapKey): Int = when {
+        lodLevel != other.lodLevel -> lodLevel.compareTo(other.lodLevel)
+        scX != other.scX -> scX.compareTo(other.scX)
+        else -> scZ.compareTo(other.scZ)
+    }
 }
 data class VmapEntry(val key: VmapKey, val dataOffset: Long, val compressedSize: Int, val uncompressedSize: Int, val crc32: Int, val updatedAtSec: Long) {
     internal fun write(b: ByteBuffer) {

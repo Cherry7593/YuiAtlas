@@ -102,7 +102,7 @@ internal object HttpShards {
             }
             i += k
         }
-        return Coords(xs.copyOf(n), zs.copyOf(n))
+        return if (n == xs.size) Coords(xs, zs) else Coords(xs.copyOf(n), zs.copyOf(n))
     }
 
     fun ycrSize(count: Long): Long = 8 + 8 * count
@@ -143,7 +143,7 @@ internal object HttpShards {
     }
 
     fun writeYcr(out: OutputStream, c: Coords, chunk: Int) {
-        val w = YcrWriter(out, c.size.toLong(), chunk)
+        val w = YcrWriter(out, c.size.toLong(), minOf(chunk.toLong(), ycrSize(c.size.toLong())).toInt())
         for (i in 0 until c.size) w.add(c.x[i], c.z[i])
         w.finish()
     }

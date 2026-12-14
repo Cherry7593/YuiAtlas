@@ -338,9 +338,8 @@ class VanillaResourceBaker(private val resources: ResourceSource) : Closeable {
     private fun solidDirections(quads: List<BakedQuad>): Set<Direction> {
         val s = java.util.EnumSet.noneOf(Direction::class.java)
         for (q in quads) {
-            if (q.layer == RenderLayer.SOLID && q.texture != BakedTexture.MISSING_ID && q.isFullFace &&
-                texture(q.texture).present
-            ) s += q.direction
+            // VanillaFaceBakery already substitutes MISSING_ID for every absent sprite.
+            if (q.layer == RenderLayer.SOLID && q.texture != BakedTexture.MISSING_ID && q.isFullFace) s += q.direction
         }
         return s
     }

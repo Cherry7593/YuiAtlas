@@ -45,8 +45,7 @@ class ChunkSection(
     fun decodeIndices(): ShortArray? {
         val p = blockIndices ?: return null
         if (palette.size <= 1) return null
-        val n = palette.size
-        return ShortArray(BLOCKS) { i -> p[i].let { v -> if (v in 0 until n) v else 0 }.toShort() }
+        return p.decodeSection(palette.size)
     }
 
     fun biome(lx: Int, ly: Int, lz: Int): String? {
@@ -121,11 +120,19 @@ class ChunkData(
 
     /** Biome at a position; y outside stored sections clamps to the nearest section with biomes. */
     fun biome(lx: Int, y: Int, lz: Int): String? {
-        section(y shr 4)?.biome(lx, y and 15, lz)?.let { return it }
-        val withBiomes = sections.filter { it.biomePalette.isNotEmpty() }
-        if (withBiomes.isEmpty()) return null
-        val nearest = withBiomes.minBy { kotlin.math.abs(it.y - (y shr 4)) }
-        val ly = if (nearest.y < (y shr 4)) 15 else 0
+        val sy = y shr 4
+        section(sy)?.biome(lx, y and 15, lz)?.let { return it }
+        var nearest: ChunkSection? = null
+        var distance = Int.MAX_VALUE
+        for (s in sections) {
+            if (s.biomePalette.isEmpty()) continue
+            val d = kotlin.math.abs(s.y - sy)
+            if (d >= distance) break // Sorted by Y; the lower section wins ties.
+            nearest = s
+            distance = d
+        }
+        nearest ?: return null
+        val ly = if (nearest.y < sy) 15 else 0
         return nearest.biome(lx, ly, lz)
     }
 

@@ -93,7 +93,12 @@ class WorldRegionScanner(
         val failed = HashSet<Pair<Int, Int>>()
         val main = reader(file)
         val chunks = HashMap<Pair<Int, Int>, ChunkData>(1200)
-        main.forEachChunk { chunks[it.x to it.z] = it }
+        val sourceStates = HashSet<String>()
+        main.forEachChunk { chunk ->
+            chunks[chunk.x to chunk.z] = chunk
+            // One distinct set per region, not a sequence and distinct set per chunk. Exclude halo palettes.
+            for (section in chunk.sections) sourceStates.addAll(section.palette)
+        }
         for (msg in main.errors) {
             if (isCorrection(msg)) continue
             val local = LOCAL_CHUNK.find(msg)
@@ -102,7 +107,6 @@ class WorldRegionScanner(
             errors += "region ($rx,$rz) $msg"
         }
         val stored = chunks.size
-        val sourceStates = chunks.values.asSequence().flatMap { it.states() }.toSortedSet()
         if (stored > 0) {
             val x0 = rx * 32; val z0 = rz * 32
             val halo = ArrayList<Pair<Int, Int>>(132)
@@ -122,7 +126,7 @@ class WorldRegionScanner(
             }
             if (hasInner(scX, scZ, chunks)) out += extractor.extract(scX, scZ, chunks)
         }
-        return RegionScan(rx, rz, out, stored, errors, sourceStates, failed, withheld)
+        return RegionScan(rx, rz, out, stored, errors, sourceStates.toSortedSet(), failed, withheld)
     }
 
     /**
@@ -152,8 +156,12 @@ class WorldRegionScanner(
             failed += unreadable
             return null
         }
-        return if (hasInner(scX, scZ, chunks)) extractor.extract(scX, scZ, chunks) else null
+        return extractResolved(scX, scZ, chunks)
     }
+
+    /** A batch can share a read-only map: the extractor only looks up its own 6x6 ring. */
+    internal fun extractResolved(scX: Int, scZ: Int, chunks: Map<Pair<Int, Int>, ChunkData>): SuperChunkData? =
+        if (hasInner(scX, scZ, chunks)) extractor.extract(scX, scZ, chunks) else null
 
     /** Convenience full pass (tests / tools): scans region by region and hands each result to [sink]. */
     fun scanAll(sink: (RegionScan) -> Unit) = regions().forEach { (rx, rz) -> sink(scanRegion(rx, rz)) }
@@ -169,30 +177,45 @@ class WorldRegionScanner(
         errors: MutableList<String>,
         failed: MutableSet<Pair<Int, Int>>?,
     ) {
-        for ((region, group) in positions.groupBy { (it.first shr 5) to (it.second shr 5) }) {
-            val file = regionFile(region.first, region.second) ?: continue
-            val reader = reader(file)
-            // One file handle and one location-table read per region file, however many chunks are wanted.
-            val result = try {
-                reader.readSelected(group.map { (it.first and 31) to (it.second and 31) })
-            } catch (e: Exception) {
-                for ((cx, cz) in group) {
-                    errors += "chunk ($cx,$cz): ${e.javaClass.simpleName}: ${e.message}"
-                    failed?.add(cx to cz)
-                }
-                continue
-            }
-            for ((cx, cz) in group) {
-                val slot = (cx and 31) to (cz and 31)
-                val problem = result.headerProblem ?: result.failures[slot]
-                if (problem != null) {
-                    errors += "chunk ($cx,$cz): $problem"
-                    failed?.add(cx to cz)
-                    continue
-                }
-                result.chunks[slot]?.let { into[cx to cz] = it }
-            }
+        for (read in diskReads(positions)) {
+            val result = read()
+            into.putAll(result.chunks)
+            errors += result.failures.values
+            failed?.addAll(result.failures.keys)
         }
+    }
+
+    /** Absolute coordinates, so failures can be attributed to exactly the rings that need that slot. */
+    internal class DiskChunks {
+        val chunks = HashMap<Pair<Int, Int>, ChunkData>()
+        val failures = LinkedHashMap<Pair<Int, Int>, String>()
+    }
+
+    /** One independent task per file. Planning never touches disk; the caller controls concurrency. */
+    internal fun diskReads(positions: Collection<Pair<Int, Int>>): List<() -> DiskChunks> =
+        positions.groupBy { (x, z) -> (x shr 5) to (z shr 5) }.map { (region, group) ->
+            { readGroup(region, group) }
+        }
+
+    /** One file handle and location table for a region's distinct missing slots, including shared halos. */
+    private fun readGroup(region: Pair<Int, Int>, group: List<Pair<Int, Int>>): DiskChunks {
+        val out = DiskChunks()
+        val slots: List<Pair<Int, Int>>
+        val result = try {
+            val file = regionFile(region.first, region.second) ?: return out
+            slots = group.map { (it.first and 31) to (it.second and 31) }
+            reader(file).readSelected(slots)
+        } catch (e: Exception) {
+            for (pos in group) out.failures[pos] = "chunk (${pos.first},${pos.second}): ${e.javaClass.simpleName}: ${e.message}"
+            return out
+        }
+        for ((i, pos) in group.withIndex()) {
+            val slot = slots[i]
+            val problem = result.headerProblem ?: result.failures[slot]
+            if (problem != null) out.failures[pos] = "chunk (${pos.first},${pos.second}): $problem"
+            else result.chunks[slot]?.let { out.chunks[pos] = it }
+        }
+        return out
     }
 
     private fun reader(file: Path) = readerFactory?.invoke(file, readOptions, pool) ?: RegionReader(file, readOptions, pool)

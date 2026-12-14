@@ -24,7 +24,9 @@ object OverviewImage {
     fun render(g: OverviewGrid, level: Int, colors: OverviewColors, states: List<String>, biomes: List<String>): IntArray {
         val n = g.size
         val out = IntArray(n * n)
-        val cache = HashMap<Long, Int>()
+        // Small per-render direct-mapped cache. Always compare the full state/biome pair on collisions.
+        val keys = LongArray(1024) { -1L }
+        val values = IntArray(keys.size)
         val blocksPerPx = (4 shl level).toDouble()
         val exaggeration = 1.0 + level / 2.0
         val k = exaggeration / (2 * blocksPerPx)
@@ -33,10 +35,15 @@ object OverviewImage {
             if (!g.present[i]) continue
             val s = g.states[i]; val b = g.biomes[i]
             val key = (s.toLong() shl 32) or (b.toLong() and 0xffffffffL)
-            val rgb = cache.getOrPut(key) {
+            val slot = (s * 31 + b) and keys.lastIndex
+            if (s < 0) continue
+            if (keys[slot] != key) {
                 val name = states.getOrNull(s)
-                if (name == null) -1 else colors.color(name, biomes.getOrNull(b) ?: "") or (if (colors.isWater(name)) WATER_BIT else 0)
+                values[slot] = if (name == null) -1 else colors.color(name, biomes.getOrNull(b) ?: "") or
+                    (if (colors.isWater(name)) WATER_BIT else 0)
+                keys[slot] = key
             }
+            val rgb = values[slot]
             if (rgb == -1) continue
             val h = g.heights[i]
             fun at(xx: Int, zz: Int): Int {

@@ -119,6 +119,25 @@ class MapPipelineTest {
         assertNotNull(wp.lastFlushAtMs)
     }
 
+    @Test fun `a new mark during capture survives for the next flush without a second render`() {
+        val w = world(listOf(0 to 0))
+        lateinit var p: MapPipeline
+        var captures = 0
+        p = pipeline(w, liveBatch = 1) { _, x, z ->
+            if (x == 0 && z == 0 && ++captures == 1) p.dirty(w.id, 0, 0)
+            CompletableFuture.completedFuture(null)
+        }
+        p.dirty(w.id, 0, 0)
+        p.flushNow()
+        assertEquals(1, captures)
+        assertEquals(1, p.queueSize)
+        assertNotNull(w.store.readSuperChunk(0, 0))
+        p.flushNow()
+        assertEquals(2, captures)
+        assertEquals(0, p.queueSize)
+        assertEquals(1, updates.size, "the second identical render does not publish")
+    }
+
     @Test fun `a shared capture failure or timeout defers every dependent key without stale disk fallback`() {
         val w = world(inner8)
         var attempt = 0
@@ -322,6 +341,29 @@ class MapPipelineTest {
     /** Rewrites region (0,0) with [chunks]; [corrupt] slots get undecodable bytes. */
     private fun rewrite(chunks: List<Pair<Int, Int>>, state: String, corrupt: Pair<Int, Int>) {
         writeRegion(region(), 0, 0, chunks.associateWith { if (it == corrupt) byteArrayOf(1, 2, 3, 4) else chunkNbt(it.first, it.second, state) })
+    }
+
+    @Test fun `shared corrupt fallback retries only dependent rings and a fresh capture supersedes it`() {
+        val w = world(listOf(0 to 0, 4 to 0, 8 to 0))
+        rewrite(listOf(0 to 0, 3 to 0, 4 to 0, 8 to 0), STONE, corrupt = 3 to 0)
+        var fresh = false
+        val p = pipeline(w) { _, x, z ->
+            CompletableFuture.completedFuture(if (fresh && x == 3 && z == 0) chunk(x, z, GOLD) else null)
+        }
+        for (x in 0..2) p.dirty(w.id, x, 0)
+        p.flushNow()
+        assertEquals(2, p.queueSize)
+        assertEquals(2L, p.progress().worlds.single().liveFailures)
+        assertEquals(2L, p.progress().worlds.single().chunkErrors, "one error per dependent ring")
+        assertEquals(listOf(2 to 0), updates.single().second)
+        assertNull(w.store.readSuperChunk(0, 0))
+        assertNull(w.store.readSuperChunk(1, 0))
+
+        fresh = true
+        p.flushNow()
+        assertEquals(0, p.queueSize)
+        assertEquals(setOf(0 to 0, 1 to 0), updates.last().second.toSet())
+        assertTrue(blocks(assertNotNull(w.store.readSuperChunk(0, 0))).any { it.state == GOLD })
     }
 
     @Test fun `live render keeps the previous map when the mca is unreadable and retries next flush`() {

@@ -234,9 +234,21 @@ fn unpack(
     let l = layout(size, palette, min_bits, data.len())?;
     let mask = (1u64 << l.bits) - 1;
     let per = 64 / l.bits as usize;
+    // Non-spanning words have padding above their last complete entry. Reload
+    // once per word instead of dividing and decoding a big-endian long per voxel.
+    let mut words = (0..data.len()).map(move |i| data.get(i));
+    let mut word = 0u64;
+    let mut remaining = 0;
     Some((0..size).map(move |i| {
         let v = if !l.spanning {
-            (data.get(i / per) >> ((i % per) as u32 * l.bits)) & mask
+            if remaining == 0 {
+                word = words.next().expect("validated non-spanning length");
+                remaining = per;
+            }
+            let v = word & mask;
+            word >>= l.bits;
+            remaining -= 1;
+            v
         } else {
             let bit = i * l.bits as usize;
             let (wi, shift) = (bit >> 6, (bit & 63) as u32);
@@ -551,6 +563,34 @@ mod tests {
             ),
         ])]);
         assert_eq!(names(&parse_chunk(&buf).unwrap().unwrap()[&1]), [AIR]);
+    }
+
+    #[test]
+    fn non_spanning_ignores_padding_and_resets_invalid_indices() {
+        let values: Vec<_> = (0..BLOCKS).map(|i| (i % 32) as u32).collect();
+        let mut words = pack(&values, 5);
+        for word in &mut words {
+            *word |= -1i64 << 60; // Four unused high bits per 12 entries.
+        }
+        let buf = modern(vec![section(vec![
+            ("Y", T::Int(0)),
+            (
+                "block_states",
+                T::comp(vec![
+                    (
+                        "palette",
+                        T::List(STRING, (0..17).map(|i| T::str(&format!("b{i}"))).collect()),
+                    ),
+                    ("data", T::Longs(words)),
+                ]),
+            ),
+        ])]);
+        let chunk = parse_chunk(&buf).unwrap().unwrap();
+        let expected: Vec<_> = values
+            .into_iter()
+            .map(|v| if v < 17 { v as u16 } else { 0 })
+            .collect();
+        assert_eq!(chunk[&0].indices, expected);
     }
 
     #[test]

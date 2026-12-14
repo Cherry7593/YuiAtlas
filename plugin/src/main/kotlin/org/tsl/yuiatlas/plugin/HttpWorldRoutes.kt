@@ -6,7 +6,11 @@ import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
 import org.tsl.yuiatlas.core.vmap.VmapCompatTooLargeException
 import org.tsl.yuiatlas.core.vmap.VmapSnapshot
 import org.tsl.yuiatlas.core.vmap.VmapStaleSnapshotException
+import org.tsl.yuiatlas.core.vmap.WorldMapStore
 import org.tsl.yuiatlas.core.vmap.WorldView
+import org.tsl.yuiatlas.core.vmap.compatMetadata
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.io.EOFException
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets.UTF_8
@@ -19,7 +23,7 @@ import java.util.zip.GZIPOutputStream
 /**
  * 地图存储两种：旧单文件 `VmapStore` 走原路径；`ShardedVmapStore` 额外提供 `/shards` 清单、`/palette` 与
  * `/coords?sx=&sz=` 单分片坐标，`/frame`、`/macro` 只读所在分片、世界级 `/coords` 按分片聚合，
- * 从不锁整个世界、从不把不同代的分片拼进同一响应（见 [withShard]、[serveAggregateCoords]）。
+ * 从不锁整个世界、从不把不同代的分片拼进同一响应（见 [servePacket]、[serveAggregateCoords]）。
  */
 internal class HttpWorldRoutes(
     private val api: AtlasApi,
@@ -28,6 +32,8 @@ internal class HttpWorldRoutes(
 ) : AutoCloseable {
     /** 列式目录、LOD0 坐标、gzip 副本与小聚合的缓存：估算堆占用 ≤ [CACHE_BUDGET] 且条目数 ≤ [CACHE_ENTRIES] */
     private val derived = HttpCache(CACHE_BUDGET, CACHE_ENTRIES)
+    private class OverviewVersion(val etag: String, val empty: Boolean)
+    private val overviewVersions = HttpCache(1L shl 20, 2048)
 
     /** 每个服务器同时至多一个大聚合在构建/发送；拿不到立即 503（公开路由，防读放大） */
     val largeAggregateGate = Semaphore(1)
@@ -54,6 +60,8 @@ internal class HttpWorldRoutes(
      * 以快照（分片）ETag 钉版本，同槽同 ETag 单飞构建。与 [derived] 分开，大量小包不会挤掉目录与坐标。
      */
     private val macroCache = HttpCache(MACRO_CACHE_BUDGET, MACRO_CACHE_ENTRIES)
+    // Isolate small, frequently revisited frames from macro packets and expensive directories.
+    private val frameCache = HttpCache(3L shl 20, 1024)
 
     /** 小包上限（含 YMCR 头）；更大的包按请求从快照流式输出、不缓存（测试可调） */
     @Volatile var macroMemoryBytes: Long = MacroTiles.SMALL_RESPONSE
@@ -80,6 +88,8 @@ internal class HttpWorldRoutes(
     override fun close() {
         derived.clear()
         macroCache.clear()
+        frameCache.clear()
+        overviewVersions.clear()
     }
 
     fun serve(ex: HttpExchange, world: String, rest: List<String>) {
@@ -196,28 +206,6 @@ internal class HttpWorldRoutes(
         return pick(etag)
     }
 
-    /**
-     * 钉住分片 `(sx, sz)`：取当前世界视图；视图里没有该分片 → `action(view, null)`；否则在分片快照回调内核对
-     * 快照 ETag 等于视图记录的分片 ETag 才执行 [action]，保证世界 ETag 与帧字节同代。两步之间分片换代则重试，
-     * 超过 [SHARD_ATTEMPTS] 次回 503。全程不锁整个世界。
-     */
-    private fun withShard(ex: HttpExchange, store: ShardedVmapStore, sx: Int, sz: Int, action: (WorldView, VmapSnapshot?) -> Unit) {
-        repeat(SHARD_ATTEMPTS) {
-            val view = store.view()
-            val meta = view.shards[sx to sz] ?: return action(view, null)
-            val served = store.shardSnapshot(sx, sz) { s ->
-                if (s.etag != meta.etag) {
-                    false
-                } else {
-                    action(view, s)
-                    true
-                }
-            }
-            if (served == true) return
-        }
-        ex.unavailable(1)
-    }
-
     /** LOD0..4 列式目录（/macro 与 /frame 共用），按槽单飞构建、以快照 ETag 钉版本，计入缓存预算 */
     private fun frameIndex(s: VmapSnapshot, slot: String): MacroTiles.Index {
         val h = s.header
@@ -231,13 +219,15 @@ internal class HttpWorldRoutes(
     }
 
     /** 从快照按块原样复制 `[offset, offset+size)` 到 [out] */
-    private fun copySnapshot(s: VmapSnapshot, offset: Long, size: Long, out: OutputStream) {
+    private fun copySnapshot(
+        s: VmapSnapshot, offset: Long, size: Long, out: OutputStream,
+        bytes: ByteArray = ByteArray(minOf(size, limits.chunkSize.toLong()).toInt()),
+    ) {
         var at = 0L
         while (at < size) {
-            val n = minOf(size - at, limits.chunkSize.toLong()).toInt()
-            val bytes = s.read(offset + at, n)
-            if (bytes.size != n) throw EOFException("short snapshot read")
-            out.write(bytes)
+            val n = minOf(size - at, bytes.size.toLong()).toInt()
+            s.readInto(offset + at, bytes, 0, n)
+            out.write(bytes, 0, n)
             at += n
         }
     }
@@ -247,7 +237,7 @@ internal class HttpWorldRoutes(
     /** VMAP：按原字节 Range 读取，显式 Content-Encoding: identity；非法/多段 Range 一律 416；If-Match 不符回 412 */
     private fun sendVmap(ex: HttpExchange, s: VmapSnapshot) {
         ex.ranged(s.length, s.etag, OCTET, CACHE_VMAP, strictRange = true, contentEncoding = "identity") { head, start, count ->
-            ex.stream(head, start, count, s::read)
+            ex.stream(head, start, count, s::readInto)
         }
     }
 
@@ -257,7 +247,7 @@ internal class HttpWorldRoutes(
         val h = s.header
         val size = VMAP_ENTRY_SIZE.toLong() * h.indexCount
         if (size == 0L || !ex.acceptsGzip()) {
-            return ex.stream(v.head(200).set("Content-Type", OCTET), h.indexOffset, size, s::read)
+            return ex.stream(v.head(200).set("Content-Type", OCTET), h.indexOffset, size, s::readInto)
         }
         val key = "igz\u0000$slot"
         val body = derived.getOrBuild(key, s.etag, ::bytesWeight) {
@@ -272,19 +262,18 @@ internal class HttpWorldRoutes(
      * 单个快照（旧单文件世界或一个分片）的 YCR1：只读目录 LOD0 前缀，坐标按槽缓存；
      * identity 流式编码，gzip 按槽缓存。[shard] 非空时校验坐标都在该分片内。
      */
-    private fun sendCoords(ex: HttpExchange, s: VmapSnapshot, slot: String, shard: Pair<Int, Int>?) {
-        val v = validate(ex, listOf(s.etag), CACHE_REVALIDATE, identity = false) ?: return
+    private fun sendCoords(ex: HttpExchange, slot: String, tag: String, v: Validator, load: () -> HttpShards.Coords) {
         val key = "crd\u0000$slot"
-        val coords = derived.getOrBuild(key, s.etag, { c: HttpShards.Coords -> c.weight }) {
-            coldBuild(key) { HttpShards.readLod0(s, shard, limits.chunkSize) }
-        }
+        fun coords() = derived.getOrBuild(key, tag, { c: HttpShards.Coords -> c.weight }) { coldBuild(key, load) }
         val head = v.head(200).set("Content-Type", OCTET)
         if (ex.acceptsGzip()) {
-            val body = derived.getOrBuild("cgz\u0000$slot", s.etag, ::bytesWeight) {
-                HttpShards.encode(gzip = true, limits.chunkSize) { HttpShards.writeYcr(it, coords, limits.chunkSize) }
+            val body = derived.getOrBuild("cgz\u0000$slot", tag, ::bytesWeight) {
+                val c = coords()
+                HttpShards.encode(gzip = true, limits.chunkSize) { HttpShards.writeYcr(it, c, limits.chunkSize) }
             }
             return ex.send(head.set("Content-Encoding", "gzip"), body)
         }
+        val coords = coords()
         ex.commit(head, HttpShards.ycrSize(coords.size.toLong()))
         if (!ex.isHead) HttpShards.writeYcr(ex.conn.output, coords, limits.chunkSize)
         ex.conn.output.flush()
@@ -294,10 +283,19 @@ internal class HttpWorldRoutes(
      * 单帧：正文 = `u32 uncompressedSize, u32 crc32`（小端）+ 原 Zstd 帧字节。
      * 快照中无此帧（含分片不存在，[s] 为 null）→ 204（带 ETag，无实体）。
      */
-    private fun sendFrame(ex: HttpExchange, s: VmapSnapshot?, slot: String, tags: List<String>, q: MacroTiles.FrameQuery) {
-        val v = validate(ex, tags, CACHE_VMAP, identity = true) ?: return
+    private fun sendFrame(ex: HttpExchange, s: VmapSnapshot?, slot: String, cacheSlot: String, v: Validator, q: MacroTiles.FrameQuery) {
         val r = s?.let { frameIndex(it, slot).find(q.lod, q.x, q.z) } ?: return ex.send(v.head(204), null)
-        ex.commit(v.head(200).set("Content-Type", OCTET), MacroTiles.FRAME_HEADER_SIZE + r.compressedSize.toLong())
+        val head = v.head(200).set("Content-Type", OCTET)
+        val total = MacroTiles.FRAME_HEADER_SIZE + r.compressedSize.toLong()
+        if (!ex.isHead && total <= MacroTiles.SMALL_RESPONSE) {
+            val body = frameCache.getOrBuild(cacheSlot, s.etag, ::bytesWeight) {
+                val bytes = MacroTiles.frameHeader(r, r.compressedSize)
+                s.readInto(r.offset, bytes, MacroTiles.FRAME_HEADER_SIZE, r.compressedSize)
+                bytes
+            }
+            return ex.send(head, body)
+        }
+        ex.commit(head, total)
         if (!ex.isHead) {
             ex.conn.output.write(MacroTiles.frameHeader(r))
             copySnapshot(s, r.offset, r.compressedSize.toLong(), ex.conn.output)
@@ -311,11 +309,9 @@ internal class HttpWorldRoutes(
      * 在同一已钉住快照内编码整包并按 [cacheSlot] + 快照 ETag 单飞缓存；更大的包仍按块流式输出。
      * 缓存以快照 ETag 钉代，换代/compact 后旧字节绝不会与新一代混用。
      */
-    private fun sendMacro(ex: HttpExchange, s: VmapSnapshot?, slot: String, cacheSlot: String, tags: List<String>, q: MacroTiles.Query) {
-        val v = validate(ex, tags, CACHE_VMAP, identity = true) ?: return
+    private fun sendMacro(ex: HttpExchange, s: VmapSnapshot?, slot: String, cacheSlot: String, v: Validator, q: MacroTiles.Query) {
         val head = v.head(200).set("Content-Type", OCTET)
         if (s == null) return ex.send(head, MacroTiles.header(q, 0))
-        macroCache.get<ByteArray>(cacheSlot, s.etag)?.let { return ex.send(head, it) }
         val records = frameIndex(s, slot).records(q)
         val total = MacroTiles.responseSize(records)
         if (total > MacroTiles.MAX_RESPONSE) return ex.sendError(413, v.head(413))
@@ -326,7 +322,7 @@ internal class HttpWorldRoutes(
             }
             val body = macroCache.getOrBuild(cacheSlot, s.etag, ::bytesWeight) {
                 beforeMacroBuild?.invoke(cacheSlot)
-                MacroTiles.encode(q, records) { r -> s.read(r.offset, r.compressedSize) }
+                MacroTiles.encode(q, records, s)
             }
             return ex.send(head, body)
         }
@@ -334,9 +330,12 @@ internal class HttpWorldRoutes(
         val out = ex.conn.output
         if (!ex.isHead) {
             out.write(MacroTiles.header(q, records.size))
+            val header = ByteBuffer.allocate(MacroTiles.RECORD_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+            val bytes = ByteArray(minOf(limits.chunkSize, records.maxOfOrNull { it.compressedSize } ?: 0))
             for (r in records) {
-                out.write(MacroTiles.recordHeader(r))
-                copySnapshot(s, r.offset, r.compressedSize.toLong(), out)
+                MacroTiles.recordHeader(r, header.clear())
+                out.write(header.array())
+                copySnapshot(s, r.offset, r.compressedSize.toLong(), out, bytes)
             }
         }
         out.flush()
@@ -349,10 +348,29 @@ internal class HttpWorldRoutes(
      * 超出上限 → 413（`Link` 指向 `/shards`）；读取中分片换代 → 响应头未发出则 412（带当前世界 ETag），
      * 已发出则断开连接，绝不拼接两代字节。
      */
-    private fun withSnapshot(ex: HttpExchange, world: String, action: (VmapSnapshot) -> Unit) {
+    private fun withSnapshot(ex: HttpExchange, world: String, index: Boolean) {
         val store = api.map(world) ?: return ex.sendError(404)
         try {
-            store.snapshot(action)
+            if (store is ShardedVmapStore && (ex.isHead || ex.req.header("if-none-match") != null || ex.req.header("if-match") != null)) {
+                val meta = store.compatMetadata()
+                if (index) {
+                    val v = validate(ex, listOf(meta.etag), CACHE_REVALIDATE, identity = false) ?: return
+                    if (ex.isHead && (meta.indexSize == 0L || !ex.acceptsGzip())) {
+                        ex.commit(v.head(200).set("Content-Type", OCTET), meta.indexSize)
+                        return ex.conn.output.flush()
+                    }
+                } else {
+                    ex.ranged(meta.length, meta.etag, OCTET, CACHE_VMAP, strictRange = true, contentEncoding = "identity") { head, _, count ->
+                        if (ex.isHead) {
+                            ex.commit(head, count)
+                            ex.conn.output.flush()
+                        }
+                    }
+                    if (ex.committed) return
+                }
+            }
+            // A body needs a pinned snapshot. Recheck all preconditions: publication may have raced preflight.
+            store.snapshot { s -> if (index) sendIndex(ex, s, world) else sendVmap(ex, s) }
         } catch (e: VmapStaleSnapshotException) {
             if (store !is ShardedVmapStore) throw e
             if (ex.committed) throw EOFException("shard changed mid-response")
@@ -363,11 +381,11 @@ internal class HttpWorldRoutes(
         }
     }
 
-    private fun serveMap(ex: HttpExchange, world: String) = withSnapshot(ex, world) { s -> sendVmap(ex, s) }
+    private fun serveMap(ex: HttpExchange, world: String) = withSnapshot(ex, world, index = false)
 
     private fun serveIndex(ex: HttpExchange, world: String) {
         ex.vary += "Accept-Encoding"
-        withSnapshot(ex, world) { s -> sendIndex(ex, s, world) }
+        withSnapshot(ex, world, index = true)
     }
 
     /**
@@ -383,12 +401,32 @@ internal class HttpWorldRoutes(
             val sz = query["sz"]?.let(HttpShards::parseShard)
             if (sx == null || sz == null) return ex.sendError(400)
             if (store !is ShardedVmapStore) return ex.sendError(404)
-            store.shardSnapshot(sx, sz) { s -> sendCoords(ex, s, HttpShards.shardSlot(world, sx, sz), sx to sz) }
-                ?: missingShard(ex)
-            return
+            val shard = sx to sz
+            val slot = HttpShards.shardSlot(world, sx, sz)
+            repeat(SHARD_ATTEMPTS) {
+                val meta = store.view().shards[shard] ?: return missingShard(ex)
+                val v = validate(ex, listOf(meta.etag), CACHE_REVALIDATE, identity = false) ?: return
+                if (ex.isHead && !ex.acceptsGzip()) {
+                    ex.commit(v.head(200).set("Content-Type", OCTET), HttpShards.ycrSize(meta.count.toLong()))
+                    return ex.conn.output.flush()
+                }
+                try {
+                    return sendCoords(ex, slot, meta.etag, v) {
+                        store.shardSnapshot(sx, sz) { s ->
+                            if (s.etag == meta.etag) HttpShards.readLod0(s, shard, limits.chunkSize) else null
+                        } ?: throw StaleShard()
+                    }
+                } catch (_: StaleShard) {
+                    // Retry validation against a fresh publish, never label newer coordinates with the old tag.
+                }
+            }
+            return ex.unavailable(1)
         }
         if (store is ShardedVmapStore) return serveAggregateCoords(ex, world, store)
-        store.snapshot { s -> sendCoords(ex, s, world, null) }
+        store.snapshot { s ->
+            val v = validate(ex, listOf(s.etag), CACHE_REVALIDATE, identity = false) ?: return@snapshot
+            sendCoords(ex, world, s.etag, v) { HttpShards.readLod0(s, null, limits.chunkSize) }
+        }
     }
 
     /** 分片不存在：任何 `If-Match`（含 `*`）或 `if-match=v` → 412；否则 204、`no-cache`、无 ETag */
@@ -404,39 +442,58 @@ internal class HttpWorldRoutes(
     private fun serveFrame(ex: HttpExchange, world: String) {
         val store = api.map(world) ?: return ex.sendError(404)
         val q = MacroTiles.parseFrame(ex.req.query) ?: return ex.sendError(400)
-        if (store is ShardedVmapStore) {
-            return serveInShard(ex, world, store, HttpShards.shardOf(q.x), HttpShards.shardOf(q.z)) { s, slot, tags ->
-                sendFrame(ex, s, slot, tags, q)
-            }
+        val cacheSlot = "frame\u0000$world\u0000${q.lod},${q.x},${q.z}"
+        servePacket(ex, world, store, HttpShards.shardOf(q.x), HttpShards.shardOf(q.z), frameCache, cacheSlot) { s, slot, v ->
+            sendFrame(ex, s, slot, cacheSlot, v, q)
         }
-        store.snapshot { s -> sendFrame(ex, s, world, listOf(s.etag), q) }
     }
 
     /** 大块聚合（YMCR v1，见 [MacroTiles]）；span 整除分片边长，分片世界一个大块恰落在一个分片内 */
     private fun serveMacro(ex: HttpExchange, world: String) {
         val store = api.map(world) ?: return ex.sendError(404)
         val q = MacroTiles.parse(ex.req.query) ?: return ex.sendError(400)
-        if (store is ShardedVmapStore) {
-            val sx = HttpShards.shardOf(q.minScX)
-            val sz = HttpShards.shardOf(q.minScZ)
-            val cacheSlot = MacroTiles.cacheSlot(world, "$sx,$sz", q)
-            return serveInShard(ex, world, store, sx, sz) { s, slot, tags ->
-                sendMacro(ex, s, slot, cacheSlot, tags, q)
-            }
+        val sx = HttpShards.shardOf(q.minScX)
+        val sz = HttpShards.shardOf(q.minScZ)
+        val cacheSlot = MacroTiles.cacheSlot(world, if (store is ShardedVmapStore) "$sx,$sz" else "-", q)
+        servePacket(ex, world, store, sx, sz, macroCache, cacheSlot) { s, slot, v ->
+            sendMacro(ex, s, slot, cacheSlot, v, q)
         }
-        val cacheSlot = MacroTiles.cacheSlot(world, "-", q)
-        store.snapshot { s -> sendMacro(ex, s, world, cacheSlot, listOf(s.etag), q) }
     }
 
     /**
-     * 分片世界的 `/frame`、`/macro`：只读所在分片（已核对与世界视图同代）。可接受的强 ETag 依次为分片 ETag、世界 ETag，
-     * 客户端钉哪个就回应哪个（见 [validate]）；分片不存在时只有世界 ETag。
+     * 条件请求和小包命中只需已发布的不可变视图，不开文件。即便客户端钉世界版本，
+     * 缓存仍按分片版本复用。仅冷读钉住文件，对不上视图则在提交响应头前重新校验。
      */
-    private fun serveInShard(
-        ex: HttpExchange, world: String, store: ShardedVmapStore, sx: Int, sz: Int,
-        action: (VmapSnapshot?, String, List<String>) -> Unit,
-    ) = withShard(ex, store, sx, sz) { view, s ->
-        action(s, HttpShards.shardSlot(world, sx, sz), listOfNotNull(s?.etag, view.etag))
+    private fun servePacket(
+        ex: HttpExchange, world: String, store: WorldMapStore, sx: Int, sz: Int, cache: HttpCache, cacheSlot: String,
+        send: (VmapSnapshot?, String, Validator) -> Unit,
+    ) {
+        fun onMiss(tags: List<String>): Validator? {
+            val v = validate(ex, tags, CACHE_VMAP, identity = true) ?: return null
+            val body = cache.get<ByteArray>(cacheSlot, tags.first()) ?: return v
+            ex.send(v.head(200).set("Content-Type", OCTET), body)
+            return null
+        }
+        if (store !is ShardedVmapStore) {
+            return store.snapshot { s ->
+                val v = onMiss(listOf(s.etag)) ?: return@snapshot
+                send(s, world, v)
+            }
+        }
+        val slot = HttpShards.shardSlot(world, sx, sz)
+        repeat(SHARD_ATTEMPTS) {
+            val view = store.view()
+            val meta = view.shards[sx to sz]
+            val v = onMiss(listOfNotNull(meta?.etag, view.etag)) ?: return
+            if (meta == null) return send(null, slot, v)
+            val served = store.shardSnapshot(sx, sz) { s ->
+                if (s.etag != meta.etag) return@shardSnapshot false
+                send(s, slot, v)
+                true
+            }
+            if (served == true) return
+        }
+        ex.unavailable(1)
     }
 
     /**
@@ -453,7 +510,7 @@ internal class HttpWorldRoutes(
             val v = validate(ex, listOf(view.etag), CACHE_REVALIDATE, identity = false) ?: return
             val head = v.head(200).set("Content-Type", OCTET)
             if (gzip) head.set("Content-Encoding", "gzip")
-            val length = HttpShards.ycrSize(view.shards.values.sumOf { it.count.toLong() })
+            val length = HttpShards.ycrSize(view.totalSuperChunks.toLong())
             try {
                 if (length <= aggregateMemoryBytes) {
                     val body = derived.getOrBuild("agg\u0000$world\u0000$gzip", view.etag, ::bytesWeight) {
@@ -524,9 +581,12 @@ internal class HttpWorldRoutes(
         val gzip = ex.acceptsGzip()
         val head = v.head(200).set("Content-Type", JSON)
         if (gzip) head.set("Content-Encoding", "gzip")
-        val body = derived.getOrBuild("manifest\u0000$world\u0000$gzip", view.etag, ::bytesWeight) {
-            HttpShards.encode(gzip, limits.chunkSize) { it.write(HttpShards.manifest(view).toByteArray(UTF_8)) }
+        fun plain() = derived.getOrBuild("manifest\u0000$world", view.etag, ::bytesWeight) {
+            HttpShards.manifest(view).toByteArray(UTF_8)
         }
+        val body = if (gzip) derived.getOrBuild("manifest-gz\u0000$world", view.etag, ::bytesWeight) {
+            HttpEncoding.gzip(plain())
+        } else plain()
         ex.send(head, body)
     }
 
@@ -559,10 +619,14 @@ internal class HttpWorldRoutes(
             val baked = api.baked()
             val colors = baked.overview ?: return ex.unavailable(2)
             val view = store.view()
-            val members = OverviewTiles.members(view, tile)
-            val etag = OverviewTiles.etag(baked.hash, tile, members)
+            // A warm level-7 tile (including 304) need not walk and hash up to 4096 shards again.
+            val version = overviewVersions.getOrBuild("$world\u0000$tile", "${view.etag}:${baked.hash}", { 512L }) {
+                val members = OverviewTiles.members(view, tile)
+                OverviewVersion(OverviewTiles.etag(baked.hash, tile, members), members.isEmpty())
+            }
+            val etag = version.etag
             val v = validate(ex, listOf(etag), CACHE_REVALIDATE, identity = false) ?: return
-            if (members.isEmpty()) return ex.send(v.head(204), null)
+            if (version.empty) return ex.send(v.head(204), null)
             val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
             if (left <= 0) return ex.unavailable(1)
             when (val r = service.image(world, store, view, tile, etag, OverviewService.Colors(baked.hash, colors), left)) {

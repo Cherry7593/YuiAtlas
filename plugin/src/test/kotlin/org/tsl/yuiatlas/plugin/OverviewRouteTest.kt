@@ -182,6 +182,28 @@ class OverviewRouteTest {
         assertTrue(threads.isNotEmpty() && threads.all { it.startsWith("YuiAtlas-overview-") }, "$threads")
     }
 
+    @Test fun `concurrent quadrant and parent requests share one directory per shard version`() {
+        val st = store()
+        st.put(sc(0, 0, 64))
+        val (server, probe, service) = serve(st, OverviewService(null, threads = 2))
+        server.worlds.overviewWaitMillis = 15_000
+        val paths = listOf(path(0, 0, 0), path(0, 1, 0), path(1, 0, 0), path(0, 0, 0))
+        val start = CountDownLatch(1)
+        Executors.newFixedThreadPool(paths.size).use { pool ->
+            val requests = paths.map { url ->
+                pool.submit<Int> { start.await(); probe.exchange("GET", url).statusCode() }
+            }
+            start.countDown()
+            for (request in requests) assertEquals(200, request.get(20, TimeUnit.SECONDS))
+        }
+        assertEquals(1L, service.directoryReads.get())
+        assertEquals(5L, service.rasterBuildCount.get()) // four quadrants and their parent
+        st.put(sc(0, 0, 85))
+        assertEquals(200, probe.exchange("GET", paths.first()).statusCode())
+        assertEquals(2L, service.directoryReads.get())
+        assertEquals(6L, service.rasterBuildCount.get())
+    }
+
     @Test fun `a reload reuses the disk cache without rebuilding rasters`() {
         val first = store("w1")
         first.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64)), 1)

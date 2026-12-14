@@ -176,6 +176,14 @@ class NbtReader(
         pos += 2
         need(len)
         val stop = pos + len
+        // Tag names, resource ids and most properties are plain ASCII, also valid modified UTF-8.
+        var asciiEnd = pos
+        while (asciiEnd < stop && buf[asciiEnd] >= 0) asciiEnd++
+        if (asciiEnd == stop) {
+            val value = String(buf, pos, len, Charsets.ISO_8859_1)
+            pos = stop
+            return value
+        }
         val sb = StringBuilder(len)
         var i = pos
         while (i < stop) {

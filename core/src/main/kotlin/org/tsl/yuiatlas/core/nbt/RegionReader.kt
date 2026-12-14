@@ -67,11 +67,12 @@ class RegionReader(
         errorList.clear()
         openRegion().use { ch ->
             val header = readHeader(ch) ?: return
+            val scratch = InflateBuffer()
             for (i in 0 until 1024) {
                 val lx = i and 31
                 val lz = i shr 5
                 val chunk = try {
-                    readEntry(ch, header, lx, lz)?.let { toChunk(it, lx, lz) }
+                    readEntry(ch, header, lx, lz, scratch)?.let { toChunk(it, lx, lz) }
                 } catch (e: IOException) {
                     errorList += "chunk ($lx,$lz): ${e.message}"; null
                 } catch (e: NbtException) {
@@ -119,10 +120,11 @@ class RegionReader(
         if (slots.isEmpty()) return SelectedRead(chunks, failures, null)
         openRegion().use { ch ->
             val header = readHeader(ch) ?: return SelectedRead(chunks, failures, errorList.firstOrNull())
+            val scratch = InflateBuffer()
             for (slot in LinkedHashSet(slots)) {
                 val (lx, lz) = slot
                 try {
-                    readEntry(ch, header, lx, lz)?.let { toChunk(it, lx, lz) }?.let { chunks[slot] = it }
+                    readEntry(ch, header, lx, lz, scratch)?.let { toChunk(it, lx, lz) }?.let { chunks[slot] = it }
                 } catch (e: Exception) {
                     val msg = "${e.javaClass.simpleName}: ${e.message}"
                     failures[slot] = msg
@@ -179,7 +181,9 @@ class RegionReader(
         return IntArray(1024) { buf.getInt() }
     }
 
-    private fun readEntry(ch: FileChannel, header: IntArray, lx: Int, lz: Int): NbtCompound? {
+    private fun readEntry(
+        ch: FileChannel, header: IntArray, lx: Int, lz: Int, scratch: InflateBuffer = InflateBuffer(),
+    ): NbtCompound? {
         val loc = header[lx + lz * 32]
         if (loc == 0) return null
         val sectorOffset = loc ushr 8
@@ -216,14 +220,13 @@ class RegionReader(
             readFully(ch, data, base + 5)
             data.array()
         }
-        val raw = decompress(codec, payload)
-        return NbtReader(raw, limits = options.nbtLimits).readRootCompound()
+        return decompress(codec, payload, scratch).readRootCompound()
     }
 
-    private fun decompress(codec: Int, payload: ByteArray): ByteArray {
+    private fun decompress(codec: Int, payload: ByteArray, scratch: InflateBuffer): NbtReader {
         if (codec == NONE) {
             if (payload.size > options.maxDecompressedBytes) throw RegionFormatException("chunk too large")
-            return payload
+            return NbtReader(payload, limits = options.nbtLimits)
         }
         val input: InputStream = try {
             when (codec) {
@@ -237,7 +240,7 @@ class RegionReader(
             throw e as? RegionFormatException ?: RegionFormatException("bad compressed stream: ${e.message}", e)
         }
         return try {
-            input.use { readBounded(it, options.maxDecompressedBytes) }
+            input.use { scratch.readBounded(it, options) }
         } catch (e: RegionFormatException) {
             throw e
         } catch (e: IOException) {
@@ -247,18 +250,32 @@ class RegionReader(
         }
     }
 
-    private fun readBounded(input: InputStream, limit: Int): ByteArray {
-        val out = java.io.ByteArrayOutputStream(16 * 1024)
-        val buf = ByteArray(16 * 1024)
-        var total = 0L
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            total += n
-            if (total > limit) throw RegionFormatException("decompressed chunk exceeds $limit bytes")
-            out.write(buf, 0, n)
+    // Local to one read operation. NbtReader copies tag arrays, so the next slot can reuse the bytes.
+    private class InflateBuffer {
+        private var bytes = ByteArray(0)
+
+        fun readBounded(input: InputStream, options: RegionReadOptions): NbtReader {
+            val limit = options.maxDecompressedBytes
+            var data = bytes
+            var size = 0
+            while (true) {
+                if (size == data.size) {
+                    // Probe for EOF before growing, including when the payload exactly fills the limit.
+                    val next = input.read()
+                    if (next < 0) break
+                    if (size >= limit) throw RegionFormatException("decompressed chunk exceeds $limit bytes")
+                    val capacity = minOf(limit.toLong(), maxOf(16 * 1024L, size * 2L)).toInt()
+                    data = data.copyOf(capacity)
+                    if (capacity <= 256 * 1024) bytes = data
+                    data[size++] = next.toByte()
+                    continue
+                }
+                val n = input.read(data, size, data.size - size)
+                if (n < 0) break
+                size += n
+            }
+            return NbtReader(data, length = size, limits = options.nbtLimits)
         }
-        return out.toByteArray()
     }
 
     private fun readFully(ch: FileChannel, buf: ByteBuffer, position: Long) {

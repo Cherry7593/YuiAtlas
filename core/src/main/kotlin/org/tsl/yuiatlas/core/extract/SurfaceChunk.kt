@@ -22,6 +22,7 @@ internal class SurfaceChunk(
         val flags = IntArray(palette.size) { classify(palette[it]) }
         val indices: ShortArray? = section?.decodeIndices()
         val allAir = indices == null && flags[0] and AIR != 0
+        val allOpaque = flags.all { it and OPAQUE != 0 }
         fun index(i: Int) = indices?.get(i)?.toInt() ?: 0
     }
 
@@ -31,6 +32,23 @@ internal class SurfaceChunk(
     }
 
     fun sectionAllAir(sy: Int): Boolean = decoded(sy).allAir
+
+    /** First non-solid Y at or below top; the common solid rock section costs one lookup. */
+    fun belowOpaqueRun(lx: Int, top: Int, lz: Int): Int {
+        var y = top
+        while (y >= minY) {
+            val section = decoded(y shr 4)
+            val bottom = y and -16
+            if (!section.allOpaque) {
+                while (y >= bottom) {
+                    if (section.flags[section.index(ChunkSection.blockIndex(lx, y and 15, lz))] and OPAQUE == 0) return y
+                    y--
+                }
+            }
+            y = bottom - 1
+        }
+        return y
+    }
 
     /** `OPAQUE` below the chunk's lowest block section (world floor), `AIR` above / without data. */
     fun flags(lx: Int, y: Int, lz: Int): Int {

@@ -187,6 +187,58 @@ class HttpLifecycleDrainTest {
     }
 
     @Test
+    fun `broadcast serializes once for all peers and skips empty audiences`() {
+        val s = server(SlowApi(CountDownLatch(0), null), graceMillis = 500)
+        var calls = 0
+        fun push() = s.broadcastJson { """{"type":"players","seq":${++calls}}""" }
+        push()
+        assertEquals(0, calls)
+        val sockets = List(3) { openWebSocket(s.localPort) }
+        try {
+            for (ws in sockets) readServerFrame(ws.getInputStream()) // initial snapshot
+            push()
+            for (ws in sockets) {
+                val (op, payload) = readServerFrame(ws.getInputStream())
+                assertEquals(WebSocketCodec.OP_TEXT, op)
+                assertEquals("""{"type":"players","seq":1}""", String(payload, UTF_8))
+            }
+            assertEquals(1, calls)
+        } finally {
+            sockets.forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun `backpressure drops only the session whose initial snapshot is stuck`() {
+        val entered = CountDownLatch(1)
+        val api = object : AtlasApi by SlowApi(releaseAll, null) {
+            override fun snapshot(): String {
+                if (entered.count > 0) {
+                    entered.countDown()
+                    releaseAll.await(15, TimeUnit.SECONDS)
+                }
+                return "{}"
+            }
+        }
+        val s = AtlasHttpServer("127.0.0.1", 0, emptyList(), "", null, api, limits = HttpLimits(wsMaxQueuedFrames = 1))
+        servers += s
+        s.start()
+        openWebSocket(s.localPort).use { slow ->
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            openWebSocket(s.localPort).use { fast ->
+                readServerFrame(fast.getInputStream())
+                for (i in 1..3) {
+                    s.broadcast("update$i")
+                    assertEquals("update$i", String(readServerFrame(fast.getInputStream()).second, UTF_8))
+                }
+                assertConnectionClosed(slow.getInputStream())
+                releaseAll.countDown()
+                awaitValue("sessions", 1) { s.wsCount }
+            }
+        }
+    }
+
+    @Test
     fun `forced shutdown releases a session even when its initial snapshot is stalled`() {
         val entered = CountDownLatch(1)
         val api = object : AtlasApi by SlowApi(releaseAll, null) {

@@ -85,6 +85,33 @@ fn world(
     out
 }
 
+#[test]
+fn opaque_run_crosses_zero_and_stops_at_the_first_gap() {
+    let config = Config::new(DIM_OVERWORLD);
+    for (sky, expected) in [(0, 15), (15, -18)] {
+        let chunks = world(
+            0..=0,
+            0..=0,
+            -2..=0,
+            None,
+            None,
+            Some(constant_nibbles(sky)),
+            |x, y, _| {
+                if y == -17 {
+                    AIR_S
+                } else if x == 0 {
+                    STONE
+                } else {
+                    BEDROCK
+                }
+            },
+        );
+        let job = Job::new((0, 0), &config, &chunks);
+        let view = job.view(col(0, 0)).unwrap();
+        assert_eq!(job.opaque_floor(view, 0, 0, 15), expected);
+    }
+}
+
 fn flat(
     block: impl Fn(i32, i32, i32) -> &'static str,
     sections: RangeInclusive<i32>,

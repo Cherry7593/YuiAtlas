@@ -111,6 +111,25 @@ class RegionReaderTest {
     }
 
     @Test
+    fun `reused inflate buffer respects exact limit and isolates truncated NBT between valid slots`() {
+        val big = simpleChunk(0, 0, "a".repeat(20_000))
+        val limit = NbtWriter.encode(big).size
+        val truncated = McaTestWriter.compress(RegionReader.ZLIB, byteArrayOf(10, 0, 0))
+        val raw = ByteBuffer.allocate(5 + truncated.size).putInt(1 + truncated.size)
+            .put(RegionReader.ZLIB.toByte()).put(truncated).array()
+        val file = McaTestWriter.write(temp, 0, 0, mapOf(
+            (0 to 0) to McaTestWriter.Chunk(big, RegionReader.ZLIB),
+            (1 to 0) to McaTestWriter.Raw(-1, 1, raw),
+            (2 to 0) to McaTestWriter.Chunk(simpleChunk(2, 0, "stone"), RegionReader.GZIP),
+        ))
+        val reader = RegionReader(file, RegionReadOptions(maxDecompressedBytes = limit))
+        val result = reader.readSelected(listOf(0 to 0, 1 to 0, 2 to 0))
+        assertEquals(setOf(1 to 0), result.failures.keys)
+        assertEquals("minecraft:" + "a".repeat(20_000), result.chunks.getValue(0 to 0).states().single())
+        assertEquals("minecraft:stone", result.chunks.getValue(2 to 0).states().single())
+    }
+
+    @Test
     fun `enforces the decompressed size limit`() {
         val dir = temp
         val big = chunk(0, 0, listOf(section(0, NbtList.ofStrings(listOf("minecraft:stone")), blockLight = ByteArray(2048) { 7 })))

@@ -136,13 +136,10 @@ class VmapStore private constructor(
         val identity = "$instanceId:${attr.fileKey()}:${attr.creationTime()}:${h.generation}"
         val tag = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()))
         val length = h.indexOffset + h.indexCount.toLong() * VMAP_ENTRY_SIZE
-        return VmapSnapshot(length, "\"$tag\"", attr.lastModifiedTime().toMillis(), h, fileEpoch) { off, size ->
+        return VmapSnapshot(length, "\"$tag\"", attr.lastModifiedTime().toMillis(), h, fileEpoch) { off, dst, start, size ->
             val prefix = (VMAP_HEADER_SIZE - off).coerceIn(0, size.toLong()).toInt()
-            if (prefix == 0) channel.readAt(off, size)
-            else ByteArray(size).also { dst ->
-                headerBytes.copyInto(dst, 0, off.toInt(), off.toInt() + prefix)
-                if (prefix < size) channel.readAt(off + prefix, size - prefix).copyInto(dst, prefix)
-            }
+            if (prefix > 0) headerBytes.copyInto(dst, start, off.toInt(), off.toInt() + prefix)
+            if (prefix < size) channel.readIntoAt(off + prefix, dst, start + prefix, size - prefix)
         }
     }
 
@@ -182,7 +179,10 @@ class VmapStore private constructor(
             val oldStates = old?.palette?.states?.strings?.size; val oldBiomes = old?.palette?.biomes?.strings?.size
             val palette = paletteOf(old?.palette)
             val states = palette.states.strings.size; val biomes = palette.biomes.strings.size
-            val entries = old?.readDirectory().orEmpty().associateByTo(sortedMapOf()) { it.key }
+            // The validated directory is already sorted. Index only this batch's replacements;
+            // an unchanged flush needs neither a second tree of all entries nor a merged list.
+            val previous = old?.readDirectory().orEmpty()
+            val updates = sortedMapOf<VmapKey, VmapEntry>()
             ch.position(maxOf(ch.size(), VMAP_HEADER_SIZE.toLong()))
             val changed = LinkedHashSet<Pair<Int, Int>>(); val unchanged = LinkedHashSet<Pair<Int, Int>>()
             for (chunk in chunks) {
@@ -193,10 +193,10 @@ class VmapStore private constructor(
                     val raw = if (lod == 0) Payload.sections(chunk.sections, palette) else Payload.grid(lod, chunk.lods[lod-1], palette)
                     // A brand-new file keeps the original non-incremental write; otherwise compare decompressed payloads
                     // (IDs are stable: the palette only ever appends), so a frame compressed differently still matches.
-                    val prev = if (old != null) entries[key] else null
+                    val prev = if (old != null) updates[key] ?: old.find(key) else null
                     if (prev != null && sameRaw(ch, prev, raw)) continue
                     val bytes = pack(raw)
-                    entries[key] = VmapEntry(key, ch.position(), bytes.size, raw.size, crc(bytes), updatedAtSec)
+                    updates[key] = VmapEntry(key, ch.position(), bytes.size, raw.size, crc(bytes), updatedAtSec)
                     ch.append(bytes)
                     wrote = true
                 }
@@ -207,13 +207,28 @@ class VmapStore private constructor(
             }
             val grew = states != oldStates || biomes != oldBiomes
             val publishing = old == null || changed.isNotEmpty() || (!frozen && grew)
-            val generation = if (publishing) next(old).also { publish(ch, entries.values, palette, it) } else old.readHeader().generation
+            val entries = mergeDirectory(previous, updates.values)
+            val generation = if (publishing) next(old).also { publish(ch, entries, palette, it) } else old.readHeader().generation
             unchanged.removeAll(changed)
-            val frames = entries.values.sumOf { it.compressedSize.toLong() }
+            val frames = entries.sumOf { it.compressedSize.toLong() }
             return VmapCommit(VmapWriteResult(changed, unchanged, publishing), generation, frames)
         }
         if (Files.notExists(path)) replace { commit(it, null) }
         else FileChannel.open(path, READ, WRITE).use { commit(it, checkedReader(it)) }
+    }
+
+    private fun mergeDirectory(old: List<VmapEntry>, updates: Collection<VmapEntry>): Collection<VmapEntry> {
+        if (updates.isEmpty()) return old
+        if (old.isEmpty()) return updates
+        val merged = ArrayList<VmapEntry>(old.size + updates.size)
+        var i = 0
+        for (e in updates) {
+            while (i < old.size && old[i].key < e.key) merged.add(old[i++])
+            if (i < old.size && old[i].key == e.key) i++
+            merged.add(e)
+        }
+        while (i < old.size) merged.add(old[i++])
+        return merged
     }
 
     /**

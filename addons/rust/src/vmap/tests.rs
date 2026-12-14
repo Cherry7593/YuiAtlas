@@ -579,6 +579,25 @@ fn rewrite_keeps_unreplaced_regions_and_bumps_generation() {
 }
 
 #[test]
+fn coalesced_copy_checks_each_lod_before_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = build(dir);
+    let p = load_global(dir, 0).unwrap();
+    let entry = directory_of(&path)
+        .into_iter()
+        .find(|e| e.key() == (3, 9, 1))
+        .unwrap();
+    mutate(&path, |b| b[entry.offset as usize] ^= 1);
+    let damaged = fs::read(&path).unwrap();
+    let err = Writer::start(&path, 0, 3, &p, &regions(&[(0, 0)]))
+        .err()
+        .expect("bad CRC inside the second run");
+    assert!(format!("{err:#}").contains("CRC32 mismatch at (9, 1) LOD3"));
+    assert_eq!(fs::read(path).unwrap(), damaged);
+}
+
+#[test]
 fn unfinished_writer_leaves_target_untouched() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

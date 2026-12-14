@@ -2,7 +2,6 @@ package org.tsl.yuiatlas.core.overview
 
 import org.tsl.yuiatlas.core.vmap.pack as zstdPack
 import org.tsl.yuiatlas.core.vmap.unpack as zstdUnpack
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.zip.CRC32
 
@@ -64,16 +63,30 @@ class OverviewGrid(val size: Int = PX) {
      * heights (prev starts at 0), state ids, biome ids (all unsigned LEB128) and one light byte each.
      */
     fun encode(): ByteArray {
-        val out = ByteArrayOutputStream(size * size)
-        val bits = ByteArray(size * size / 8)
-        for (i in present.indices) if (present[i]) bits[i ushr 3] = (bits[i ushr 3].toInt() or (1 shl (i and 7))).toByte()
-        out.write(bits)
+        // Count variable-length fields while walking the pixels, then write into the final array.
+        // Dense 512² tiles otherwise grow several times and copy the whole stream again at the end.
+        val bitmap = present.size / 8
+        var length = bitmap
         var prev = 0
-        for (i in present.indices) if (present[i]) { val d = heights[i] - prev; out.varint((d shl 1) xor (d shr 31)); prev = heights[i] }
+        for (i in present.indices) if (present[i]) {
+            val d = heights[i] - prev
+            prev = heights[i]
+            length += varintSize((d shl 1) xor (d shr 31)) + varintSize(states[i]) + varintSize(biomes[i]) + 1
+        }
+        val out = ByteBuffer.allocate(length)
+        out.position(bitmap)
+        prev = 0
+        for (i in present.indices) if (present[i]) {
+            val at = i ushr 3
+            out.put(at, (out.get(at).toInt() or (1 shl (i and 7))).toByte())
+            val d = heights[i] - prev
+            out.varint((d shl 1) xor (d shr 31))
+            prev = heights[i]
+        }
         for (i in present.indices) if (present[i]) out.varint(states[i])
         for (i in present.indices) if (present[i]) out.varint(biomes[i])
-        for (i in present.indices) if (present[i]) out.write(lights[i].toInt())
-        return out.toByteArray()
+        for (i in present.indices) if (present[i]) out.put(lights[i])
+        return out.array()
     }
 
     /** Zstd frame of [encode] (same codec as VMAP payloads), CRC-checked by [unpack]. */
@@ -152,11 +165,16 @@ class OverviewGrid(val size: Int = PX) {
             return g
         }
 
-        private fun ByteArrayOutputStream.varint(value: Int) {
+        private fun varintSize(value: Int): Int {
             require(value >= 0)
+            val bits = Int.SIZE_BITS - (value or 1).countLeadingZeroBits()
+            return (bits + 6) / 7
+        }
+
+        private fun ByteBuffer.varint(value: Int) {
             var n = value
-            while (n >= 128) { write(n or 128); n = n ushr 7 }
-            write(n)
+            while (n >= 128) { put((n or 128).toByte()); n = n ushr 7 }
+            put(n.toByte())
         }
 
         private fun ByteBuffer.varint(): Int {

@@ -215,15 +215,25 @@ class MapPipeline(
      */
     private fun flush(captureTimeout: Long) {
         val deferred = ArrayList<DirtySuperChunkQueue.Key>()
+        val attempted = HashSet<DirtySuperChunkQueue.Key>()
         val byWorld = LinkedHashMap<String, MutableList<SuperChunkData>>()
         val now = System.currentTimeMillis()
         for (s in states.values) s.recentLive.values.removeIf { now - it > liveProtectMillis }
         try {
             var processed = 0
             while (processed < maxPerFlush && !closing.get()) {
-                val keys = queue.drain(minOf(liveBatch, maxPerFlush - processed))
-                if (keys.isEmpty()) break
-                processed += keys.size
+                val drained = queue.drain(minOf(liveBatch, maxPerFlush - processed))
+                if (drained.isEmpty()) break
+                processed += drained.size
+                // A new event during capture may be newer than the snapshot. Keep it for the next flush
+                // without rendering the same key twice or letting a hot key monopolise the drain.
+                val keys = drained.filter { key ->
+                    if (attempted.add(key)) true else {
+                        deferred += key
+                        false
+                    }
+                }
+                if (keys.isEmpty()) continue
                 try {
                     renderLiveBatch(keys, captureTimeout, deferred, byWorld)
                 } catch (t: Throwable) {
@@ -264,54 +274,105 @@ class MapPipeline(
         deferred: MutableList<DirtySuperChunkQueue.Key>,
         byWorld: MutableMap<String, MutableList<SuperChunkData>>,
     ) {
-        // Only the maintenance thread populates this map. Drop it after this batch, never across ticks.
-        val shared = HashMap<Triple<String, Int, Int>, CompletableFuture<ChunkData?>>()
-        val jobs = keys.map { key ->
-            key to renderLive(key) { cx, cz ->
-                shared.getOrPut(Triple(key.world, cx, cz)) { captureSafely(key.world, cx, cz, captureTimeout) }
+        // Issue all captures before waiting. Each world owns one batch, never shared across flushes.
+        val inputs = HashMap<String, LiveInputs>()
+        val rings = keys.map { key ->
+            val input = inputs.getOrPut(key.world) { LiveInputs() }
+            val ring = WorldRegionScanner.ring(key.scX, key.scZ)
+            for (pos in ring) input.captures.getOrPut(pos) { captureSafely(key.world, pos.first, pos.second, captureTimeout) }
+            byWorld.getOrPut(key.world) { ArrayList() }
+            key to ring
+        }
+        for (input in inputs.values) input.awaitCaptures()
+        val ready = rings.filter { (key, ring) ->
+            val input = inputs.getValue(key.world)
+            val failure = ring.firstNotNullOfOrNull { input.captureFailures[it] }
+            if (failure != null) {
+                deferLive(key, failure, deferred)
+                false
+            } else {
+                // No fallback for failed captures. A slot shared by several rings is read only once.
+                for (pos in ring) if (pos !in input.chunks) input.missing.add(pos)
+                true
             }
         }
-        for ((key, job) in jobs) {
-            val s = states.getValue(key.world)
-            val data = try {
-                job.join()
-            } catch (e: Exception) {
-                s.liveFailures.incrementAndGet()
-                deferred += key
-                if (!closing.get()) warn("YuiAtlas map: live render of ${key.world} superchunk (${key.scX},${key.scZ}) " +
-                    "skipped (previous render kept, retrying next flush): ${pipelineRootMessage(e)}")
-                null
+        if (closing.get()) {
+            for ((key, _) in ready) deferred += key
+            return
+        }
+        val reads = inputs.mapValues { (world, input) ->
+            val scanner = states.getValue(world).scanner
+            val jobs = scanner.diskReads(input.missing).map { read ->
+                CompletableFuture.supplyAsync({
+                    if (closing.get()) throw CaptureClosedException()
+                    read()
+                }, workers)
             }
-            // Even a wholly absent or failed world records a flush attempt, in first-seen order.
-            val batch = byWorld.getOrPut(key.world) { ArrayList() }
-            if (data != null) batch += data
+            // One merge per world, then read-only for all its extractions. No worker waits on another.
+            CompletableFuture.allOf(*jobs.toTypedArray()).thenRun {
+                for (job in jobs) {
+                    val disk = job.join()
+                    input.chunks.putAll(disk.chunks)
+                    input.unreadable.putAll(disk.failures)
+                }
+            }
+        }
+        val jobs = ready.map { (key, ring) ->
+            val input = inputs.getValue(key.world)
+            val s = states.getValue(key.world)
+            key to reads.getValue(key.world).thenApplyAsync({
+                if (closing.get()) throw CaptureClosedException()
+                if (input.unreadable.isNotEmpty()) {
+                    val errors = ring.mapNotNull { input.unreadable[it] }
+                    if (errors.isNotEmpty()) {
+                        s.chunkErrors.addAndGet(errors.size.toLong())
+                        throw UnreadableInputException("${errors.size} unreadable chunks, first: ${errors.first()}")
+                    }
+                }
+                s.scanner.extractResolved(key.scX, key.scZ, input.chunks)
+            }, workers)
+        }
+        for ((key, job) in jobs) {
+            try {
+                job.join()?.let { byWorld.getValue(key.world).add(it) }
+            } catch (e: Exception) {
+                deferLive(key, e, deferred)
+            }
         }
     }
 
-    private fun renderLive(key: DirtySuperChunkQueue.Key, captureAt: (Int, Int) -> CompletableFuture<ChunkData?>): CompletableFuture<SuperChunkData?> {
-        val s = states.getValue(key.world)
-        val ring = WorldRegionScanner.ring(key.scX, key.scZ)
-        val captures = ring.map { (cx, cz) -> captureAt(cx, cz) }
-        return CompletableFuture.allOf(*captures.toTypedArray()).thenApplyAsync({
-            if (closing.get()) return@thenApplyAsync null
-            val live = HashMap<Pair<Int, Int>, ChunkData>(64)
-            for (i in ring.indices) captures[i].getNow(null)?.let { live[ring[i]] = it }
-            val errors = ArrayList<String>()
-            val failed = HashSet<Pair<Int, Int>>()
-            val data = s.scanner.extractSuperChunk(key.scX, key.scZ, live, errors, failed)
-            if (errors.isNotEmpty()) s.chunkErrors.addAndGet(errors.size.toLong())
-            if (failed.isNotEmpty()) {
-                throw UnreadableInputException("${failed.size} unreadable chunks, first: ${errors.firstOrNull() ?: failed.first()}")
+    private class LiveInputs {
+        val captures = HashMap<Pair<Int, Int>, CompletableFuture<ChunkData?>>()
+        val captureFailures = HashMap<Pair<Int, Int>, Exception>()
+        val chunks = HashMap<Pair<Int, Int>, ChunkData>()
+        val missing = LinkedHashSet<Pair<Int, Int>>()
+        val unreadable = HashMap<Pair<Int, Int>, String>()
+
+        fun awaitCaptures() {
+            for ((pos, stage) in captures) {
+                try {
+                    stage.join()?.let { chunks[pos] = it }
+                } catch (e: Exception) {
+                    captureFailures[pos] = e
+                }
             }
-            data
-        }, workers)
+        }
+    }
+
+    private fun deferLive(key: DirtySuperChunkQueue.Key, e: Exception, deferred: MutableList<DirtySuperChunkQueue.Key>) {
+        states.getValue(key.world).liveFailures.incrementAndGet()
+        deferred += key
+        if (!closing.get()) warn("YuiAtlas map: live render of ${key.world} superchunk (${key.scX},${key.scZ}) " +
+            "skipped (previous render kept, retrying next flush): ${pipelineRootMessage(e)}")
     }
 
     /** Timeout / cancellation only affects our dependent copy, never a provider-owned future. */
     private fun captureSafely(world: String, cx: Int, cz: Int, timeout: Long): CompletableFuture<ChunkData?> {
         if (closing.get()) return CompletableFuture.failedFuture(CaptureClosedException())
         val stage = try {
-            capture(world, cx, cz).copy().orTimeout(timeout, TimeUnit.MILLISECONDS)
+            val provider = capture(world, cx, cz)
+            if (provider.isDone) return provider // already terminal; no timeout or cancellation to isolate
+            provider.copy().orTimeout(timeout, TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
             return CompletableFuture.failedFuture(e)
         }
@@ -335,28 +396,32 @@ class MapPipeline(
         var regionsSkipped = 0
         var withheld = 0L
 
-        val pending = ArrayList<SuperChunkData>()
-        val pendingStates = HashSet<String>()
+        var pending = ArrayList<SuperChunkData>()
+        var pendingStates = HashSet<String>()
         var pendingRegions = 0
         var lastCommit = System.currentTimeMillis()
 
         /** Commits the accumulated batch: one `putAll`, one `updated`. Returns false when the scan must stop. */
         fun commit(): Boolean {
-            val superChunks = ArrayList(pending)
-            val sourceStates = HashSet(pendingStates)
+            if (pendingRegions == 0) return true
+            val superChunks = pending
+            val sourceStates = pendingStates
             val regions = pendingRegions
-            pending.clear(); pendingStates.clear(); pendingRegions = 0
+            pending = ArrayList(); pendingStates = HashSet(); pendingRegions = 0
             lastCommit = System.currentTimeMillis()
             if (superChunks.isEmpty()) return true
             val written = try {
                 s.writeLock.withLock {
                     if (closing.get()) return@withLock null
                     val protectSince = System.currentTimeMillis() - liveProtectMillis
-                    val fresh = superChunks.filter { d -> (s.recentLive[pack(d.scX, d.scZ)] ?: Long.MIN_VALUE) < protectSince }
-                    s.scanSkipped.addAndGet((superChunks.size - fresh.size).toLong())
-                    if (fresh.isEmpty()) return true
-                    val result = checkNotNull(s.store.write(fresh, "scan", sourceStates)) { "store write failed" }
-                    s.scanned.addAndGet(fresh.size.toLong())
+                    val before = superChunks.size
+                    if (s.recentLive.isNotEmpty()) superChunks.removeIf { d ->
+                        (s.recentLive[pack(d.scX, d.scZ)] ?: Long.MIN_VALUE) >= protectSince
+                    }
+                    s.scanSkipped.addAndGet((before - superChunks.size).toLong())
+                    if (superChunks.isEmpty()) return true
+                    val result = checkNotNull(s.store.write(superChunks, "scan", sourceStates)) { "store write failed" }
+                    s.scanned.addAndGet(superChunks.size.toLong())
                     result
                 }
             } catch (e: Exception) {

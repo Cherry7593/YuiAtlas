@@ -160,6 +160,9 @@ internal object SnapshotConverter {
         val maxSection = (maxY - 1) shr 4
         val sections = ArrayList<ChunkSection>(maxSection - minSection + 1)
         val values = IntArray(ChunkSection.BLOCKS)
+        val biomeValues = IntArray(ChunkSection.BIOMES)
+        val local = LinkedHashMap<String, Int>()
+        val biomeLocal = LinkedHashMap<String, Int>()
         for (sy in minSection..maxSection) {
             if (Thread.currentThread().isInterrupted) throw CaptureClosedException()
             val baseY = sy shl 4
@@ -169,7 +172,7 @@ internal object SnapshotConverter {
                 palette = AIR_ONLY
                 indices = null
             } else {
-                val local = LinkedHashMap<String, Int>()
+                local.clear()
                 for (ly in 0 until 16) for (lz in 0 until 16) for (lx in 0 until 16) {
                     val data = snap.getBlockData(lx, baseY + ly, lz)
                     val state = states.getOrPut(data) { BlockStateId.parse(data.asString).canonical }
@@ -179,8 +182,7 @@ internal object SnapshotConverter {
                 indices = packed(values, palette.size, ChunkSection.BLOCKS, 4)
             }
 
-            val biomeLocal = LinkedHashMap<String, Int>()
-            val biomeValues = IntArray(ChunkSection.BIOMES)
+            biomeLocal.clear()
             for (cy in 0 until 4) for (cz in 0 until 4) for (cx in 0 until 4) {
                 val biome = snap.getBiome(cx shl 2, baseY + (cy shl 2), cz shl 2)
                 val key = biomes.getOrPut(biome) { biomeKey(biome) }
@@ -217,14 +219,24 @@ internal object SnapshotConverter {
         return PackedIndices.of(size, paletteSize, minBits, PackedIndices.pack(src, bits))
     }
 
-    private inline fun light(baseY: Int, get: (Int, Int, Int) -> Int): NibbleArray? {
-        val raw = ByteArray(NibbleArray.BYTES)
-        for (ly in 0 until 16) for (lz in 0 until 16) for (lx in 0 until 16) {
-            val i = ChunkSection.blockIndex(lx, ly, lz)
-            val v = get(lx, baseY + ly, lz) and 0x0F
-            val b = i shr 1
-            raw[b] = (if (i and 1 == 0) (raw[b].toInt() and 0xF0) or v else (raw[b].toInt() and 0x0F) or (v shl 4)).toByte()
+    private val CONSTANT_LIGHT = Array(16) { NibbleArray.constant(it) }
+
+    /** Preserve recorded zero light (not absent). Only allocate packed bytes at the first non-uniform pair. */
+    internal inline fun light(baseY: Int, get: (Int, Int, Int) -> Int): NibbleArray {
+        var raw: ByteArray? = null
+        var uniform = 0
+        var i = 0
+        for (ly in 0 until 16) for (lz in 0 until 16) for (lx in 0 until 16 step 2) {
+            val lo = get(lx, baseY + ly, lz) and 15
+            val hi = get(lx + 1, baseY + ly, lz) and 15
+            if (i == 0) uniform = lo
+            if (raw == null && (lo != uniform || hi != uniform)) {
+                raw = ByteArray(NibbleArray.BYTES)
+                if (uniform != 0) raw.fill((uniform * 0x11).toByte(), 0, i)
+            }
+            if (raw != null) raw[i] = (lo or (hi shl 4)).toByte()
+            i++
         }
-        return NibbleArray.of(raw)
+        return if (raw == null) CONSTANT_LIGHT[uniform] else checkNotNull(NibbleArray.of(raw))
     }
 }

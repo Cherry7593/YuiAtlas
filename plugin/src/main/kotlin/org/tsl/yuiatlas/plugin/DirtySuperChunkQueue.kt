@@ -1,5 +1,8 @@
 package org.tsl.yuiatlas.plugin
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+
 /**
  * Thread-safe, de-duplicating FIFO of superchunks (64×64 blocks, 4×4 chunks) waiting for a live re-render.
  *
@@ -9,32 +12,38 @@ package org.tsl.yuiatlas.plugin
 class DirtySuperChunkQueue {
     data class Key(val world: String, val scX: Int, val scZ: Int)
 
-    private val keys = java.util.concurrent.ConcurrentHashMap.newKeySet<Key>()
-    private val order = java.util.concurrent.ConcurrentLinkedQueue<Key>()
+    // Per-world membership makes a progress snapshot O(worlds), not O(worlds * dirty keys).
+    // A removed world's tickets refer only to its retired set, never to a later re-add of the same key.
+    private class Ticket(val key: Key, val members: MutableSet<Key>)
+    private val worlds = ConcurrentHashMap<String, MutableSet<Key>>()
+    private val order = ConcurrentLinkedQueue<Ticket>()
 
     /** Producers never wait on the drain, metrics, or any map writer. */
-    fun add(world: String, scX: Int, scZ: Int): Boolean {
-        val key = Key(world, scX, scZ)
-        if (!keys.add(key)) return false
-        order.offer(key)
+    fun add(world: String, scX: Int, scZ: Int): Boolean = add(Key(world, scX, scZ))
+
+    private fun add(key: Key): Boolean {
+        val members = worlds.computeIfAbsent(key.world) { ConcurrentHashMap.newKeySet() }
+        if (!members.add(key)) return false
+        order.offer(Ticket(key, members))
         return true
     }
 
-    fun addAll(items: Collection<Key>) = items.forEach { add(it.world, it.scX, it.scZ) }
+    fun addAll(items: Collection<Key>) = items.forEach { add(it) }
 
     fun drain(max: Int = Int.MAX_VALUE): List<Key> {
         require(max > 0)
-        val out = ArrayList<Key>(minOf(max, keys.size))
+        val out = ArrayList<Key>(if (max == Int.MAX_VALUE) size else minOf(max, 64))
         while (out.size < max) {
-            val key = order.poll() ?: break
-            if (keys.remove(key)) out += key
+            val ticket = order.poll() ?: break
+            val key = ticket.key
+            if (worlds[key.world] === ticket.members && ticket.members.remove(key)) out += key
         }
         return out
     }
 
-    fun removeWorld(world: String) = keys.removeIf { it.world == world }
-    val size: Int get() = keys.size
-    fun sizeOf(world: String): Int = keys.count { it.world == world }
+    fun removeWorld(world: String): Boolean = worlds.remove(world)?.isNotEmpty() == true
+    val size: Int get() = worlds.values.sumOf { it.size }
+    fun sizeOf(world: String): Int = worlds[world]?.size ?: 0
 
     companion object {
         /** Blocks per superchunk side. */

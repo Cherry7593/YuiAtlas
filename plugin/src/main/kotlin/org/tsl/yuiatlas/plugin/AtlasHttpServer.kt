@@ -133,9 +133,12 @@ class AtlasHttpServer(
     }
 
     /** 向所有 WebSocket 广播一条文本消息。非阻塞；慢客户端超出队列上限会被单独断开 */
-    fun broadcast(json: String) {
+    fun broadcast(json: String) = broadcastJson { json }
+
+    /** Construct one immutable frame for the whole audience, none when nobody is listening. */
+    internal fun broadcastJson(serialize: () -> String) {
         if (state.get() != RUNNING || sessions.isEmpty()) return
-        val frame = WebSocketCodec.text(json)
+        val frame = WebSocketCodec.text(serialize())
         for (s in sessions) s.send(frame)
     }
 
@@ -470,14 +473,11 @@ class AtlasHttpServer(
         }
         ch.use {
             ex.ranged(ch.size(), null, type, CACHE_NONE, ranges = false) { head, start, count ->
-                var buffer: ByteBuffer? = null
-                ex.stream(head, start, count) { offset, n ->
-                    val buf = buffer ?: ByteBuffer.allocate(n).also { buffer = it }
-                    buf.clear().limit(n)
+                ex.stream(head, start, count) { offset, bytes, at, n ->
+                    val buf = ByteBuffer.wrap(bytes, at, n)
                     while (buf.hasRemaining()) {
-                        if (ch.read(buf, offset + buf.position()) <= 0) throw EOFException("file truncated")
+                        if (ch.read(buf, offset + (buf.position() - at)) <= 0) throw EOFException("file truncated")
                     }
-                    buf.array()
                 }
             }
         }

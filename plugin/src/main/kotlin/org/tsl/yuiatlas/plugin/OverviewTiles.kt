@@ -11,6 +11,7 @@ import java.util.HexFormat
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
+import javax.imageio.stream.MemoryCacheImageOutputStream
 
 /**
  * `GET /api/v1/worlds/{world}/overview?level=&x=&z=` 的纯逻辑（见 docs/http-api-v1.md §5.8）：参数校验、
@@ -88,12 +89,15 @@ object OverviewTiles {
         val opaque = argb.all { it ushr 24 == 0xff }
         val img = BufferedImage(size, size, if (opaque) BufferedImage.TYPE_INT_RGB else BufferedImage.TYPE_INT_ARGB)
         img.setRGB(0, 0, size, size, argb, 0, size)
-        val png = ByteArrayOutputStream().also { check(ImageIO.write(img, "png", it)) { "no PNG writer" } }.toByteArray()
+        // ImageIO's default stream may spool to a temp file. Keep bounded 512² encodes in memory.
+        val png = ByteArrayOutputStream().also { out ->
+            MemoryCacheImageOutputStream(out).use { check(ImageIO.write(img, "png", it)) { "no PNG writer" } }
+        }.toByteArray()
         if (!opaque) return Image(png, PNG)
         val out = ByteArrayOutputStream()
         val writer = ImageIO.getImageWritersByFormatName("jpeg").next()
         try {
-            ImageIO.createImageOutputStream(out).use { ios ->
+            MemoryCacheImageOutputStream(out).use { ios ->
                 writer.output = ios
                 val p = writer.defaultWriteParam.apply { compressionMode = ImageWriteParam.MODE_EXPLICIT; compressionQuality = JPEG_QUALITY }
                 writer.write(null, IIOImage(img, null, null), p)

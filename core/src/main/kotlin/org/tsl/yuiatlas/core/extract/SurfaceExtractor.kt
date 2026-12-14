@@ -37,7 +37,9 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
         fun run(): SuperChunkData {
             computeColumns()
             val sections = ArrayList<SurfaceSection>()
-            for (lcz in 0 until SC) for (lcx in 0 until SC) emitChunk(lcx, lcz, sections)
+            val positions = IntArray(ChunkSection.BLOCKS)
+            val lights = ByteArray(ChunkSection.BLOCKS)
+            for (lcz in 0 until SC) for (lcx in 0 until SC) emitChunk(lcx, lcz, sections, positions, lights)
             val lods = ExtractConfig.LOD_LEVELS.map { buildLod(it) }
             return SuperChunkData(scX, scZ, sections, lods)
         }
@@ -131,11 +133,8 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 if (y < v.minY) return v.minY - 1
 
                 val segTop = y
-                var run = 0
-                while (y >= v.minY && v.flags(lx, y, lz) and OPAQUE != 0) {
-                    run++
-                    y--
-                }
+                y = v.belowOpaqueRun(lx, segTop, lz)
+                val run = segTop - y
                 if (y < v.minY) return segTop
                 val minRun = if (y < SEA_LEVEL) SUB_SEA_GROUND_THICKNESS else SOLID_GROUND_THICKNESS
                 if (run < minRun) continue
@@ -179,7 +178,9 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
 
         // ---- section emission -------------------------------------------------------------------
 
-        private fun emitChunk(lcx: Int, lcz: Int, out: MutableList<SurfaceSection>) {
+        private fun emitChunk(
+            lcx: Int, lcz: Int, out: MutableList<SurfaceSection>, positions: IntArray, lights: ByteArray,
+        ) {
             val v = views[(lcz + 1) * RING + (lcx + 1)] ?: return
             var yLo = Int.MAX_VALUE
             var yHi = NONE
@@ -194,8 +195,6 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             val minSy = yLo shr 4
             val skyMinSy = lowestSkySection(lcx, lcz, minSy, v.minY shr 4)
             if (skyMinSy < minSy) yLo = maxOf(skyMinSy shl 4, v.minY)
-            val positions = IntArray(ChunkSection.BLOCKS)
-            val lights = ByteArray(ChunkSection.BLOCKS)
             for (sy in (yLo shr 4)..(yHi shr 4)) {
                 if (v.sectionAllAir(sy)) continue
                 val states = ArrayList<String>()

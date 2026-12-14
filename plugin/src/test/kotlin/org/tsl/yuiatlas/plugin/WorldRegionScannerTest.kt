@@ -161,6 +161,34 @@ class WorldRegionScannerTest {
         assertEquals(1, readers.single().locationTableReads)
     }
 
+    @Test fun `overlapping live rings plan one read per file across negative region boundaries`() {
+        val rings = (-1..0).flatMap { x -> (-1..0).flatMap { z -> WorldRegionScanner.ring(x, z) } }
+        val positions = rings.toSet()
+        assertEquals(144, rings.size)
+        assertEquals(100, positions.size)
+        writeFlat(root.resolve("region"), positions)
+        val readers = ArrayList<org.tsl.yuiatlas.core.nbt.RegionReader>()
+        val s = WorldRegionScanner(root, ExtractConfig(Dimension.OVERWORLD)) { p, o, pool ->
+            org.tsl.yuiatlas.core.nbt.RegionReader(p, o, pool).also { readers += it }
+        }
+        val reads = s.diskReads(positions)
+        assertEquals(4, reads.size)
+        assertTrue(readers.isEmpty(), "planning must not perform IO")
+        val results = reads.map { it() }
+        assertTrue(results.all { it.failures.isEmpty() })
+        assertEquals(positions, results.flatMap { it.chunks.keys }.toSet())
+        assertEquals(4, readers.map { it.path }.distinct().size)
+        assertEquals(4, readers.sumOf { it.openCount })
+        assertEquals(4, readers.sumOf { it.locationTableReads })
+    }
+
+    @Test fun `main palettes are sorted and deduplicated without halo states`() {
+        val dir = root.resolve("region")
+        writeRegion(dir, 0, 0, mapOf((0 to 0) to chunkNbt(0, 0), (1 to 0) to chunkNbt(1, 0, GOLD), (2 to 0) to chunkNbt(2, 0)))
+        writeFlat(dir, listOf(-1 to 0), "minecraft:dirt")
+        assertEquals(listOf(GOLD, TestRegions.STONE), scanner(root).scanRegion(0, 0).sourceStates.toList())
+    }
+
     @Test fun `one corrupt chunk does not poison its neighbours in the same file`() {
         val dir = root.resolve("region")
         writeRegion(dir, 0, 0, mapOf(

@@ -43,6 +43,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     private val json = com.google.gson.GsonBuilder().serializeNulls().create()
     private val resources = BakedResourceManager(data, vanilla, packs, warn, bakeGate, ::stale)
     private val states = ConcurrentHashMap.newKeySet<String>()
+    // Sharded palettes are append-only for this runtime. Written during startup and serialized publications only.
+    private val indexedStates = HashMap<String, Int>()
     private val stats = ConcurrentHashMap<String, WorldStat>()
     private val weather = ConcurrentHashMap<String, Weather>()
     /** Last published (immutable) [WorldView.shards] per world; a changed etag marks a dirty shard (also after a compaction). */
@@ -105,7 +107,9 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         }
     }
     private fun inspect(w: AtlasWorld, v: WorldView): WorldStat {
-        states.addAll(v.palette.blockStates)
+        val names = v.palette.blockStates
+        val from = indexedStates.put(w.id, names.size) ?: 0
+        if (from < names.size) states.addAll(names.subList(from, names.size))
         shardMetas.putIfAbsent(w.id, v.shards)
         return WorldStat(w.id, w.displayName, w.dimension.name.lowercase(), w.spawn, v.etag, v.generation,
             v.totalSuperChunks, v.totalFileBytes, v.updatedAt).also { stats[w.id] = it }
@@ -115,9 +119,12 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         if (stale()) return
         val w = worlds.getValue(world)
         val store = w.store
+        // Pack changes have their own watcher. No filesystem walk or fingerprint for an ordinary terrain update.
+        val known = states.size
         if (store !is ShardedVmapStore) {
             val s = inspect(w)
-            resources.refresh(states.toSet())
+            if (states.size != known) resources.refresh(states.toSet())
+            if (wsCount == 0) return
             emit("map_updated", "world" to world, "etag" to s.etag, "generation" to s.generation,
                 "superChunks" to chunks.map { listOf(it.first, it.second) })
             return
@@ -126,7 +133,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         val now = view.shards
         val before = shardMetas.put(world, now)
         val s = inspect(w, view)
-        resources.refresh(states.toSet())
+        if (states.size != known) resources.refresh(states.toSet())
+        if (wsCount == 0) return
         // Dirty shards: those of the reported superchunks plus any shard whose etag changed (compaction, partial write).
         val dirty = sortedSetOf<Pair<Int, Int>>(compareBy({ it.first }, { it.second }))
         for ((sx, sz) in chunks) dirty += Math.floorDiv(sx, SHARD_SPAN) to Math.floorDiv(sz, SHARD_SPAN)
@@ -142,9 +150,11 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     }
     private fun emit(type: String, vararg fields: Pair<String, Any>) {
         if (stale()) return
-        http?.takeIf { it.wsCount > 0 }?.broadcast(json.toJson(mapOf("type" to type, *fields)))
+        http?.broadcastJson { json.toJson(mapOf("type" to type, *fields)) }
     }
-    private fun markersChanged(world: String) = emit("markers_updated", "world" to world, "markers" to markerStore.list(world))
+    private fun markersChanged(world: String) {
+        if (wsCount > 0) emit("markers_updated", "world" to world, "markers" to markerStore.list(world))
+    }
     private fun markerSetsChanged(world: String) {
         if (world !in worlds || !pendingSets.add(world)) return
         try {

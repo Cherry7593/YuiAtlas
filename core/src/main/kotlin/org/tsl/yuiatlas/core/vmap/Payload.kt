@@ -9,7 +9,7 @@ import java.nio.ByteBuffer
 
 data class VmapPalette(val blockStates: List<String>, val biomes: List<String>)
 
-private class BoundedOutput : ByteArrayOutputStream() {
+private class BoundedOutput(capacity: Int = 32) : ByteArrayOutputStream(capacity) {
     override fun write(b: Int) { require(count < MAX_BLOCK); super.write(b) }
     override fun write(b: ByteArray, off: Int, len: Int) { require(len <= MAX_BLOCK - count); super.write(b, off, len) }
 }
@@ -40,7 +40,7 @@ private val resourceId = Regex("[a-z0-9_.-]+:[a-z0-9_./-]+")
 private val property = Regex("[a-z0-9_.-]+")
 internal class StringTable(private val states: Boolean) {
     private val names = ArrayList<String>()
-    val strings: List<String> get() = java.util.Collections.unmodifiableList(names)
+    val strings: List<String> = java.util.Collections.unmodifiableList(names)
     private val ids = HashMap<String, Int>()
     fun id(s: String): Int = ids.getOrPut(s) {
         if (states) {
@@ -59,7 +59,11 @@ internal class StringTable(private val states: Boolean) {
         val count = b.uint(); require(count <= minOf(1_000_000, b.remaining() / 2))
         repeat(count) { i ->
             val len = b.uint(); require(len in 1..65535)
-            require(id(b.bytes(len).decodeToString(throwOnInvalidSequence = true)) == i) { "Duplicate palette entry" }
+            require(len <= b.remaining())
+            val start = b.arrayOffset() + b.position()
+            val name = b.array().decodeToString(start, start + len, throwOnInvalidSequence = true)
+            b.position(b.position() + len)
+            require(id(name) == i) { "Duplicate palette entry" }
         }
     }
 }
@@ -70,7 +74,7 @@ internal class Palette(val states: StringTable = StringTable(true), val biomes: 
 
 internal object Payload {
     private val heights = (-32768 * 16)..(32768 * 16 - 1)
-    fun sections(list: List<SurfaceSection>, p: Palette): ByteArray = BoundedOutput().apply {
+    fun sections(list: List<SurfaceSection>, p: Palette): ByteArray = BoundedOutput(if (list.isEmpty()) 2 else 8192).apply {
         require(list.size <= 65535); u16(list.size)
         val seen = HashSet<Int>()
         for (s in list) {
@@ -98,7 +102,7 @@ internal object Payload {
         }
     }
 
-    fun grid(lod: Int, g: LodGrid, p: Palette) = ByteArrayOutputStream().apply {
+    fun grid(lod: Int, g: LodGrid, p: Palette) = ByteArrayOutputStream(4 * g.heights.size.coerceAtMost(1024)).apply {
         require(lod in 1..4) { "Invalid grid LOD $lod" }
         val n = 4096 shr (lod * 2)
         require(g.heights.size == n && g.states.size == n && g.biomes.size == n && g.lights.size == n)

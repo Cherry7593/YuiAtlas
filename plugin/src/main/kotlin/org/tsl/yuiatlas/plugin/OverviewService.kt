@@ -73,10 +73,11 @@ class OverviewService(
 
     private val images = HttpCache(IMAGE_BUDGET, 4096)
     private val rasters = HttpCache(RASTER_BUDGET, 2048)
-    /** 分片 → (分片 ETag, 四个 level-0 象限的 LOD2 指纹) */
-    private val prints = ConcurrentHashMap<String, Pair<String, Array<String>>>()
-    /** 瓦片 → (所含分片 ETag 摘要, 栅格键) */
-    private val keys = ConcurrentHashMap<String, Pair<String, String>>()
+    /** 四个象限、父级递归与预热共享一次目录读取和指纹计算。 */
+    private class Directory(val entries: Lod2, val prints: Array<String>)
+    private val directories = HttpCache(8L shl 20, 512)
+    private val keys = HttpCache(4L shl 20, 8192)
+    internal val directoryReads = AtomicLong()
 
     // ---- 诊断与测试
     private val active = AtomicInteger()
@@ -104,6 +105,13 @@ class OverviewService(
             CompletableFuture<Result>()
         }
         if (created) {
+            // The previous owner may have filled the cache and removed its flight between get and compute.
+            images.get<OverviewTiles.Image>(slot, etag)?.let {
+                val ready = Result.Ready(it)
+                flight.complete(ready)
+                flights.remove(key, flight)
+                return ready
+            }
             if (pendingRequests.incrementAndGet() > MAX_PENDING) {
                 pendingRequests.decrementAndGet()
                 flights.remove(key, flight)
@@ -198,42 +206,39 @@ class OverviewService(
         val members = OverviewTiles.members(view, tile)
         if (members.isEmpty()) return NONE
         val slot = slot(world, tile)
-        val memo = memberDigest(members)
-        keys[slot]?.takeIf { it.first == memo }?.let { return it.second }
-        val key = if (tile.level == 0) {
-            val m = members.single()
-            val q = (tile.x - 2 * m.x) + 2 * (tile.z - 2 * m.z)
-            shardPrints(world, store, m)[q]
-        } else {
-            val kids = tile.children().map { key(world, store, view, it) }
-            if (kids.all { it == NONE }) NONE else sha("L${tile.level}:" + kids.joinToString(","))
+        val memo = if (members.size == 1) members[0].etag else
+            sha(members.joinToString("\n") { "${it.x},${it.z},${it.etag}" })
+        return keys.getOrBuild(slot, memo, { 512L }) {
+            if (tile.level == 0) {
+                val m = members.single()
+                val q = (tile.x - 2 * m.x) + 2 * (tile.z - 2 * m.z)
+                directory(world, store, m).prints[q]
+            } else {
+                val kids = tile.children().map { key(world, store, view, it) }
+                if (kids.all { it == NONE }) NONE else sha("L${tile.level}:" + kids.joinToString(","))
+            }
         }
-        keys[slot] = memo to key
-        return key
     }
 
-    private fun memberDigest(members: List<ShardMeta>): String = sha(members.joinToString("\n") { "${it.x},${it.z},${it.etag}" })
-
-    /** 四个 level-0 象限（`[qz*2+qx]`）的 LOD2 指纹；分片已换代 → [StaleView] */
-    private fun shardPrints(world: String, store: ShardedVmapStore, m: ShardMeta): Array<String> {
-        val k = "$world\u0000${m.x}\u0000${m.z}"
-        prints[k]?.takeIf { it.first == m.etag }?.let { return it.second }
-        val result = store.shardSnapshot(m.x, m.z) { s ->
-            if (s.etag != m.etag) return@shardSnapshot null
-            // 指纹还绑定该分片自带的调色板（全局调色板的前缀）：同名世界离线重建后，相同的帧字节可能指向不同的方块名
-            val palette = "p:${s.header.paletteRawSize}:${s.header.paletteCrc32}".toByteArray(Charsets.US_ASCII)
-            val digests = Array(4) { MessageDigest.getInstance("SHA-256").apply { update(palette) } }
-            val e = lod2Entries(s.header.indexOffset, s.header.indexCount) { o, n -> s.read(o, n) }
-            for (i in 0 until e.count) {
-                val q = quadrant(e.x(i), e.z(i))
+    private fun directory(world: String, store: ShardedVmapStore, m: ShardMeta): Directory {
+        val slot = HttpShards.shardSlot(world, m.x, m.z)
+        return directories.getOrBuild(slot, m.etag, { d: Directory -> 1024L + d.entries.count * VMAP_ENTRY_SIZE }) {
+            store.shardSnapshot(m.x, m.z) { s ->
+                if (s.etag != m.etag) throw StaleView()
+                directoryReads.incrementAndGet()
+                // 同名世界离线重建后相同的帧可能指向不同方块，指纹仍绑定该分片的调色板前缀。
+                val palette = "p:${s.header.paletteRawSize}:${s.header.paletteCrc32}".toByteArray(Charsets.US_ASCII)
+                val digests = Array(4) { MessageDigest.getInstance("SHA-256").apply { update(palette) } }
+                val e = lod2Entries(s.header.indexOffset, s.header.indexCount, s::read)
                 val b = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(e.x(i)).putInt(e.z(i)).putInt(e.csize(i)).putInt(e.usize(i)).putInt(e.crc(i))
-                digests[q].update(b.array())
-            }
-            Array(4) { HexFormat.of().formatHex(digests[it].digest()) }
-        } ?: throw StaleView()
-        prints[k] = m.etag to result
-        return result
+                for (i in 0 until e.count) {
+                    val q = quadrant(e.x(i), e.z(i))
+                    b.clear().putInt(e.x(i)).putInt(e.z(i)).putInt(e.csize(i)).putInt(e.usize(i)).putInt(e.crc(i))
+                    digests[q].update(b.array())
+                }
+                Directory(e, Array(4) { HexFormat.of().formatHex(digests[it].digest()) })
+            } ?: throw StaleView()
+        }
     }
 
     /** 栅格（zstd）；无数据为 null。内存 → 磁盘 → 构建（子瓦片递归，同一线程） */
@@ -250,22 +255,28 @@ class OverviewService(
         rasterBuildCount.incrementAndGet()
         onRasterBuild?.invoke(tile.toString())
         if (tile.level > 0) {
-            val kids = tile.children().map { c -> raster(world, store, view, c, key(world, store, view, c))?.let(OverviewGrid::unpack) }
-            return OverviewGrid.merge(kids).pack()
+            // Keep siblings packed during recursion, then decode just one 3.5 MiB child at a time.
+            val kids = tile.children().map { c -> raster(world, store, view, c, key(world, store, view, c)) }
+            val parent = OverviewGrid()
+            val half = OverviewGrid.PX / 2
+            for ((i, kid) in kids.withIndex()) if (kid != null) {
+                parent.downsampleFrom(OverviewGrid.unpack(kid), (i and 1) * half, (i shr 1) * half)
+            }
+            return parent.pack()
         }
         val m = OverviewTiles.members(view, tile).single()
         val air = view.palette.blockStates.indexOf("minecraft:air")
         val q = (tile.x - 2 * m.x) + 2 * (tile.z - 2 * m.z)
+        val e = directory(world, store, m).entries
         val grid = store.shardSnapshot(m.x, m.z) { s ->
             if (s.etag != m.etag) return@shardSnapshot null
-            val e = lod2Entries(s.header.indexOffset, s.header.indexCount) { o, n -> s.read(o, n) }
-            val frames = (0 until e.count).filter { quadrant(e.x(it), e.z(it)) == q }.map { i ->
+            val frames = (0 until e.count).asSequence().filter { quadrant(e.x(it), e.z(it)) == q }.map { i ->
                 OverviewGrid.Frame(
                     Math.floorMod(e.x(i), OverviewTiles.BASE_SPAN), Math.floorMod(e.z(i), OverviewTiles.BASE_SPAN),
                     s.read(e.offset(i), e.csize(i)), e.usize(i), e.crc(i),
                 )
             }
-            OverviewGrid.fromLod2(frames, air)
+            OverviewGrid.fromLod2(frames.asIterable(), air)
         } ?: throw StaleView()
         return grid.pack()
     }
@@ -370,6 +381,8 @@ class OverviewService(
         flights.clear()
         images.clear()
         rasters.clear()
+        keys.clear()
+        directories.clear()
         try {
             if (!executor.awaitTermination(CLOSE_WAIT_MILLIS, TimeUnit.MILLISECONDS)) warn("YuiAtlas overview: a tile build is still running at shutdown")
         } catch (_: InterruptedException) {

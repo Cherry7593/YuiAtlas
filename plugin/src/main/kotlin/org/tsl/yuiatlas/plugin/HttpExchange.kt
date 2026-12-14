@@ -1,6 +1,5 @@
 package org.tsl.yuiatlas.plugin
 
-import java.io.EOFException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -121,16 +120,19 @@ internal class HttpExchange(
         respond(head, start, count)
     }
 
-    /** 每次 read 提供前 n 字节，可在同一响应内复用缓冲区。 */
-    fun stream(head: HttpResponseHead, start: Long, count: Long, read: (Long, Int) -> ByteArray) {
+    /** 每份响应至多分配一个分块缓冲区，read 必须填满请求的区间。 */
+    fun stream(head: HttpResponseHead, start: Long, count: Long, read: (Long, ByteArray, Int, Int) -> Unit) {
         // 先读首块再提交响应头：兼容视图的单帧 Range 若读取失败（分片已换代），仍可回 412 而非截断的 200/206
         var offset = start
         val end = start + count
-        if (isHead || count == 0L) commit(head, count)
-        else while (offset < end) {
+        if (isHead || count == 0L) {
+            commit(head, count)
+            return conn.output.flush()
+        }
+        val bytes = ByteArray(minOf(count, conn.chunkSize.toLong()).toInt())
+        while (offset < end) {
             val n = minOf(end - offset, conn.chunkSize.toLong()).toInt()
-            val bytes = read(offset, n)
-            if (bytes.size < n) throw EOFException("short HTTP source read")
+            read(offset, bytes, 0, n)
             if (offset == start) commit(head, count)
             conn.output.write(bytes, 0, n)
             offset += n

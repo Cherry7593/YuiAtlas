@@ -30,6 +30,19 @@ class DirtySuperChunkQueueTest {
         assertEquals(1, q.size)
     }
 
+    @Test fun `retired tickets cannot drain a re-added world ahead of other worlds`() {
+        val q = DirtySuperChunkQueue()
+        q.add("old", 0, 0)
+        q.add("other", 1, 1)
+        assertTrue(q.removeWorld("old"))
+        assertTrue(q.add("old", 0, 0))
+        assertEquals(2, q.size)
+        assertEquals(listOf(Key("other", 1, 1)), q.drain(1))
+        assertEquals(1, q.sizeOf("old"))
+        assertEquals(listOf(Key("old", 0, 0)), q.drain())
+        assertEquals(0, q.size)
+    }
+
     @Test fun `border blocks also dirty their side neighbours`() {
         assertEquals(listOf(0 to 0), superChunksAroundBlock(10, 10))
         assertEquals(listOf(0 to 0, -1 to 0, 0 to -1), superChunksAroundBlock(0, 0))

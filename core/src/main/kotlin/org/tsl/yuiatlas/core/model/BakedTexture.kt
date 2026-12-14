@@ -82,7 +82,8 @@ class BakedTexture(
         val y0 = floor(v0 * height).toInt().coerceIn(0, height)
         val x1 = ceil(u1 * width).toInt().coerceIn(0, width)
         val y1 = ceil(v1 * height).toInt().coerceIn(0, height)
-        val unique = animation?.frameOrder?.distinct() ?: listOf(0)
+        val order = animation?.frameOrder ?: return scan(frames[0], width, x0, y0, x1, y1)
+        val unique = order.distinct()
         var t = Transparency.NONE
         for (f in unique) t = t.or(scan(frames[f], width, x0, y0, x1, y1))
         return t
@@ -133,10 +134,15 @@ class BakedTexture(
             }
             val cols = w / fw
             val count = cols * (h / fh)
-            val frames = List(count) { idx ->
+            val frames = if (count == 1) listOf(all) else List(count) { idx ->
                 val ox = (idx % cols) * fw
                 val oy = (idx / cols) * fh
-                IntArray(fw * fh) { p -> all[(oy + p / fw) * w + ox + p % fw] }
+                IntArray(fw * fh).also { frame ->
+                    for (row in 0 until fh) {
+                        val start = (oy + row) * w + ox
+                        all.copyInto(frame, row * fw, start, start + fw)
+                    }
+                }
             }
             val animation = anim?.let { a ->
                 val order = ArrayList<Int>()

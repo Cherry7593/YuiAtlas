@@ -20,7 +20,7 @@ class VmapReader(private val length: Long, private val range: (offset: Long, siz
         val entries = List(header.indexCount) { VmapEntry.read(b, header.paletteOffset) }
         for (i in 1 until entries.size) require(entries[i-1].key < entries[i].key) { "Unsorted or duplicate VMAP key" }
         var end = VMAP_HEADER_SIZE.toLong()
-        for (entry in entries.sortedBy { it.dataOffset }) {
+        for (entry in entries.sortedWith { a, b -> a.dataOffset.compareTo(b.dataOffset) }) {
             require(entry.dataOffset >= end) { "Overlapping VMAP frames" }
             end = entry.dataOffset + entry.compressedSize
         }
@@ -28,7 +28,7 @@ class VmapReader(private val length: Long, private val range: (offset: Long, siz
         val n = entries.size / 5
         for ((i, e) in entries.withIndex()) {
             val base = entries[i % n].key
-            require(e.key == VmapKey(i / n, base.scX, base.scZ)) { "Incomplete LOD set" }
+            require(e.key.lodLevel == i / n && e.key.scX == base.scX && e.key.scZ == base.scZ) { "Incomplete LOD set" }
         }
         Collections.unmodifiableList(entries)
     }

@@ -18,6 +18,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder.LITTLE_ENDIAN
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.CRC32
 import kotlin.test.assertContentEquals
@@ -480,6 +481,41 @@ class ShardedRoutesTest {
                 assertEquals(x to z, decoded.scX to decoded.scZ)
             }
         }
+    }
+
+    @Test fun `hot packets and validators need no shard file and cache entries never cross generations`() {
+        val store = newStore()
+        store.put(sc(0, 0))
+        val (_, p) = serve(store)
+        val tag = store.view().shards.getValue(0 to 0).etag
+        val paths = listOf(Routes.frame(0, 0, 0), Routes.macro(2, 0, 0, 8), Routes.coords(0, 0))
+        val warm = paths.associateWith { ok(get(p, it), it).body() }
+        val file = store.dir.resolve(ShardedVmapStore.shardFileName(0, 0))
+        val worldTag = store.view().etag
+        val parked = file.resolveSibling("parked")
+        Files.move(file, parked)
+        try {
+            // Even a cold virtual map/index must not materialize a directory just to validate a tag.
+            for (url in listOf(Routes.MAP, "${Routes.BASE}/index")) {
+                assertEquals(304, get(p, url, mapOf("If-None-Match" to worldTag)).statusCode())
+                assertEquals(412, get(p, url, ifMatch("\"old\"")).statusCode())
+                assertEquals(worldTag, ok(p.exchange("HEAD", url), url).header("etag"))
+            }
+            for ((url, body) in warm) {
+                assertContentEquals(body, ok(get(p, pin(url, tag)), url).body())
+            }
+            for (url in paths + Routes.frame(4, 1, 1) + Routes.macro(4, 1, 1, 8)) {
+                assertEquals(304, get(p, url, mapOf("If-None-Match" to "W/$tag")).statusCode())
+                assertEquals(412, get(p, url, ifMatch("\"stale\"") + ("If-None-Match" to "*")).statusCode())
+            }
+        } finally {
+            Files.move(parked, file)
+        }
+        store.put(dirt.copy(scX = 0, scZ = 0))
+        for (url in paths) assertEquals(412, get(p, pin(url, tag)).statusCode())
+        val fresh = ok(get(p, paths.first()), "new frame")
+        assertNotEquals(tag, fresh.header("etag"))
+        assertContentEquals(storedFrame(store, 0, 0, 0), frameBody(fresh.body()).bytes)
     }
 
     // ------------------------------------------------------------ derived cache bounds

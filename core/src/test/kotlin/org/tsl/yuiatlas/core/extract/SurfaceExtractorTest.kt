@@ -74,6 +74,31 @@ class SurfaceExtractorTest {
     // ---- overworld ----------------------------------------------------------------------------
 
     @Test
+    fun `bulk decode matches random access across word padding invalid references and legacy packing`() {
+        val palette = List(19) { "block$it" }
+        val values = IntArray(ChunkSection.BLOCKS) { it % 32 }
+        val modern = PackedIndices.pack(values, 5)
+        for (i in modern.indices) modern[i] = modern[i] or (-1L shl 60)
+        for (data in listOf(modern, PackedIndices.packSpanning(values, 5))) {
+            val packed = PackedIndices.of(values.size, palette.size, 4, data)!!
+            val section = ChunkSection(0, palette, packed)
+            val decoded = section.decodeIndices()!!
+            for (i in values.indices) assertEquals(section.paletteIndex(i), decoded[i].toInt(), "index $i")
+        }
+    }
+
+    @Test
+    fun `missing biome sections choose the nearest edge with ties going down`() {
+        val indices = PackedIndices.of(64, 2, 0, longArrayOf(-1L shl 48))
+        fun section(y: Int) = ChunkSection(y, emptyList(), null, listOf("bottom$y", "top$y"), indices)
+        val chunk = ChunkData(0, 0, listOf(section(2), section(-2)))
+        assertEquals("top-2", chunk.biome(0, 0, 0))
+        assertEquals("bottom2", chunk.biome(0, 16, 0))
+        assertEquals("top2", chunk.biome(0, 100, 0))
+        assertEquals("bottom-2", chunk.biome(0, -100, 0))
+    }
+
+    @Test
     fun `flat world keeps only the top layer when the ring is supplied`() {
         val chunks = world(ringRange(0), ringRange(0), 0..4, biome = "minecraft:forest", blockLight = NibbleArray.constant(9)) { _, y, _ ->
             if (y <= 63) stone else air

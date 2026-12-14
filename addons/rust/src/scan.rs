@@ -403,22 +403,25 @@ fn next_window(
 ) -> (usize, HashSet<Coord>) {
     let mut need = HashSet::new();
     let mut n = 0;
+    // The 6x6 candidate ring is scratch space, not part of the retained window.
+    let mut missing = Vec::with_capacity(36);
     for &(x, z) in todo.iter().take(max_tiles) {
-        let missing: Vec<_> = (0..36)
-            .map(|i| (x * 4 + i % 6 - 1, z * 4 + i / 6 - 1))
-            .filter(|&(cx, cz)| {
-                !need.contains(&(cx, cz))
-                    && inputs
-                        .get(&(cx.div_euclid(32), cz.div_euclid(32)))
-                        .is_some_and(|r| {
-                            r.present(cx.rem_euclid(32) as u8, cz.rem_euclid(32) as u8)
-                        })
-            })
-            .collect();
+        missing.extend(
+            (0..36)
+                .map(|i| (x * 4 + i % 6 - 1, z * 4 + i / 6 - 1))
+                .filter(|&(cx, cz)| {
+                    !need.contains(&(cx, cz))
+                        && inputs
+                            .get(&(cx.div_euclid(32), cz.div_euclid(32)))
+                            .is_some_and(|r| {
+                                r.present(cx.rem_euclid(32) as u8, cz.rem_euclid(32) as u8)
+                            })
+                }),
+        );
         if n > 0 && need.len() + missing.len() > chunk_limit {
             break;
         }
-        need.extend(missing);
+        need.extend(missing.drain(..));
         n += 1;
     }
     (n, need)

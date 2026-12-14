@@ -57,6 +57,24 @@ class OverviewGridTest {
         assertContentEquals(g.states, copy.states); assertContentEquals(g.lights, copy.lights)
     }
 
+    @Test fun `exact sized overview encoding handles varint boundaries and color cache collisions`() {
+        val g = OverviewGrid(4)
+        g.present.fill(true)
+        for ((i, value) in listOf(0, 127, 128, 16383, 16384, 1 shl 21, 1 shl 28, Int.MAX_VALUE).withIndex()) {
+            g.biomes[i] = value
+            g.heights[i] = if (i % 2 == 0) 524287 else -524288
+        }
+        val decoded = OverviewGrid.decode(g.encode(), 4)
+        assertContentEquals(g.biomes, decoded.biomes)
+        assertContentEquals(g.heights, decoded.heights)
+        g.biomes.fill(0)
+        g.heights.fill(0)
+        for (i in g.states.indices) g.states[i] = if (i % 2 == 0) 1 else 1025
+        val palette = List(1026) { if (it == 1) "minecraft:stone" else "minecraft:air" }
+        val pixels = OverviewImage.render(g, 0, colors, palette, biomes)
+        for (i in pixels.indices) assertEquals(if (i % 2 == 0) 0x8c808080.toInt() else 0, pixels[i])
+    }
+
     @Test fun `parents keep the lower median of each 2x2 block`() {
         val child = OverviewGrid(4)
         intArrayOf(80, 10, 30, 20).forEachIndexed { k, h ->

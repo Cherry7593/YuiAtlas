@@ -350,6 +350,28 @@ class VanillaResourceBakerTest {
     }
 
     @Test
+    fun `missing sprite on a full cube cannot occlude neighbours`() {
+        val pack = TestPacks.Builder().withCubeTemplates()
+            .blockstate("no_sprite", """{"variants":{"":{"model":"block/no_sprite"}}}""")
+            .model("block/no_sprite", """{"parent":"block/cube_all","textures":{"all":"block/absent"}}""")
+        baker(pack).use { baker ->
+            val block = baker.bake("no_sprite")
+            assertEquals(6, block.quads.size)
+            assertTrue(block.quads.all { it.texture == BakedTexture.MISSING_ID })
+            assertFalse(block.opaqueFull)
+        }
+    }
+
+    @Test
+    fun `animated frame rows use the full source stride in a two dimensional grid`() {
+        val png = TestPacks.png(6, 4) { x, y -> gray + y * 6 + x }
+        val meta = """{"animation":{"width":3,"height":2}}""".toByteArray()
+        val texture = assertNotNull(BakedTexture.decode("grid", png, meta))
+        assertEquals(4, texture.frames.size)
+        assertContentEquals(intArrayOf(15, 16, 17, 21, 22, 23), texture.frames[3].map { it - gray }.toIntArray())
+    }
+
+    @Test
     fun `animated sprite exposes frames and first frame pixels`() {
         val red = 0xFFFF0000.toInt()
         val blue = 0xFF0000FF.toInt()

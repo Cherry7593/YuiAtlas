@@ -32,6 +32,26 @@ class PackedIndices private constructor(
         return (v and mask).toInt()
     }
 
+    /** Expand a modern section word by word, skipping high padding bits and the unused tail. */
+    internal fun decodeSection(paletteSize: Int): ShortArray {
+        if (spanning || size != ChunkSection.BLOCKS) {
+            return ShortArray(ChunkSection.BLOCKS) { i -> get(i).let { if (it in 0 until paletteSize) it else 0 }.toShort() }
+        }
+        val out = ShortArray(size)
+        var i = 0
+        for (word in data) {
+            var remaining = word
+            val end = minOf(i + perLong, size)
+            while (i < end) {
+                val v = (remaining and mask).toInt()
+                if (v in 0 until paletteSize) out[i] = v.toShort()
+                remaining = remaining ushr bits
+                i++
+            }
+        }
+        return out
+    }
+
     fun toIntArray(): IntArray = IntArray(size) { get(it) }
 
     companion object {

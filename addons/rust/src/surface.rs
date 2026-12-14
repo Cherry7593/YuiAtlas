@@ -118,6 +118,7 @@ struct BlockSec<'a> {
     indices: Option<&'a [u16]>,
     flags: Vec<u8>,
     all_air: bool,
+    all_opaque: bool,
 }
 
 impl BlockSec<'_> {
@@ -191,6 +192,7 @@ impl<'a> ChunkView<'a> {
                         indices: None,
                         flags: vec![AIR],
                         all_air: true,
+                        all_opaque: false,
                     },
                     Some(s) => {
                         let flags: Vec<u8> =
@@ -201,6 +203,7 @@ impl<'a> ChunkView<'a> {
                         BlockSec {
                             palette: &s.states,
                             indices,
+                            all_opaque: flags.iter().all(|f| f & OPAQUE != 0),
                             flags,
                             all_air,
                         }
@@ -527,11 +530,18 @@ impl<'a> Job<'a> {
             }
 
             let seg_top = y;
-            let mut run = 0;
-            while y >= v.min_y && v.flags(lx, y, lz, end) & OPAQUE != 0 {
-                run += 1;
+            while y >= v.min_y {
+                let sec = v.block_sec(y >> 4);
+                if sec.all_opaque {
+                    y = (y & !15) - 1;
+                    continue;
+                }
+                if sec.flags[sec.entry(block_index(lx, y & 15, lz))] & OPAQUE == 0 {
+                    break;
+                }
                 y -= 1;
             }
+            let run = seg_top - y;
             if y < v.min_y {
                 return seg_top;
             }

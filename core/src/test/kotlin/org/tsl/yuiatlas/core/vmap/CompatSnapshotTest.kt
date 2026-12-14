@@ -41,6 +41,31 @@ class CompatSnapshotTest {
         chunks.forEach { assertChunk(it, c.reader.readSuperChunk(it.scX, it.scZ)) }
     }
 
+    @Test fun `readInto overwrites holes and only the requested slice for real and virtual snapshots`() = withDir { dir ->
+        val store = ShardedVmapStore(dir)
+        store.put(sc(0, 0, "minecraft:stone"))
+        store.put(sc(0, 0, "minecraft:dirt"))
+        store.put(sc(65, 3, "minecraft:sand"))
+        fun check(s: VmapSnapshot) {
+            val expected = s.read(0, s.length.toInt())
+            val dest = ByteArray(263)
+            for (at in expected.indices step 251) {
+                dest.fill(42)
+                val n = minOf(251, expected.size - at)
+                s.readInto(at.toLong(), dest, 7, n)
+                assertContentEquals(expected.copyOfRange(at, at + n), dest.copyOfRange(7, 7 + n))
+                assertEquals(42, dest[6].toInt())
+                assertEquals(42, dest[7 + n].toInt())
+            }
+            s.readInto(s.length, dest, dest.size, 0)
+            assertFailsWith<IllegalArgumentException> { s.readInto(s.length, dest, 0, 1) }
+            assertFailsWith<IllegalArgumentException> { s.readInto(0, dest, Int.MAX_VALUE, 1) }
+            assertFailsWith<IllegalArgumentException> { s.readInto(0, dest, 0, -1) }
+        }
+        store.snapshot(::check)
+        store.shardSnapshot(0, 0, ::check)
+    }
+
     @Test fun `crc32Combine equals the CRC32 of the concatenation`() {
         val rnd = Random(3)
         for (sizes in listOf(0 to 0, 0 to 5, 7 to 0, 1 to 1, 40 to 4000, 12345 to 99999)) {
@@ -71,6 +96,7 @@ class CompatSnapshotTest {
             assertEquals(v0.generation + 1, v1.generation, "exactly one publish per putAll")
             assertNotEquals(v0.etag, v1.etag)
             val after = compat(store)
+            assertEquals(after.length, store.compatMetadata().length)
             assertEquals(v1.etag, after.etag); assertEquals(v1.generation, after.header.generation)
             assertTrue(after.header.paletteOffset >= before.length, "append: new paletteOffset >= previous length")
             // Bytes below the previous paletteOffset are unchanged: every unchanged frame is readable at its old offset.
