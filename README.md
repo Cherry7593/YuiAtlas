@@ -6,10 +6,19 @@
 
 **A lightweight, high-definition 3D voxel web map for Paper & Folia.**
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-map.zenoxs.cn-f59e0b)](https://map.zenoxs.cn)
 [![CI](https://github.com/Cherry7593/YuiAtlas/actions/workflows/ci.yml/badge.svg)](https://github.com/Cherry7593/YuiAtlas/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Cherry7593/YuiAtlas?include_prereleases&label=release)](https://github.com/Cherry7593/YuiAtlas/releases)
+[![Release](https://img.shields.io/github/v/release/Cherry7593/YuiAtlas?label=release)](https://github.com/Cherry7593/YuiAtlas/releases)
 [![Paper / Folia](https://img.shields.io/badge/Paper%20%2F%20Folia-26.2%2B-0ea5e9)](https://papermc.io)
 [![License](https://img.shields.io/github/license/Cherry7593/YuiAtlas)](LICENSE)
+
+<br />
+
+<img src="docs/screenshots/dusk-castle-ui.webp" alt="YuiAtlas 3D web map — dusk view of snow fortress, floating sky station, and tactical HUD" width="100%" />
+
+<img src="docs/screenshots/night-village-3d.webp" alt="YuiAtlas 3D web map — night lighting, lanterns, viaduct, and live player avatars" width="100%" />
+
+*Captured live on a production Folia survival server — try the [**Live Demo**](https://map.zenoxs.cn).*
 
 </div>
 
@@ -20,9 +29,9 @@ YuiAtlas replaces millions of pre-baked tile files with compact, Zstd-compressed
 ### Why YuiAtlas
 
 - **Compact, shard-based storage** — Each `.vmap` shard packs `64×64` superchunks (`4,096×4,096` blocks) across LOD0–LOD4 into a single append-only file. On production Overworld regions, Zstd-19 output is **~9× smaller** and **thousands of times fewer files** than 3D mesh tile maps, with zero tiny-file inode bloat.
-- **Vanilla-accurate 3D** — Exact vanilla JSON block models (`blockstates` + `models/block`), lossless texture atlases, real sky & block lighting, biome tinting, real-time 2048 sun shadows, and multi-story floating-structure underlay so sky builds never collapse into solid pillars in far LODs.
-- **Seamless 5-tier streaming** — Instant `512×512` / `1024×1024` macro tiles (LOD1–LOD4) cover the horizon in a handful of requests, refining smoothly to true 1×1×1 LOD0 around your camera with **Ultra / Fancy / Fast** quality presets and 3D orbit, 2D top-down, and free-fly modes.
-- **Whole-world overview** — Zoom out to 100 000 blocks: a satellite-style 2D tile pyramid (top colours + hillshade, generated in the background and cached on disk) paints the ground under the 3D terrain, which fades out above 3 000 blocks so high views cost a few image requests instead of hundreds of meshes.
+- **Vanilla-accurate 3D & real-time atmosphere** — Exact vanilla JSON block models (`blockstates` + `models/block`), lossless texture atlases, real sky & block lighting, biome tinting, 2048 real-time sun shadows, and multi-story floating-structure underlay so sky builds never collapse into solid pillars in far LODs.
+- **Seamless 3D-to-2D overview & night city lights** — Crisp 1×1×1 LOD0 and 2×2 LOD1 near the camera transition smoothly into a satellite-style 2D tile pyramid above `650–1,050` blocks, sharing the exact same real-time day/dusk/night/weather lighting and illuminating lit player towns in warm amber from orbit.
+- **Fast, GPU-friendly WebGL2 viewer** — Zero-framework TypeScript renderer with a multi-Worker mesh pool, responsive industrial HUD, 3D orbit / 2D top-down / free-fly modes, live player avatars, idle frame throttling, and zero live `backdrop-filter` blur overhead.
 - **Drop-in single Jar + Rust companion** — One `~4.4 MB` Folia-native plugin Jar with an embedded HTTP/WebSocket server and public plugin integration API (`YuiAtlasApi`), paired with an out-of-process Rust scanner (`yuiatlas-scan`) that shares the open `.vmap` v1 format byte-for-byte.
 
 ---
