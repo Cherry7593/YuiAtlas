@@ -92,16 +92,17 @@ class PaperLiveCollector(
         val uuid = player.uniqueId
         val collector = owner
         val scheduled = try {
-            player.scheduler.execute(
-                plugin,
-                {
-                    val target = collector.get()
-                    if (target != null && target.running && !round.isFinished &&
-                        round.report(uuid, target.capture(player, spec))) target.publishAsync(round)
-                },
-                { if (round.report(uuid, null)) collector.get()?.publishAsync(round) }, // retired: quit / removed
-                1L,
-            )
+            host.pendingTasks.schedule { done ->
+                player.scheduler.run(
+                    plugin,
+                    {
+                        val target = collector.get()
+                        if (done() && target != null && target.running && !round.isFinished &&
+                            round.report(uuid, target.capture(player, spec))) target.publishAsync(round)
+                    },
+                    { if (done() && round.report(uuid, null)) collector.get()?.publishAsync(round) },
+                )
+            }
         } catch (t: Throwable) {
             false
         }

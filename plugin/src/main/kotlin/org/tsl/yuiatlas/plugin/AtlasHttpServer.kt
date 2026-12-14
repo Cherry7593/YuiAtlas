@@ -53,7 +53,7 @@ class AtlasHttpServer(
     private val state = AtomicInteger(NEW)
     private val running = { state.get() == RUNNING }
     internal val worlds = HttpWorldRoutes(api, limits, running)
-    private val workers = Thread.ofVirtual().name("YuiAtlas-http-", 0).factory()
+    private val workers = Thread.ofVirtual().inheritInheritableThreadLocals(false).name("YuiAtlas-http-", 0).factory()
 
     /** 正在处理的 HTTP 请求数（已收到请求首字节、响应未结束；升级为 WebSocket 后不再计入） */
     private val activeRequests = AtomicInteger()
@@ -111,15 +111,15 @@ class AtlasHttpServer(
                 val address = if (bind.isBlank()) InetSocketAddress(port) else InetSocketAddress(bind.trim(), port)
                 ss.bind(address, limits.backlog)
                 val sweep = maxOf(100L, minOf(1_000L, limits.writeStallMillis / 4))
-                val sched = Executors.newSingleThreadScheduledExecutor { r ->
-                    Thread(r, "YuiAtlas-http-reaper").apply { isDaemon = true }
-                }
+                val sched = Executors.newSingleThreadScheduledExecutor(
+                    Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon().name("YuiAtlas-http-reaper").factory(),
+                )
                 sweeper = sched
                 sched.scheduleWithFixedDelay({ reapStalled() }, sweep, sweep, TimeUnit.MILLISECONDS)
                 server = ss
                 reaper = sched
                 state.set(RUNNING)
-                acceptor = Thread.ofPlatform().daemon(true).name("YuiAtlas-http-accept").start { acceptLoop(ss) }
+                acceptor = Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon(true).name("YuiAtlas-http-accept").start { acceptLoop(ss) }
             } catch (e: Throwable) {
                 state.set(CLOSED)
                 server = null

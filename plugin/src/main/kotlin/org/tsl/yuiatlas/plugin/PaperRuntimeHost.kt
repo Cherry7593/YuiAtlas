@@ -20,6 +20,7 @@ class ActiveAtlas(
     /** A delayed region task must not hold up either a reload or a disable. */
     fun close() {
         ShutdownSteps.run(listOf(
+            ShutdownSteps.Step("stop pipeline") { runtime.pipeline.beginShutdown() },
             ShutdownSteps.Step("capture") { capture.close() },
             ShutdownSteps.Step("runtime") { runtime.close() },
         ))?.let { throw it }
@@ -60,7 +61,7 @@ class GenerationToken internal constructor() {
  *   so two generations never hold the port or the stores at the same time.
  * - [shutdown] and publishing are mutually exclusive (one lock): after [shutdown] nothing is published
  *   any more, and an instance that was still being built is closed by the lifecycle thread instead of
- *   being published. [shutdown] waits (bounded) for that close, so no port outlives it.
+ *   being published. [shutdown] waits for that close, so no port outlives it.
  * - [withActive] runs on the same thread, so a command can never interleave with a generation handover:
  *   it sees either the old generation before it is closed or the new one after it was published.
  */
@@ -104,12 +105,15 @@ internal class GenerationLifecycle<T : Any>(
             val current = synchronized(lock) {
                 if (closed || requested != request) null else GenerationToken().also { token = it }
             } ?: return@submit null
-            val next = try {
-                build(current)
-            } catch (e: GenerationCancelledException) {
-                return@submit null // build cleaned up after itself
-            }
+            // Construction can migrate stores and commit the shared bake cache. Keep the same
+            // barrier through publication or disposal, even before a slot exists.
             synchronized(handover) {
+                val next = try {
+                    current.check("building")
+                    build(current)
+                } catch (e: GenerationCancelledException) {
+                    return@submit null // build cleaned up after itself
+                }
                 val ok = synchronized(lock) {
                     if (closed || current.isCancelled) false else {
                         slot = next
@@ -145,15 +149,14 @@ internal class GenerationLifecycle<T : Any>(
     fun <R> withActive(action: (T?) -> R): CompletableFuture<R> = submit { synchronized(handover) { action(active) } }
 
     /**
-     * Stops publishing, closes the active generation on the calling thread and waits up to
-     * [awaitSeconds] for queued lifecycle work (which now sees the shutdown and closes whatever it
-     * built). Returns `false` when the lifecycle thread did not finish in time.
+     * Stops publication, waits for in-progress writes/build disposal and closes the active generation.
+     * Only the remaining executor tail is bounded by [awaitSeconds]; false means it did not terminate.
      */
     fun shutdown(awaitSeconds: Long = 30): Boolean {
         beginShutdown()
         executor.shutdown()
         // Do not hand off the files while a command or detached writer is still committing.
-        // Builds run outside this gate, observe cancellation, and have a bounded drain below.
+        // In-progress builds observe cancellation at checkpoints; only the executor tail is timed.
         synchronized(handover) { retire() }
         return try {
             // Never interrupt lifecycle IO or silently drop queued command futures.
@@ -289,7 +292,10 @@ class PaperRuntimeHost(
                 log.log(Level.SEVERE, "YuiAtlas failed to start", t)
             }
             val shuttingDown = lifecycle.isShutdown
-            if (shuttingDown) closeQuietly(t) { capture?.close() }
+            if (shuttingDown) {
+                closeQuietly(t) { runtime?.pipeline?.beginShutdown() }
+                closeQuietly(t) { capture?.close() }
+            }
             closeQuietly(t) { runtime?.close() }
             if (!shuttingDown) closeQuietly(t) { capture?.close() }
             throw t
@@ -334,13 +340,36 @@ class PaperRuntimeHost(
      * First step of onDisable: no generation is published or visible any more and a build in progress
      * stops at its next checkpoint. Cheap and non-blocking; [shutdown] does the closing.
      */
-    fun beginShutdown() = lifecycle.beginShutdown()
-
-    /**
-     * Called from onDisable: stops publishing, closes the current generation and waits for pending
-     * lifecycle work (a generation still being built is closed, never published).
-     */
-    fun shutdown() {
-        if (!lifecycle.shutdown(30)) plugin.logger.warning("YuiAtlas lifecycle tasks did not finish in time")
+    fun beginShutdown() {
+        lifecycle.beginShutdown()
+        pendingTasks.close()
     }
+
+    internal val pendingTasks = PendingFoliaTasks()
+
+    private val drain = HotUnloadDrain {
+        check(lifecycle.shutdown(30)) { "YuiAtlas lifecycle tasks did not finish in time" }
+    }
+
+    fun prepareHotUnload(): CompletableFuture<Void> = drain.prepare()
+
+    /** Normal disable starts the same drain. Never hand a still-writing store to a replacement. */
+    fun shutdown() = drain.finish()
+}
+
+/**
+ * Only the reloader's view may time out. Cancelling a store commit or treating a timed-out future as
+ * the actual close barrier would allow two generations to write the same files. No common-pool task
+ * or server scheduler is needed to make progress while the global region waits.
+ */
+internal class HotUnloadDrain(private val timeoutMillis: Long = 2_300, private val close: () -> Unit) {
+    private val completion by lazy {
+        CompletableFuture.runAsync({ close() }) { task ->
+            Thread.ofVirtual().inheritInheritableThreadLocals(false).name("YuiAtlas-unload").start(task)
+        }
+    }
+    private val bounded by lazy { completion.copy().orTimeout(timeoutMillis, TimeUnit.MILLISECONDS) }
+
+    fun prepare(): CompletableFuture<Void> = bounded
+    fun finish() { completion.join() }
 }

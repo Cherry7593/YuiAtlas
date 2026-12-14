@@ -53,7 +53,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     @Volatile private var http: AtlasHttpServer? = null
     /** 2D 俯视瓦片：后台低优先级线程生成，缓存落在 `data/overview/<world>/` */
     private val overviewTiles = OverviewService(data.resolve("overview"), warn = warn)
-    private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("YuiAtlas-resources").factory())
+    private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon().name("YuiAtlas-resources").factory())
     val markerStore: MarkerStore = MarkerStore(data.resolve("markers.json"), ::markersChanged)
     val pipeline = MapPipeline(worlds, threads, flushSeconds, compactRatio, capture, ::published, warn)
     /** Worlds with a pending `marker_sets_updated`: bursts of API writes within [MARKER_SETS_DEBOUNCE_MS] become one push. */
@@ -206,6 +206,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         ShutdownSteps.run(listOf(
             ShutdownSteps.Step("detach") { extensions.detach(onMarkerSets) },
             ShutdownSteps.Step("stop refresh") { packWatch.shutdown() },
+            ShutdownSteps.Step("stop scans and captures") { pipeline.beginShutdown() },
+            ShutdownSteps.Step("stop overview jobs") { overviewTiles.beginShutdown() },
             ShutdownSteps.Step("HTTP") { try { http?.close() } finally { http = null } },
             ShutdownSteps.Step("pipeline") { pipeline.close() },
             ShutdownSteps.Step("overview") { overviewTiles.close() },

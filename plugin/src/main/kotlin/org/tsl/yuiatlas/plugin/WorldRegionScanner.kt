@@ -87,7 +87,10 @@ class WorldRegionScanner(
      * cannot be read at all (open failure, truncated header, unattributable problem) throws [IOException]
      * so the caller skips the whole region instead of writing an empty or partial result.
      */
-    fun scanRegion(rx: Int, rz: Int): RegionScan {
+    fun scanRegion(rx: Int, rz: Int): RegionScan = scanRegion(rx, rz) {}
+
+    /** Checkpoints throw on cancellation; never return a partially extracted region to the writer. */
+    internal fun scanRegion(rx: Int, rz: Int, checkpoint: () -> Unit): RegionScan {
         val file = regionFile(rx, rz) ?: return RegionScan(rx, rz, emptyList(), 0, emptyList())
         val errors = ArrayList<String>()
         val failed = HashSet<Pair<Int, Int>>()
@@ -95,6 +98,7 @@ class WorldRegionScanner(
         val chunks = HashMap<Pair<Int, Int>, ChunkData>(1200)
         val sourceStates = HashSet<String>()
         main.forEachChunk { chunk ->
+            checkpoint()
             chunks[chunk.x to chunk.z] = chunk
             // One distinct set per region, not a sequence and distinct set per chunk. Exclude halo palettes.
             for (section in chunk.sections) sourceStates.addAll(section.palette)
@@ -114,11 +118,13 @@ class WorldRegionScanner(
                 halo += (x0 + i) to (z0 - 1); halo += (x0 + i) to (z0 + 32)
                 if (i in 0..31) { halo += (x0 - 1) to (z0 + i); halo += (x0 + 32) to (z0 + i) }
             }
+            checkpoint()
             readChunks(halo, chunks, errors, failed)
         }
         val out = ArrayList<SuperChunkData>(64)
         var withheld = 0
         for (sz in 0 until 8) for (sx in 0 until 8) {
+            checkpoint()
             val scX = rx * 8 + sx; val scZ = rz * 8 + sz
             if (failed.isNotEmpty() && ring(scX, scZ).any { it in failed }) {
                 if (hasInner(scX, scZ, chunks) || inner(scX, scZ).any { it in failed }) withheld++

@@ -18,7 +18,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Live chunk capture for the map pipeline.
@@ -67,9 +66,9 @@ class ChunkSnapshotAdapter(
             return result
         }
         try {
-            plugin.server.regionScheduler.execute(plugin, world, chunkX, chunkZ) {
+            val task = plugin.server.regionScheduler.run(plugin, world, chunkX, chunkZ) {
                 try {
-                    if (snapshot.isDone) return@execute // do not capture the adapter in a stalled region task
+                    if (snapshot.isDone) return@run
                     if (!world.isChunkLoaded(chunkX, chunkZ)) snapshot.complete(null)
                     else {
                         val snap = world.getChunkAt(chunkX, chunkZ).getChunkSnapshot(false, true, false)
@@ -80,6 +79,9 @@ class ChunkSnapshotAdapter(
                     snapshot.completeExceptionally(t)
                 }
             }
+            // Cancelling the future alone leaves a plugin-defined callback in a stalled region.
+            // whenComplete also covers close racing the scheduler's return.
+            snapshot.whenComplete { _, failure -> if (failure != null) task.cancel() }
         } catch (e: Throwable) {
             // Scheduler failure is not evidence that disk is up to date.
             result.completeExceptionally(e)
@@ -121,28 +123,18 @@ class ChunkSnapshotAdapter(
     override fun close() {
         closed = true
         for (f in pending.toTypedArray()) f.completeExceptionally(CaptureClosedException())
-        executor.shutdown()
-        var interrupted = false
-        try {
-            if (executor.awaitTermination(10, TimeUnit.SECONDS)) return
-        } catch (_: InterruptedException) {
-            interrupted = true
-        }
+        // All results have failed; queued conversions have no consumers. No store IO runs here.
         executor.shutdownNow()
         try {
             executor.awaitTermination(2, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
-            interrupted = true
-        } finally {
-            if (interrupted) Thread.currentThread().interrupt()
+            Thread.currentThread().interrupt()
         }
     }
 
     companion object {
-        fun daemonFactory(prefix: String): ThreadFactory {
-            val n = AtomicInteger()
-            return ThreadFactory { r -> Thread(r, "$prefix-${n.incrementAndGet()}").apply { isDaemon = true } }
-        }
+        fun daemonFactory(prefix: String): ThreadFactory =
+            Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon().name("$prefix-", 1).factory()
     }
 }
 
