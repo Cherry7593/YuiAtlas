@@ -116,7 +116,7 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 /* After the hover rules so a held press shows the pressed tint even under the pointer. */
 :where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):not([aria-pressed=true]):not([aria-expanded=true]):not([aria-selected=true]):active) { background-color: var(--active); }
 @media (prefers-reduced-motion: no-preference) {
-  :where(.corner, .controls, .dock, .panel, .zoom, .hint, #flight, .ext-layer) :where(button, select, .search, .switch input),
+  :where(.corner, .controls, .dock, .panel, .zoom, .hint, #flight, .ext-popup) :where(button, select, .search, .switch input),
   .panel .switch input::before { transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease), box-shadow 140ms var(--ease), transform 140ms var(--ease); }
 }
 

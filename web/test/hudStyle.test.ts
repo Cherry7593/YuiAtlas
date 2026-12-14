@@ -135,6 +135,11 @@ describe('hud.css guard rails', () => {
     expect(css).toContain('forced-colors: active');
   });
 
+  it('never transitions transform on map-projected extension POI pins (prevents drag lag/wobble)', () => {
+    expect(block('.ext-layer .ext-poi')).toContain('transition: none;');
+    expect(css).not.toMatch(/:where\([^)]*\.ext-layer[^)]*\)\s*:where\([^)]*button[^)]*\)[^{]*\{[^}]*transition:[^}]*transform/);
+  });
+
   it('defaults the page title to the open-source name', () => {
     expect(html).toContain('<title>YuiAtlas 3D 地图</title>');
     expect(html).toContain('<h1>YuiAtlas 3D 地图</h1>');
