@@ -11,6 +11,8 @@ import { createOverviewTextures, program, resourceScope } from './webgl2/resourc
 import { MAIN_FS, MAIN_VS, OVERVIEW_FS, OVERVIEW_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
 import { createShadowMap } from './webgl2/shadows';
 
+const BLOCK_COLOR: Vec3 = [1.0, 0.8, 0.56];
+
 export { DETAIL_FADE_IN_MS, DETAIL_FADE_OUT_MS, MACRO_FADE_IN_MS, MACRO_CROSSFADE_MS } from './webgl2/drawLists';
 export { SHADOW_CASTER_RADIUS, SHADOW_CASTER_MAX_LOD, SHADOW_ANCHOR_STEP, SHADOW_CASTER_THROTTLE_MS } from './webgl2/shadows';
 
@@ -249,8 +251,14 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
         ground.use();
         gl.disable(gl.CULL_FACE);
         gl.uniformMatrix4fv(ground.u('uViewProj'), false, vp);
-        const day = 1 - env.night;
-        gl.uniform3f(ground.u('uLight'), 0.35 + 0.65 * day, 0.37 + 0.63 * day, 0.45 + 0.55 * day);
+        // Warm the relief around sunrise/sunset; skyless worlds use their fixed dimension tint.
+        const n = env.night;
+        const dusk = 4 * n * (1 - n) * (settings.raining ? 0.2 : 1);
+        if (env.skyless) gl.uniform3f(ground.u('uLight'), ...env.ambient);
+        else gl.uniform3f(ground.u('uLight'), 1 - 0.8 * n + 0.22 * dusk, 1 - 0.76 * n, 1 - 0.64 * n - 0.19 * dusk);
+        gl.uniform1f(ground.u('uNight'), n);
+        gl.uniform1f(ground.u('uSkyless'), +env.skyless);
+        gl.uniform3fv(ground.u('uBlockColor'), BLOCK_COLOR);
         gl.uniform3fv(ground.u('uFogColor'), env.horizon);
         const fogEnd = Math.min(far, Math.max(focusDistance, tiles.y < e[1] ? e[1] - tiles.y : 0) * 1.8 + 2800);
         gl.uniform2f(ground.u('uFog'), fogEnd * 0.66, fogEnd);
@@ -283,7 +291,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       gl.uniform3fv(main.u('uSunDir'), env.sun);
       gl.uniform3fv(main.u('uSunColor'), env.direct);
       gl.uniform3fv(main.u('uAmbient'), env.ambient);
-      gl.uniform3f(main.u('uBlockColor'), 1.0, 0.8, 0.56);
+      gl.uniform3fv(main.u('uBlockColor'), BLOCK_COLOR);
       gl.uniform1f(main.u('uSkyless'), +env.skyless);
       gl.uniform3fv(main.u('uFogColor'), env.horizon);
       // Voxy-style distant clarity: keep near & mid-field fog-free and push horizon fade far out.

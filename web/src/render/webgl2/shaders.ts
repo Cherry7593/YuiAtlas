@@ -415,6 +415,9 @@ export const OVERVIEW_FS = /* glsl */ `#version 300 es
 precision highp float;
 uniform sampler2D uMap;
 uniform vec3 uLight;
+uniform vec3 uBlockColor;
+uniform float uNight;
+uniform float uSkyless;
 uniform vec3 uFogColor;
 uniform vec2 uFog;
 in vec2 vUV;
@@ -423,7 +426,13 @@ out vec4 outColor;
 void main() {
   vec4 t = texture(uMap, vUV);
   if (t.a < 0.5) discard;
-  vec3 color = t.rgb * uLight;
+  // v2 alpha is data, not opacity. Filtering unlit terrain against a hole cannot create light.
+  float bl = clamp((t.a - 140.0 / 255.0) / (115.0 / 255.0), 0.0, 1.0);
+  float lamps = uSkyless > 0.5 ? 0.72 : smoothstep(0.0, 0.8, uNight);
+  float peak = smoothstep(0.80, 1.0, bl);
+  // Preserve the surface albedo under lamps; add amber radiance so even dark roads read from orbit.
+  vec3 color = t.rgb * (uLight + uBlockColor * (bl * lamps + 0.025 * peak));
+  color += vec3(0.58, 0.32, 0.09) * bl * bl * lamps;
   color = color / (1.0 + max(color - vec3(0.85), vec3(0.0)) * 0.38);
   float fog = smoothstep(uFog.x, uFog.y, length(vRel));
   outColor = vec4(mix(color, uFogColor, fog * fog), 1.0);

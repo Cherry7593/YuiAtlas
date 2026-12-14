@@ -108,6 +108,7 @@ export function firstViewPlan(camera: Camera, options: WorldStreamOptions = {}, 
   const found: (FirstViewTile & { priority: number })[] = [];
   const add = (lod: number, span: number, mx: number, mz: number, d: number) => {
     const size = span * SUPER_CHUNK;
+    if (options.maxMacroLod !== undefined && lod > options.maxMacroLod) return;
     found.push({ lod, span, mx, mz, priority: forwardPriority(eye, fwd, fl, mx * size, mz * size, size, d) });
   };
   const a0 = Math.floor((cx - radius) / MACRO_GROUP), a1 = Math.floor((cx + radius) / MACRO_GROUP);
@@ -158,6 +159,7 @@ export class StreamPlanner {
   private macroLodRanges: readonly number[];
   private macroViewDistance: number;
   private macroMaxRadius: number;
+  maxMacroLod: number | undefined;
   /** Smoothed horizontal focus motion (blocks/ms) and the resulting lookahead offset. */
   private readonly motion = { x: NaN, z: NaN, t: 0, movedAt: 0, vx: 0, vz: 0 };
   private readonly lead: [number, number] = [0, 0];
@@ -172,6 +174,7 @@ export class StreamPlanner {
     this.macroLodRanges = options.macroLodRanges ?? MACRO_LOD_RANGES;
     this.macroViewDistance = options.macroViewDistance ?? MACRO_VIEW_DISTANCE;
     this.macroMaxRadius = options.macroMaxRadius ?? MACRO_MAX_RADIUS;
+    this.maxMacroLod = options.maxMacroLod;
   }
 
   setOptions(options: WorldStreamOptions): void {
@@ -179,6 +182,7 @@ export class StreamPlanner {
     if (options.maxDetail !== undefined) this.maxDetail = options.maxDetail;
     if (options.macroLodRanges !== undefined) this.macroLodRanges = options.macroLodRanges;
     if (options.macroViewDistance !== undefined) this.macroViewDistance = options.macroViewDistance;
+    if ('maxMacroLod' in options) this.maxMacroLod = options.maxMacroLod;
     if (options.macroMaxRadius !== undefined) this.macroMaxRadius = options.macroMaxRadius;
   }
 
@@ -358,6 +362,7 @@ export class StreamPlanner {
     const a0 = Math.max(mb.a0, Math.floor((cx - outer) / MACRO_GROUP)), a1 = Math.min(mb.a1, Math.floor((cx + outer) / MACRO_GROUP));
     const b0 = Math.max(mb.b0, Math.floor((cz - outer) / MACRO_GROUP)), b1 = Math.min(mb.b1, Math.floor((cz + outer) / MACRO_GROUP));
     const want = (key: string, group: string, span: number, mx: number, mz: number, lod: number, d: number) => {
+      if (this.maxMacroLod !== undefined && lod > this.maxMacroLod) return;
       const size = span * SUPER_CHUNK;
       let priority = forwardPriority(eye, fwd, fl, mx * size, mz * size, size, d);
       if (!residents.has(key)) priority *= 0.5;

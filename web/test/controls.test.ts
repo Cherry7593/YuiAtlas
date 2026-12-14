@@ -29,14 +29,14 @@ function drag(g: Gestures, button: number, from: [number, number], to: [number, 
 }
 
 describe('BlueMap-style camera', () => {
-  it('opens high above the map (860 blocks), looking down at -58°', () => {
+  it('opens high above the map (720 blocks), looking down at -58°', () => {
     const c = new Camera();
-    expect(c.distance).toBe(860);
-    expect(START_DISTANCE).toBe(860);
+    expect(c.distance).toBe(720);
+    expect(START_DISTANCE).toBe(720);
     expect(c.pitch).toBeCloseTo(START_PITCH, 6);
     expect(START_PITCH / DEG).toBeCloseTo(-58, 6);
     expect(autoPitch(START_DISTANCE) / DEG).toBeCloseTo(-58, 0);
-    expect(c.eye()[1] - c.target[1]).toBeGreaterThan(700);
+    expect(c.eye()[1] - c.target[1]).toBeCloseTo(611, 0);
     expect(MAX_DISTANCE).toBe(100_000);
     expect(c.far).toBeGreaterThan(c.distance * 2);
   });
@@ -69,7 +69,8 @@ describe('BlueMap-style camera', () => {
       expect(prev - p).toBeLessThan(2 * DEG); // no jump
       prev = p;
     }
-    expect(autoPitch(AUTO_TOP_START) / DEG).toBeCloseTo(-62, 0);
+    expect([AUTO_TOP_START, AUTO_TOP_END]).toEqual([950, 1500]);
+    expect(autoPitch(AUTO_TOP_START)).toBe(autoPitch(AUTO_TOP_START, false));
     expect(autoPitch(AUTO_TOP_END)).toBeCloseTo(TOP_PITCH, 6);
     const { camera: c } = rig(0, 0, 800);
     c.rotate(0, 60); // hand tilt (flatter)

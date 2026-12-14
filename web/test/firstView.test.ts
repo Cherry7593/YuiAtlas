@@ -427,7 +427,7 @@ function firstRequests(camera: Camera, options: WorldStreamOptions, maxMacroTask
 
 describe('firstViewPlan', () => {
   const views: [string, () => Camera][] = [
-    ['the 860-block opening view', () => { const c = new Camera(); c.jumpTo([137, 64, -420], START_DISTANCE); return c; }],
+    ['the 720-block opening view', () => { const c = new Camera(); c.jumpTo([137, 64, -420], START_DISTANCE); return c; }],
     ['a 160-block deep link', () => { const c = new Camera(); c.jumpTo([-1900, 70, 333], 160); return c; }],
     ['a tilted far overview', () => { const c = new Camera(); c.jumpTo([40, 64, 40], 3000); c.yaw = 1.1; c.pitch = -0.5; c.settle(); return c; }],
   ];

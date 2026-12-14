@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { emptyMesh, type MeshResult } from '../src/mesh/vertex';
 import { overviewEtag, sha256Hex, tileBlocks, tileShards, type OverviewMember } from '../src/net/overview';
 import type { ShardView } from '../src/net/shards';
 import { HttpError } from '../src/net/api';
 import { MapUpdates } from '../src/net/mapUpdates';
+import { MacroIndex } from '../src/stream/streamIndex';
+import { StreamMemory } from '../src/stream/streamMemory';
+import { firstViewPlan, StreamPlanner } from '../src/stream/streamPlanner';
 import { WorldView } from '../src/stream/worldView';
 import { CancelledError, VmapClient, type ClientState, type FrameData, type MacroData, type OverviewTileBody, type SnapshotChange } from '../src/net/vmapClient';
 import { Camera, MAX_DISTANCE } from '../src/render/camera';
@@ -99,8 +102,8 @@ describe('composite tile version', () => {
   it('matches the server (SHA-256 over resourcesHash, tile and member shard ETags)', () => {
     expect(sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
     expect(sha256Hex('a'.repeat(1000))).toHaveLength(64);
-    // Same vector as the Kotlin side builds from `yuiatlas-overview-v1:res1:2:0:-1` + two members.
-    expect(overviewEtag('res1', 2, 0, -1, [{ x: 0, z: -2, etag: '"a"' }, { x: 0, z: -1, etag: '"b"' }])).toBe('"o27218de1c2c0fae66de8764e443395fc"');
+    // Same vector as the Kotlin side builds from `yuiatlas-overview-v2:res1:2:0:-1` + two members.
+    expect(overviewEtag('res1', 2, 0, -1, [{ x: 0, z: -2, etag: '"a"' }, { x: 0, z: -1, etag: '"b"' }])).toBe('"oe62e693a7ee2eb9c3c4d168dec9f9528"');
     expect(tileShards(0, -3, 5)).toEqual({ sx: -2, sz: 2, n: 1 });
     expect(tileShards(3, -1, 2)).toEqual({ sx: -4, sz: 8, n: 4 });
     expect(tileBlocks(0)).toBe(2048);
@@ -110,15 +113,16 @@ describe('composite tile version', () => {
 
 describe('height bands and level choice', () => {
   it('3D is opaque low, dithers in between the bands and is gone above them', () => {
+    expect([OVERVIEW_BLEND_HEIGHT, OVERVIEW_ONLY_HEIGHT]).toEqual([650, 1050]);
     expect(terrainAlpha(0)).toBe(1);
     expect(terrainAlpha(OVERVIEW_BLEND_HEIGHT)).toBe(1);
     expect(terrainAlpha(OVERVIEW_ONLY_HEIGHT)).toBe(0);
     expect(terrainAlpha(1e9)).toBe(0);
     expect(terrainAlpha((OVERVIEW_BLEND_HEIGHT + OVERVIEW_ONLY_HEIGHT) / 2)).toBeCloseTo(0.5, 6);
     let prev = 1;
-    for (let h = OVERVIEW_BLEND_HEIGHT; h <= OVERVIEW_ONLY_HEIGHT; h += 25) {
+    for (let h = 660; h <= 1050; h += 10) {
       const a = terrainAlpha(h);
-      expect(a).toBeLessThanOrEqual(prev);
+      expect(a).toBeLessThan(prev);
       expect(prev - a).toBeLessThan(0.05); // smooth: no visible step while zooming
       prev = a;
     }
@@ -302,6 +306,26 @@ describe('OverviewLayer: versions, backoff and draw bound', () => {
   });
 });
 
+describe('overview macro cap', () => {
+  it('filters both spans before prefetch and live planning, and clears only on explicit undefined', () => {
+    const c = new Camera();
+    const idx = new MacroIndex();
+    for (let x = -80; x <= 80; x += 8) idx.add(x, 0);
+    const options = { macroViewDistance: 5000, maxMacroLod: 1 };
+    const planner = new StreamPlanner(options, new StreamMemory({}));
+    const live = () => planner.planMacro(planner.view(c, true), idx, new Map(), new Map()).values();
+    const lods = (tiles: Iterable<{ lod: number }>) => new Set(Array.from(tiles, t => t.lod));
+    expect(lods(live())).toEqual(new Set([1]));
+    expect(lods(firstViewPlan(c, options, Infinity).macro)).toEqual(new Set([1]));
+    planner.setOptions({ macroMaxRadius: 5000 });
+    expect(lods(live())).toEqual(new Set([1]));
+    const legacy = { ...options, maxMacroLod: undefined };
+    planner.setOptions(legacy);
+    expect(lods(live())).toEqual(new Set([1, 2, 3, 4]));
+    expect(lods(firstViewPlan(c, legacy, Infinity).macro)).toEqual(new Set([1, 2, 3, 4]));
+  });
+});
+
 describe('WorldStream pause (2D only)', () => {
   it('releases a queued publication when all opening tiles are backing off, not between batches', async () => {
     let applied = 0;
@@ -336,13 +360,16 @@ describe('WorldStream pause (2D only)', () => {
     source.answer = '404';
     const stream = new WorldStream(client, pool, renderer, () => {});
     const updates = new MapUpdates('w', client, () => {}, () => {});
+    const options = vi.spyOn(stream, 'setOptions');
     const view = new WorldView(client, stream, overview, updates, c, () => ({}));
     view.update(0, W, H, 'overworld');
+    expect(options.mock.lastCall?.[0]).toStrictEqual({ macroMaxRadius: 1400, maxMacroLod: 1 });
     expect(view.alpha).toBe(0);
     expect(c.maxDistance).toBe(100_000);
     expect(big.macroRequests).toBe(0);
     await flush();
     expect(view.update(120, W, H, 'overworld')).toBeUndefined();
+    expect(options.mock.lastCall?.[0]).toStrictEqual({ macroMaxRadius: MACRO_MAX_RADIUS, maxMacroLod: undefined });
     expect(c.maxDistance).toBe(6000);
     expect(view.alpha).toBe(1);
     expect(big.macroRequests).toBeGreaterThan(0);
@@ -411,6 +438,33 @@ describe('renderer: 2D under 3D', () => {
     return { f, r };
   }
   const settings = { time: 6000, dimension: 'overworld', shadows: false, raining: false, quality: 'fast' as const };
+
+  it('relights the same overview texture through twilight and keeps skyless dimensions time-independent', () => {
+    const { f, r } = rig();
+    function lighting(time: number, dimension = 'overworld') {
+      f.reset();
+      r.draw(camera(20_000), { ...settings, time, dimension, overview: { keys: ['0/0/0'], y: 64 }, terrainAlpha: 0 }, new Set());
+      expect(f.count('texImage2D')).toBe(0);
+      expect(f.count('createTexture')).toBe(0);
+      expect(r.stats.overviewTiles).toBe(1);
+      const ground = f.calls.slice(f.calls.findIndex(c => c.name === 'drawArrays') + 1);
+      const uniform = (name: string) => ground.find(c => c.name.startsWith('uniform') && (c.args[0] as { name: string }).name === name)?.args.slice(1);
+      expect(uniform('uMap')).toEqual([3]);
+      expect(uniform('uBlockColor')).toEqual([[1, 0.8, 0.56]]);
+      expect(uniform('uSkyless')).toEqual([+(dimension !== 'overworld')]);
+      return { night: uniform('uNight')?.[0], light: uniform('uLight') as [number, number, number] };
+    }
+    expect(lighting(6000)).toEqual({ night: 0, light: [1, 1, 1] });
+    const dusk = lighting(12000);
+    expect(dusk.night).toBeGreaterThan(0);
+    expect(dusk.night).toBeLessThan(1);
+    expect(dusk.light[0]).toBeGreaterThan(dusk.light[2]);
+    const moon = lighting(18000);
+    expect(moon.night).toBe(1);
+    expect(moon.light[0]).toBeCloseTo(0.2);
+    expect(moon.light[2]).toBeGreaterThan(moon.light[0]);
+    for (const d of ['nether', 'end']) expect(lighting(6000, d).light).toEqual(lighting(18000, d).light);
+  });
 
   it('paints the overview before any mesh, without depth, and keeps the 3D terrain on top', () => {
     const { f, r } = rig();
@@ -523,7 +577,7 @@ async function requestsFor(distance: number, overview: boolean): Promise<{ coord
   const c = camera(overview ? distance : Math.min(distance, 6000));
   const client = new BigWorld();
   const stream = new WorldStream(client as unknown as VmapClient, pool, renderer, () => {},
-    { macroMaxRadius: overview ? OVERVIEW_MACRO_RADIUS : MACRO_MAX_RADIUS });
+    { macroMaxRadius: overview ? OVERVIEW_MACRO_RADIUS : MACRO_MAX_RADIUS, maxMacroLod: overview ? 1 : undefined });
   const { source, layer: l } = layer();
   for (let i = 0, t = 0; i < 120; i++, t += 120) {
     const eye = c.eye();
@@ -543,8 +597,8 @@ describe('requests per view on a 100 000-block world (before → after)', () => 
     for (const d of [860, 2000, 6000, MAX_DISTANCE]) {
       const before = await requestsFor(d, false), after = await requestsFor(d, true);
       rows.push(`${d}: before ${JSON.stringify(before)} → after ${JSON.stringify(after)}`);
-      if (d >= 2000) expect(after.total).toBeLessThan(before.total);
-      if (d >= 6000) {
+      if (d >= 2000) {
+        expect(after.total).toBeLessThan(before.total);
         expect(after.macro + after.frame + after.coords).toBe(0); // 3D paused: the 2D map covers it
         expect(after.tiles).toBeLessThanOrEqual(OVERVIEW_MAX_TILES);
       }

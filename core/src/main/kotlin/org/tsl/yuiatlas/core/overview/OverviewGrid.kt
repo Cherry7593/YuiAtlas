@@ -12,7 +12,7 @@ import java.util.zip.CRC32
  *
  * Level 0 comes straight from LOD2 frames (one 4-block LOD2 cell = one pixel); level k+1 halves four level-k
  * children: every pixel keeps the lower median (by height, ties in source order) of its present 2×2 sources, so a
- * single peak never floods a pixel and oceans stay oceans. It never touches `.vmap` bytes.
+ * single peak never floods a pixel and oceans stay oceans. Block light instead preserves clusters and fades isolated lights. It never touches `.vmap` bytes.
  */
 class OverviewGrid(val size: Int = PX) {
     val present = BooleanArray(size * size)
@@ -30,9 +30,17 @@ class OverviewGrid(val size: Int = PX) {
         val pick = IntArray(4)
         for (z in 0 until n) for (x in 0 until n) {
             var k = 0
+            var maxBl = 0
+            var litCount = 0
             for (oz in 0..1) for (ox in 0..1) {
                 val i = (2 * z + oz) * src.size + 2 * x + ox
-                if (src.present[i]) pick[k++] = i
+                if (!src.present[i]) continue
+                pick[k++] = i
+                val bl = src.lights[i].toInt() and 0x0f
+                if (bl > 0) {
+                    litCount++
+                    maxBl = maxOf(maxBl, bl)
+                }
             }
             if (k == 0) continue
             for (a in 1 until k) { // stable insertion sort by height
@@ -44,7 +52,10 @@ class OverviewGrid(val size: Int = PX) {
             val from = pick[(k - 1) / 2]
             val to = (dz + z) * size + dx + x
             present[to] = true
-            heights[to] = src.heights[from]; states[to] = src.states[from]; biomes[to] = src.biomes[from]; lights[to] = src.lights[from]
+            heights[to] = src.heights[from]; states[to] = src.states[from]; biomes[to] = src.biomes[from]
+            val sky = (src.lights[from].toInt() and 0xff) ushr 4
+            val newBl = if (litCount == 1) (maxBl - 1).coerceAtLeast(0) else maxBl
+            lights[to] = ((sky shl 4) or newBl).toByte()
         }
     }
 

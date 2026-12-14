@@ -319,7 +319,7 @@ class OverviewService(
             it.put(if (img.contentType == OverviewTiles.PNG) 1 else 0).putInt(crc32(img.bytes)).put(img.bytes)
         }
 
-    /** 文件：`YOV2`、u16 键长、键（ASCII）、正文；键不符视为未命中 */
+    /** 文件：`YOV3`、u16 键长、键（ASCII）、正文；键不符视为未命中 */
     private fun <T> read(world: String, tile: Tile, ext: String, key: String, body: (ByteBuffer) -> T): T? {
         val f = file(world, tile, ext) ?: return null
         return try {
@@ -387,7 +387,7 @@ class OverviewService(
         const val RASTER_BUDGET = 64L * 1024 * 1024
         const val CLOSE_WAIT_MILLIS = 2_000L
         private const val NONE = "-"
-        private const val FILE_MAGIC = 0x32564f59 // "YOV2"
+        private const val FILE_MAGIC = 0x33564f59 // "YOV3"
 
         private val SAFE = Regex("[A-Za-z0-9_.-]{1,64}")
         private fun safe(world: String) = SAFE.matches(world) && world != "." && world != ".."

@@ -321,12 +321,24 @@ function coveredOnce(tiles: string[], coords: [number, number][]): boolean {
 }
 
 describe('dual-layer WorldStream', () => {
-  it('opens at 860 blocks with macro tiles only: a 2,048×2,048 world in at most 25 requests, zero single superchunks', async () => {
+  it('does not draw cached coarse siblings after enabling the overview cap', async () => {
+    const s = setup([[0, 0], [8, 8]]);
+    const camera = new Camera();
+    camera.pitch = -Math.PI / 2;
+    camera.settle();
+    const t = await settle(s, camera, 0);
+    expect(s.shownTiles()).toEqual(['8:0:0', '8:1:1']);
+    s.stream.setOptions({ maxMacroLod: 1 });
+    s.stream.update(camera, t);
+    expect(s.shownTiles()).toEqual(['8:0:0']);
+  });
+
+  it('opens at 720 blocks with macro tiles only: a 2,048×2,048 world in at most 25 requests, zero single superchunks', async () => {
     const coords = world(-16, 15); // 32×32 superchunks = 1024 single-chunk requests in the old scheme
     const s = setup(coords);
     const camera = new Camera();
     expect(camera.distance).toBe(START_DISTANCE);
-    camera.jumpTo([0, 64, 0], 860);
+    camera.jumpTo([0, 64, 0], START_DISTANCE);
     s.stream.update(camera, 0);
     expect(s.client.macros.size).toBeGreaterThan(0);
     expect(s.client.macros.size).toBeLessThanOrEqual(MAX_MACRO_TASKS); // concurrent tile requests

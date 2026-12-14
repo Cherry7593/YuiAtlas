@@ -66,11 +66,11 @@ object OverviewTiles {
 
     /**
      * 复合强 ETag：`"o" + SHA-256(UTF-8 文本) 前 32 个十六进制字符`，文本为
-     * `yuiatlas-overview-v1:{resourcesHash}:{level}:{x}:{z}`，后接每个所含分片（(x, z) 升序）一行 `\n{sx},{sz},{分片 ETag 含引号}`。
+     * `yuiatlas-overview-v2:{resourcesHash}:{level}:{x}:{z}`，后接每个所含分片（(x, z) 升序）一行 `\n{sx},{sz},{分片 ETag 含引号}`。
      * 客户端据 `/meta` 的 `resourcesHash` 与 `/shards` 清单自行算出同一值放进 `v=`。
      */
     fun etag(resources: String, t: Tile, members: List<ShardMeta>): String {
-        val text = StringBuilder("yuiatlas-overview-v1:$resources:${t.level}:${t.x}:${t.z}")
+        val text = StringBuilder("yuiatlas-overview-v2:$resources:${t.level}:${t.x}:${t.z}")
         for (m in members) text.append('\n').append(m.x).append(',').append(m.z).append(',').append(m.etag)
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toString().toByteArray(Charsets.UTF_8))
         return "\"o" + HexFormat.of().formatHex(digest, 0, 16) + "\""
@@ -80,7 +80,7 @@ object OverviewTiles {
     class Image(val bytes: ByteArray, val contentType: String)
 
     /**
-     * 含透明像素（未扫描区、末地虚空）→ 带 alpha 的 PNG；全不透明时 PNG 与 JPEG（q=0.88）都编一遍取较小者：
+     * 含非满值 alpha（无数据或方块光低于 15）→ 带 alpha 的 PNG；全不透明时 PNG 与 JPEG（q=0.88）都编一遍取较小者：
      * 建筑密集区的块状色面 PNG 更小，带山体阴影渐变的自然地形 JPEG 更小（实测 512² 瓦片 PNG 128 KB / JPEG 181 KB，
      * 合成地形反之）。浏览器按 `Content-Type` 解码，两种都行。JVM 没有可靠的 WebP 编码器，故不用 WebP。
      */

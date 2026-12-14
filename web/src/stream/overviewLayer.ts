@@ -24,9 +24,9 @@ import type { Camera } from '../render/camera';
 import { boxVisible, frustumPlanes, mat4, multiply, perspective, smoothstep, viewRotation } from '../render/math';
 
 /** Above this camera height only the 2D map is drawn (3D paused). */
-export const OVERVIEW_ONLY_HEIGHT = 3000;
+export const OVERVIEW_ONLY_HEIGHT = 1050;
 /** Below this camera height the 3D terrain is fully opaque; in between it dithers in over the 2D base. */
-export const OVERVIEW_BLEND_HEIGHT = 1500;
+export const OVERVIEW_BLEND_HEIGHT = 650;
 /** Wanted tiles per plan (one screen), whatever the height or tilt. */
 export const OVERVIEW_MAX_TILES = 40;
 /** Concurrent tile requests. */

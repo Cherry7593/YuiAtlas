@@ -8,6 +8,10 @@ import kotlin.math.sqrt
  * Pure and deterministic: the same raster, level and colour table always give the same pixels.
  */
 object OverviewImage {
+    // v2: reserve 0 for holes and keep all 16 block-light levels above the shader's discard threshold.
+    private const val ALPHA_BASE = 140
+    private const val ALPHA_SPAN = 115
+
     /** Light direction (towards the light): from the north-west (−X, −Z), 45° above the horizon. */
     private val LIGHT = doubleArrayOf(-0.5, sqrt(0.5), -0.5)
     private const val MIN_SHADE = 0.45
@@ -48,7 +52,9 @@ object OverviewImage {
                 // normal (−dx, 1, −dz)/len · light, relative to a flat surface
                 shade = ((-dx * LIGHT[0] + LIGHT[1] - dz * LIGHT[2]) / len / LIGHT[1]).coerceIn(MIN_SHADE, MAX_SHADE)
             }
-            out[i] = (0xff shl 24) or scale(rgb and 0xffffff, shade)
+            val bl = g.lights[i].toInt() and 0x0f
+            val alpha = ALPHA_BASE + (bl * ALPHA_SPAN + 7) / 15
+            out[i] = (alpha shl 24) or scale(rgb and 0xffffff, shade)
         }
         return out
     }

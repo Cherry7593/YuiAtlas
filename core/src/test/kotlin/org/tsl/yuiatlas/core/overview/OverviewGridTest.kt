@@ -76,6 +76,39 @@ class OverviewGridTest {
         assertEquals(1, merged.present.count { it })
     }
 
+    @Test fun `clusters keep peak light while isolated lights decay independently of median sky`() {
+        val child = OverviewGrid(4)
+        fun pixel(i: Int, light: Int) {
+            child.present[i] = true
+            child.lights[i] = light.toByte()
+        }
+        pixel(0, 0x3e); pixel(1, 0xb0); pixel(4, 0x57); pixel(5, 0x10)
+        pixel(2, 0x99)
+        child.lights[3] = 0xff.toByte() // absent: neither counts nor raises the peak
+        pixel(8, 0x21); pixel(10, 0xf0)
+        val parent = OverviewGrid(2).also { it.downsampleFrom(child) }
+        assertEquals(listOf(0xbe, 0x98, 0x20, 0xf0), parent.lights.map { it.toInt() and 255 })
+        val root = OverviewGrid(1).also { it.downsampleFrom(parent) }
+        assertEquals(14, root.lights[0].toInt() and 15)
+    }
+
+    @Test fun `alpha encodes all light levels without changing hillshade or filling holes`() {
+        val g = OverviewGrid(5)
+        for (bl in 0..15) {
+            g.present[bl] = true
+            g.states[bl] = 1
+            g.lights[bl] = (0xf0 or bl).toByte()
+        }
+        val pixels = OverviewImage.render(g, 0, colors, states, biomes)
+        assertEquals(140, pixels[0] ushr 24)
+        assertEquals(255, pixels[15] ushr 24)
+        assertEquals(0, pixels[16])
+        for (bl in 0..15) {
+            assertEquals(bl, Math.round(((pixels[bl] ushr 24) - 140) * 15f / 115))
+            assertEquals(0x808080, pixels[bl] and 0xffffff)
+        }
+    }
+
     @Test fun `images are deterministic and shaded from the north-west`() {
         val g = OverviewGrid.fromLod2((0 until 32).flatMap { x -> (0 until 32).map { z ->
             frame(x, z, lod2({ cx, cz -> 64 + ((x * 16 + cx) / 8 + (z * 16 + cz) / 8) % 24 }) { cx, cz -> if ((cx + cz) % 7 == 0) 2 else 1 })
@@ -98,11 +131,11 @@ class OverviewGridTest {
         assertTrue(shadeOf { 64 - 4 * it } < flat)
         // water is never shaded; tint follows the biome
         val w = OverviewGrid(OverviewGrid.PX).also { for (i in 0 until 3) { it.present[i] = true; it.heights[i] = 62 + 9 * i; it.states[i] = 3 } }
-        assertEquals(0xff000000.toInt() or 4159204, OverviewImage.render(w, 0, colors, states, biomes)[1])
+        assertEquals(0x8c000000.toInt() or 4159204, OverviewImage.render(w, 0, colors, states, biomes)[1])
         assertEquals(0, OverviewImage.render(w, 0, colors, states, biomes)[3]) // empty pixel: transparent
     }
 
     private companion object {
-        const val PIXEL_HASH = "2e603a0a06f9599f66b839c059b162798acc0af93a7674b00f91a2fed4cb44f6"
+        const val PIXEL_HASH = "e44ed049ad9aa06a2f2f86825c564157e56081f32696d092c713d00e82680823"
     }
 }

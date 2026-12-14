@@ -4,7 +4,7 @@ export const SUPER_CHUNK = 64;
 export const PLAN_INTERVAL_MS = 60;
 export const MAX_TASKS = 12;
 /**
- * Upper eye distance (blocks) of LOD 0..3; anything farther is LOD 4. The 860-block opening view sits in
+ * Upper eye distance (blocks) of LOD 0..3; anything farther is LOD 4. The 720-block opening view sits in
  * LOD 2..4 (light, fills the landscape at once); zooming in to ~100 blocks swaps the area ahead to LOD 1 → 0.
  */
 export const LOD_RANGES: readonly number[] = [144, 300, 620, 1280];
@@ -26,11 +26,9 @@ export const MACRO_LOD_RANGES: readonly number[] = [900, 2000, 3800];
 /** Macro candidate radius around the focus at ground level; grows by twice the camera height. */
 export const MACRO_VIEW_DISTANCE = 2400;
 export const MACRO_MAX_RADIUS = 9000;
-/**
- * Macro candidate radius while the 2D overview is drawn underneath: 3D only streams below 3000 blocks of camera
- * height, and the far field beyond this radius is the 2D map's (no far macro requests at all).
- */
-export const OVERVIEW_MACRO_RADIUS = 3200;
+/** Let the 2D overview fill the far field instead of streaming coarse macro tiles. */
+export const OVERVIEW_MACRO_RADIUS = 1400;
+export const OVERVIEW_MAX_MACRO_LOD = 1;
 /** Concurrent macro tile tasks (fetch + mesh); HTTP/2 multiplexes the requests over one connection. */
 export const MAX_MACRO_TASKS = 12;
 export const MACRO_BUDGET_BYTES = 256 * 1024 * 1024;
@@ -116,6 +114,8 @@ export interface WorldStreamOptions {
   macroLodRanges?: readonly number[];
   macroViewDistance?: number;
   macroMaxRadius?: number;
+  /** Skip coarser tiles. Explicit undefined restores all macro LODs. */
+  maxMacroLod?: number;
   maxMacroTasks?: number;
   macroBudgetBytes?: number;
   /** Byte high-water mark of the upload queues (default `READY_BUDGET_BYTES`). */

@@ -8,10 +8,12 @@ import org.tsl.yuiatlas.core.extract.LodGrid
 import org.tsl.yuiatlas.core.extract.SuperChunkData
 import org.tsl.yuiatlas.core.overview.OverviewColors
 import org.tsl.yuiatlas.core.overview.OverviewGrid
+import org.tsl.yuiatlas.core.vmap.ShardMeta
 import org.tsl.yuiatlas.core.vmap.ShardedVmapStore
 import org.tsl.yuiatlas.core.vmap.VmapStore
 import org.tsl.yuiatlas.core.vmap.WorldMapStore
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -53,11 +55,11 @@ class OverviewRouteTest {
     }
 
     /** A superchunk whose every LOD cell is [state] at [height] (+ x slope when [slope]). */
-    private fun sc(x: Int, z: Int, height: Int, state: String = "minecraft:stone", slope: Boolean = false) =
+    private fun sc(x: Int, z: Int, height: Int, state: String = "minecraft:stone", slope: Boolean = false, blockLight: Int = 0) =
         SuperChunkData(x, z, emptyList(), (1..4).map { lod ->
             val w = 64 shr lod
             LodGrid(IntArray(w * w) { height + if (slope) it % w else 0 }, List(w * w) { state }, List(w * w) { "minecraft:plains" },
-                ByteArray(w * w) { 0xf0.toByte() })
+                ByteArray(w * w) { (0xf0 or blockLight).toByte() })
         })
 
     private fun store(dir: String = "world") = ShardedVmapStore(temp.resolve(dir), Dimension.OVERWORLD)
@@ -67,6 +69,11 @@ class OverviewRouteTest {
         java.util.Collections.synchronizedList(ArrayList<String>()).also { list -> onRasterBuild = { list += it } }
 
     private fun path(level: Int, x: Int, z: Int, extra: String = "") = "/api/v1/worlds/world/overview?level=$level&x=$x&z=$z$extra"
+
+    @Test fun `v2 ETag matches the web client including quoted shard tags`() {
+        val members = listOf(ShardMeta(0, -2, "\"a\"", 1, 1, 1, 1), ShardMeta(0, -1, "\"b\"", 1, 1, 1, 1))
+        assertEquals("\"oe62e693a7ee2eb9c3c4d168dec9f9528\"", OverviewTiles.etag("res1", OverviewTiles.Tile(2, 0, -1), members))
+    }
 
     @Test fun `tiles are images with a composite ETag, versioned caching and strict parameters`() {
         val st = store()
@@ -81,7 +88,7 @@ class OverviewRouteTest {
         assertEquals("no-cache", r.header("Cache-Control"))
         val img = ImageIO.read(r.body().inputStream())
         assertEquals(512, img.width); assertEquals(512, img.height)
-        assertEquals(0xff808080.toInt(), img.getRGB(3, 3)) // flat stone, unshaded
+        assertEquals(0x8c808080.toInt(), img.getRGB(3, 3)) // flat stone, unshaded
         assertEquals(0, img.getRGB(100, 100) ushr 24) // nothing mapped there
         assertTrue(img.getRGB(20, 3) and 0xff > 0x80) // slope rising to +X faces the north-west light
 
@@ -95,12 +102,12 @@ class OverviewRouteTest {
         }
         assertEquals(404, probe.exchange("GET", path(0, 0, 0).replace("/world/", "/nether/")).statusCode())
 
-        // a fully mapped level-0 tile is opaque: the smaller of PNG / JPEG (flat stone → PNG)
+        // even a fully mapped tile needs PNG to preserve non-maximal block light
         st.putAll((32 until 64).flatMap { x -> (32 until 64).map { z -> sc(x, z, 64) } }, 2)
         val full = probe.exchange("GET", path(0, 1, 1))
         assertEquals("image/png", full.header("Content-Type"))
         assertTrue(full.body().size < 16 * 1024, "flat tile is small: ${full.body().size}")
-        assertEquals(255, ImageIO.read(full.body().inputStream()).getRGB(511, 511) ushr 24)
+        assertEquals(140, ImageIO.read(full.body().inputStream()).getRGB(511, 511) ushr 24)
     }
 
     @Test fun `opaque tiles pick the smaller encoding, tiles with holes keep alpha`() {
@@ -111,6 +118,10 @@ class OverviewRouteTest {
         val colours = intArrayOf(0xff336699.toInt(), 0xffcc9933.toInt(), 0xff2e7d32.toInt(), 0xffeeeeee.toInt())
         val blocky = IntArray(px * px) { i -> colours[((i % px) / 5 * 31 + (i / px) / 5 * 17) % 4] } // block-art builds
         assertEquals(OverviewTiles.PNG, OverviewTiles.encode(blocky).contentType) // flat colour areas: PNG
+        val lit = smooth.copyOf().also { it[0] = 0xc9336699.toInt() }
+        val encoded = OverviewTiles.encode(lit)
+        assertEquals(OverviewTiles.PNG, encoded.contentType)
+        assertEquals(lit[0], ImageIO.read(encoded.bytes.inputStream()).getRGB(0, 0))
         val holes = smooth.copyOf().also { it[0] = 0 }
         val png = OverviewTiles.encode(holes)
         assertEquals(OverviewTiles.PNG, png.contentType)
@@ -125,14 +136,14 @@ class OverviewRouteTest {
 
     @Test fun `parents aggregate children and an update rebuilds only its tile and ancestors`() {
         val st = store()
-        st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64)), 1)
+        st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64, blockLight = 15)), 1)
         val (_, probe, service) = serve(st)
         val builds = service.builds()
         val l0 = ImageIO.read(probe.exchange("GET", path(0, 0, 0)).body().inputStream())
         val l1 = ImageIO.read(probe.exchange("GET", path(1, 0, 0)).body().inputStream())
         assertEquals(l0.getRGB(0, 0), l1.getRGB(0, 0)) // superchunk (0,0) at half scale
         assertEquals(0, l1.getRGB(8, 0) ushr 24)
-        assertEquals(0xff808080.toInt(), l1.getRGB(40 * 8 + 1, 1)) // superchunk (40,0) lies in the other level-0 child
+        assertEquals(0xff808080.toInt(), l1.getRGB(40 * 8 + 1, 1)) // fully lit cluster in the other child keeps alpha 255
         assertEquals(200, probe.exchange("GET", path(3, 0, 0)).statusCode())
         assertTrue(builds.containsAll(listOf("0/0/0", "0/1/0", "1/0/0", "2/0/0", "3/0/0")))
 
@@ -190,12 +201,33 @@ class OverviewRouteTest {
         // Same world id and cache directory, identical LOD2 frame bytes (id 0 everywhere), different palettes.
         val a = store("a").also { it.putAll(listOf(sc(0, 0, 64, "minecraft:stone")), 1) }
         val (sa, pa, svcA) = serve(a)
-        assertEquals(0xff808080.toInt(), ImageIO.read(pa.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3))
+        assertEquals(0x8c808080.toInt(), ImageIO.read(pa.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3))
         sa.close(); svcA.close()
         val b = store("b").also { it.putAll(listOf(sc(0, 0, 64, "minecraft:water")), 1) }
         val (_, pb, _) = serve(b, OverviewService(temp.resolve("overview")))
         val water = ImageIO.read(pb.exchange("GET", path(0, 0, 0)).body().inputStream()).getRGB(3, 3)
-        assertEquals(0xff000000.toInt() or 4159204, water)
+        assertEquals(0x8c000000.toInt() or 4159204, water)
+    }
+
+    @Test fun `YOV2 images and rasters are rebuilt on demand even with matching keys`() {
+        val st = store().also { it.putAll(listOf(sc(0, 0, 64)), 1) }
+        val (server, probe, old) = serve(st)
+        assertEquals(200, probe.exchange("GET", path(0, 0, 0)).statusCode())
+        server.close(); old.close()
+        val files = listOf("grid", "img").map { temp.resolve("overview/world/0/0.0.$it") }
+        for (file in files) {
+            val bytes = Files.readAllBytes(file)
+            assertEquals("YOV3", String(bytes, 0, 4, UTF_8))
+            bytes[3] = '2'.code.toByte()
+            Files.write(file, bytes)
+        }
+        val service = OverviewService(temp.resolve("overview"))
+        val builds = service.builds()
+        val (_, fresh, _) = serve(st, service)
+        val image = ImageIO.read(fresh.exchange("GET", path(0, 0, 0)).body().inputStream())
+        assertEquals(140, image.getRGB(3, 3) ushr 24)
+        assertEquals(listOf("0/0/0"), builds.toList())
+        for (file in files) assertEquals("YOV3", String(Files.readAllBytes(file), 0, 4, UTF_8))
     }
 
     @Test fun `corrupt cache files are rebuilt instead of served`() {

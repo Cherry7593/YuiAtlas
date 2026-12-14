@@ -37,7 +37,7 @@ const ORBIT_FOV = 55 * DEG;
 const TOP_FOV = 32 * DEG;
 const FLY_FOV = 70 * DEG;
 /** Opening view: high above the spawn so a dozen macro tiles fill the whole landscape at once. */
-export const START_DISTANCE = 860;
+export const START_DISTANCE = 720;
 export const START_PITCH = -58 * DEG;
 export const MIN_DISTANCE = 6;
 /**
@@ -48,9 +48,9 @@ export const MAX_DISTANCE = 100_000;
 /** Ceiling without the 2D overview (old server, static hosting): the 3D-only far field stops here. */
 export const LEGACY_MAX_DISTANCE = 6000;
 /** Auto pitch turns from the oblique overview (≤ this distance)… */
-export const AUTO_TOP_START = 2000;
+export const AUTO_TOP_START = 950;
 /** …to straight down (reached at this distance: the camera is then above the 2D-only height). */
-export const AUTO_TOP_END = 3500;
+export const AUTO_TOP_END = 1500;
 /** Smoothing rates (1/s): position + zoom, angles. */
 const K_MOVE = 13;
 const K_TURN = 16;
@@ -64,11 +64,12 @@ function easeInOut(t: number): number {
 
 /**
  * Pitch the orbit camera settles to at a distance while the player has not set one by hand: close views
- * flatten toward building facades, far views tilt up to overlook the map. About -58° at the 860-block start.
+ * flatten toward building facades, far views tilt up to overlook the map. About -58° at the 720-block start.
  */
 export function autoPitch(distance: number, top = true): number {
   const d = Math.max(1, distance);
-  const t = clamp((Math.log(d) - Math.log(30)) / (Math.log(1200) - Math.log(30)), 0, 1);
+  // Reach -62° at 1024 blocks so jumping to START_DISTANCE matches the initial -58° pitch.
+  const t = clamp((Math.log(d) - Math.log(30)) / (Math.log(1024) - Math.log(30)), 0, 1);
   const oblique = (-22 - 40 * t) * DEG;
   if (!top) return oblique;
   // High above the map the view turns smoothly to straight down (the 2D overview reads like a map from there).

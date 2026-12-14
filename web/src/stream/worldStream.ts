@@ -433,6 +433,15 @@ export class WorldStream {
       this.macroShown.add(k);
       this.visible.add(this.prefix + 'm' + k);
     };
+    // A capped plan can intentionally omit siblings. Never fill those gaps with cached coarse meshes.
+    const cap = this.planner.maxMacroLod;
+    if (cap !== undefined && cap < 4) {
+      for (const w of this.macroWants.values()) {
+        const resident = residents.get(w.key);
+        if (resident && resident.lod <= cap) show(w.key);
+      }
+      return;
+    }
     let last = '';
     for (const w of this.macroWants.values()) {
       // planMacro inserts the wants of a group contiguously: visit each group once.

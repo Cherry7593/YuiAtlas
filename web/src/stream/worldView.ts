@@ -3,9 +3,11 @@ import type { VmapClient } from '../net/vmapClient';
 import type { Camera } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import { OVERVIEW_ONLY_HEIGHT, OVERVIEW_PLANE_Y, terrainAlpha, type OverviewLayer } from './overviewLayer';
-import { MACRO_MAX_RADIUS, OVERVIEW_MACRO_RADIUS, type WorldStreamOptions } from './streamOptions';
+import { MACRO_MAX_RADIUS, OVERVIEW_MACRO_RADIUS, OVERVIEW_MAX_MACRO_LOD, type WorldStreamOptions } from './streamOptions';
 import { firstViewMoved, firstViewPlan, type FirstViewPlan } from './streamPlanner';
 import type { WorldStream } from './worldStream';
+
+const overviewOptions = { macroMaxRadius: OVERVIEW_MACRO_RADIUS, maxMacroLod: OVERVIEW_MAX_MACRO_LOD };
 
 /** Coordinates the opening prefetch, 2D ground plane and 3D stream for one client lifetime. */
 export class WorldView {
@@ -24,7 +26,7 @@ export class WorldView {
     preset: () => WorldStreamOptions,
   ) {
     client.setFirstView(() => this.height() < OVERVIEW_ONLY_HEIGHT
-      ? this.prefetch = firstViewPlan(camera, preset()) : null);
+      ? this.prefetch = firstViewPlan(camera, { ...preset(), ...overviewOptions }) : null);
   }
 
   private height(): number {
@@ -45,7 +47,7 @@ export class WorldView {
     if (mode !== this.mode) {
       this.mode = mode;
       camera.setOverview(mode !== false);
-      stream.setOptions({ macroMaxRadius: mode ? OVERVIEW_MACRO_RADIUS : MACRO_MAX_RADIUS });
+      stream.setOptions(mode ? overviewOptions : { macroMaxRadius: MACRO_MAX_RADIUS, maxMacroLod: undefined });
     }
     this.alpha = ov ? terrainAlpha(this.height()) : 1;
     stream.setPaused(this.alpha === 0);
