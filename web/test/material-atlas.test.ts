@@ -150,6 +150,17 @@ describe('indexed atlas decode', () => {
     }
   });
 
+  it('starts page downloads before compiling model tables and releases owned storage on decode failure', async () => {
+    const e = env(), fake = fakeGl(), json = atlasJson();
+    const quads = json.quads;
+    Object.defineProperty(json, 'quads', { get() { e.log.push('compile'); return quads; } });
+    json.textures[A]!.pal = [0, 2];
+    await expect(decodeMaterials(fake.gl, json, null, () => true)).rejects.toThrow(/调色板索引越界/);
+    expect(e.log.slice(0, 3)).toEqual(['fetch:/a0', 'fetch:/a1', 'compile']);
+    expect(fake.count('deleteTexture')).toBe(fake.count('createTexture'));
+    expect(e.signals.every(s => s.aborted)).toBe(true);
+  });
+
   it('fetches + decodes every page in parallel, then reads each page once', async () => {
     let open!: () => void;
     const { e, done } = load(atlasJson(), { gate: new Promise(r => { open = r; }) });
@@ -199,6 +210,29 @@ describe('legacy png sheets', () => {
 });
 
 describe('cancellation', () => {
+  it.each([false, true])('yields large visible batches with cancellable storage, not hidden tabs (hidden=%s)', async hidden => {
+    const e = env(), fake = fakeGl(), json = atlasJson(), abort = new AbortController();
+    for (let i = 0; i < 80; i++) json.textures[`fixture:copy${i}`] = json.textures[A]!;
+    Object.assign(document, { hidden });
+    let now = 0;
+    vi.stubGlobal('performance', { now: () => now += 10 });
+    const close = vi.fn(), postMessage = vi.fn();
+    vi.stubGlobal('MessageChannel', class {
+      port1 = { close, onmessage: () => {} };
+      port2 = { close, postMessage: () => {
+        postMessage();
+        queueMicrotask(() => { abort.abort(); this.port1.onmessage(); });
+      } };
+    });
+    const done = decodeMaterials(fake.gl, json, null, () => !abort.signal.aborted, abort.signal);
+    if (hidden) (await done).dispose();
+    else await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+    expect(postMessage).toHaveBeenCalledTimes(hidden ? 0 : 1);
+    expect(close).toHaveBeenCalledTimes(hidden ? 0 : 2);
+    expect(e.signals.every(s => s.aborted)).toBe(!hidden);
+    expect(fake.count('deleteTexture')).toBe(fake.count('createTexture'));
+  });
+
   it('aborts outstanding page fetches and closes every decoded page', async () => {
     const json = atlasJson();
     json.pngs = [btoa('A')];

@@ -1,9 +1,13 @@
 import type { MeshResult } from '../mesh/vertex';
 import { CancelledError, StaleSnapshotError, type FrameData, type MacroData } from '../net/vmapClient';
+import { abortable } from '../net/vmapProtocol';
 import { meshBytes } from './streamMemory';
 import type { StreamSession } from './streamSession';
 
 interface Candidate { lod: number; priority: number }
+// Preserve distance ordering within the sharp bands; discount them against coarse background jobs.
+const meshPriority = (w: Candidate) => w.lod <= 1 ? w.priority * 0.75 : w.priority;
+
 interface Task<W> {
   key: string;
   want: W;
@@ -57,13 +61,20 @@ class ReadyQueue<W extends Candidate> {
     this.bytes = 0;
   }
 
-  /** Drop unwanted results before sorting the rest by the latest view. */
+  /** Only discard stale results here; new completions can arrive out of order before drain. */
   replan(wants: ReadonlyMap<string, W>): void {
-    if (!this.map.size) return;
-    const keep = [...this.map].filter(([k, r]) => wants.get(k)?.lod === r.want.lod)
-      .sort(([a], [b]) => wants.get(a)!.priority - wants.get(b)!.priority);
-    this.clear();
-    for (const [k, r] of keep) this.set(k, r);
+    for (const [key, r] of this.map) if (wants.get(key)?.lod !== r.want.lod) this.delete(key);
+  }
+
+  /** Bounded to twice the task count; pick only as many as fit, without sorting or copying the queue. */
+  take(wants: ReadonlyMap<string, W>): Ready<W> {
+    let best: Ready<W> | undefined, key = '', priority = Infinity;
+    for (const [k, r] of this.map) {
+      const p = wants.get(k)?.priority ?? Infinity;
+      if (!best || p < priority) { best = r; key = k; priority = p; }
+    }
+    this.delete(key);
+    return best!;
   }
 }
 
@@ -94,7 +105,9 @@ export class LayerScheduler<W extends Candidate, D extends FrameData | MacroData
     const r = this.residents.get(key);
     if (r && r.lod === w.lod && r.snapshot >= (this.since.get(key) ?? this.session.base)) return false;
     const failure = this.failures.get(key);
-    return !(failure && failure.want.lod === w.lod && failure.until > this.session.now);
+    if (!failure || failure.want.lod !== w.lod || failure.until <= this.session.now) return true;
+    this.session.replanAt = Math.min(this.session.replanAt, failure.until);
+    return false;
   }
 
   replan(wants: Map<string, W>): void {
@@ -103,6 +116,7 @@ export class LayerScheduler<W extends Candidate, D extends FrameData | MacroData
       const w = wants.get(task.key);
       if (!w || w.lod !== task.want.lod) this.cancel(task);
       else if (task.stage === 'fetch') this.ops.reprioritize?.(w);
+      else this.session.reprioritize(task.abort.signal, meshPriority(w));
     }
     this.finished.replan(wants);
     this.queue.length = 0;
@@ -172,7 +186,9 @@ export class LayerScheduler<W extends Candidate, D extends FrameData | MacroData
   private backOff(key: string, want: W, error: Error | null): void {
     const prev = this.failures.get(key);
     const count = prev && prev.want.lod === want.lod ? prev.count + 1 : 1;
-    this.failures.set(key, { want, count, until: this.session.now + Math.min(60_000, 2000 * 2 ** (count - 1)) });
+    const until = this.session.now + Math.min(60_000, 2000 * 2 ** (count - 1));
+    this.failures.set(key, { want, count, until });
+    this.session.replanAt = Math.min(this.session.replanAt, until);
     if (error) this.session.onError(error, true);
   }
 
@@ -194,19 +210,20 @@ export class LayerScheduler<W extends Candidate, D extends FrameData | MacroData
         const palette = s.paletteKey;
         let mesh: MeshResult;
         try {
-          mesh = await this.ops.mesh(want, data, palette, this.wants.get(key)?.priority ?? want.priority, abort.signal);
+          mesh = await this.ops.mesh(want, data, palette, meshPriority(this.wants.get(key) ?? want), abort.signal);
         } catch (e) {
           s.forgetRefused(data, e);
           if (retried || !s.paletteMismatch(e) || !this.current(task, data.snapshot)) throw e;
           // The transferred buffer is detached. Share one palette refresh, then refetch the bytes once.
           task.stage = 'fetch';
-          await s.recoverPalette(palette);
+          // Stop waiting for a cancelled tile without interrupting other users of the shared refresh.
+          await abortable(s.recoverPalette(palette), abort.signal);
           if (!this.current(task, null)) return;
           continue;
         }
         if (!this.current(task, data.snapshot)) return;
         const ready = { want, gen, mesh, snapshot: data.snapshot, bytes: meshBytes(mesh) };
-        if (s.canUpload()) this.upload(key, ready);
+        if (s.uploads.canUpload() && !this.finished.size) this.upload(key, ready);
         else this.finished.set(key, ready);
         return;
       }
@@ -222,16 +239,16 @@ export class LayerScheduler<W extends Candidate, D extends FrameData | MacroData
   }
 
   private upload(key: string, ready: Ready<W>): void {
-    this.session.timedUpload(() => this.ops.install(ready));
+    this.session.replanAt = 0; // account for newly pinned bytes at the next planning tick
+    this.session.uploads.timedUpload(() => this.ops.install(ready));
     this.failures.delete(key);
   }
 
   /** A queued result has no live task: check both generation and partial invalidation before uploading. */
   drain(): void {
     if (this.finished.size) {
-      for (const [key, r] of this.finished.entries()) {
-        if (!this.session.canUpload()) break;
-        this.finished.delete(key);
+      while (this.finished.size && this.session.uploads.canUpload()) {
+        const r = this.finished.take(this.wants), key = this.ops.key(r.want);
         if (this.wants.get(key)?.lod !== r.want.lod || !this.session.live(r.gen, r.snapshot, this.since.get(key))) continue;
         try {
           this.upload(key, r);

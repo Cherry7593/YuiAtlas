@@ -19,6 +19,8 @@ export { SHADOW_CASTER_RADIUS, SHADOW_CASTER_MAX_LOD, SHADOW_ANCHOR_STEP, SHADOW
 /** 'ultra' = 极清 (shadows, DPR ≤ 2, wider LOD0/LOD1); 'fancy' = 光影 (shadows, DPR ≤ 1.5); 'fast' = 流畅 (no shadows, DPR 1). */
 export type { Quality } from './adaptive';
 export interface RenderSettings {
+  /** Shared CSS dimensions from the viewer's resize observer. */
+  viewport?: { width: number; height: number };
   time: number;
   dimension: string;
   shadows: boolean;
@@ -26,6 +28,8 @@ export interface RenderSettings {
   quality?: Quality;
   /** Optional dynamic resolution scale in [0.5, 1.0] (default 1.0) for the runtime FPS guardrail. */
   renderScale?: number;
+  /** Sustained guard scale before the short motion reduction, used for tile level selection. */
+  overviewScale?: number;
   /** Includes the short resolution debounce after camera motion. */
   moving?: boolean;
   /** 2D overview tiles to paint under the terrain (coarse first) on the plane `y`; see `stream/overviewLayer.ts`. */
@@ -49,6 +53,8 @@ interface RenderStats {
 }
 export interface Renderer {
   readonly stats: RenderStats;
+  /** Device pixels at the selected quality and guard scale, independent of temporary motion scaling. */
+  readonly overviewViewport: Readonly<{ width: number; height: number }>;
   /** Unmasked WebGL GPU renderer string (or null when unavailable). */
   readonly gpuRenderer: string | null;
   /** True while crossfades, fog-emerge animations, or recent mesh/resource mutations require fresh frames. */
@@ -63,7 +69,7 @@ export interface Renderer {
   putOverview(key: string, image: TexImageSource, x0: number, z0: number, size: number): void;
   removeOverview(key: string): void;
   draw(camera: Camera, settings: RenderSettings, visible: Set<string>): void;
-  project(p: Vec3): [number, number] | null;
+  project(p: Vec3, out?: [number, number]): [number, number] | null;
   /** Clip-space position (view-projection of the last drawn frame) without frustum culling; null before the first frame. */
   clip(p: Vec3): [number, number, number, number] | null;
   dispose(): void;
@@ -121,8 +127,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
     own({ dispose: lists.resetChunks });
     /** Last atmosphere and its inputs: the sky only changes when the game clock, weather or dimension does. */
     let env = atmosphere(6000, 'overworld', false), envTime = 6000, envDimension = 'overworld', envRaining = false;
+    // Uniform values live on each program, even across frames where a pass was skipped.
+    let skyEnv: typeof env | undefined, groundEnv: typeof env | undefined, mainEnv: typeof env | undefined;
+    let boundPage = -1;
+    const clipPoint: [number, number, number, number] = [0, 0, 0, 0];
     const sortBudget = { left: 0 }, noBudget = { left: 0 };
     let cssW = 0, cssH = 0;
+    const overviewViewport = { width: 0, height: 0 };
     const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0, overviewTiles: 0 };
 
     const bindAffines = () => {
@@ -134,11 +145,12 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
     /** Draws one layer of a chunk list. `textured` false (solid shadow casters) = one call per chunk, no binding. */
     const pass = (p: typeof main, list: ChunkList, layer: number, ox: number, oy: number, oz: number,
       f: Vec3 | null, textured: boolean, shadowPass: boolean, sortBudget?: { left: number }) => {
+      if (!list.n) return;
       gl.uniform1i(p.u('uPass'), layer);
       const uOffset = p.u('uOffset'), uScale = p.u('uUnitScale');
       const uFade = shadowPass ? null : p.u('uFadeSteps');
       const uFogEmerge = shadowPass ? null : p.u('uFogEmerge');
-      let bound = -1, scale = -1, fMin = -1, fMax = -1, fFog = -1;
+      let scale = -1, fMin = -1, fMax = -1, fFog = -1;
       for (let i = 0; i < list.n; i++) {
         const c = list.items[i]!;
         const l: LayerBuffer | null | undefined = c.layers[layer];
@@ -158,9 +170,9 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
           continue;
         }
         for (const run of l.runs) {
-          if (bound !== run.page) {
+          if (boundPage !== run.page) {
             gl.bindTexture(gl.TEXTURE_2D_ARRAY, materials.pages[run.page]!.texture);
-            bound = run.page;
+            boundPage = run.page;
           }
           gl.drawElements(gl.TRIANGLES, run.count * 6, gl.UNSIGNED_INT, run.first * 24);
           stats.drawCalls++; stats.triangles += run.count * 2;
@@ -183,12 +195,18 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       if (dead || gl.isContextLost()) return;
       stats.drawCalls = 0; stats.triangles = 0; stats.shadowDrawCalls = 0;
       animated = false;
-      cssW = canvas.clientWidth; cssH = canvas.clientHeight;
+      cssW = settings.viewport?.width ?? canvas.clientWidth;
+      cssH = settings.viewport?.height ?? canvas.clientHeight;
       if (!cssW || !cssH) { hasEye = false; return; }
       const fast = settings.quality === 'fast';
       const maxDpr = settings.quality === 'ultra' ? 2 : fast ? 1 : 1.5;
       const scale = Math.max(0.5, Math.min(1, settings.renderScale ?? 1));
-      const dpr = Math.max(0.5, Math.min(maxDpr, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1) * scale);
+      const baseDpr = Math.min(maxDpr, globalThis.devicePixelRatio || 1);
+      const dpr = Math.max(0.5, baseDpr * scale);
+      // Starting or stopping a drag must not cancel pending tiles and request a different LOD.
+      const overviewDpr = Math.max(0.5, baseDpr * (settings.overviewScale ?? 1));
+      overviewViewport.width = Math.max(1, Math.round(cssW * overviewDpr));
+      overviewViewport.height = Math.max(1, Math.round(cssH * overviewDpr));
       const w = Math.max(1, Math.round(cssW * dpr)), h = Math.max(1, Math.round(cssH * dpr));
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
@@ -212,20 +230,23 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       const wantShadows = settings.shadows && !fast && env.castsShadow && terrainSteps > 0;
       const addCaster = shadow.begin(focus, env.sun, wantShadows ? shadowSizeFor(settings.quality) : 0, settings.moving);
       const now = clock();
-      animated = lists.prepare(visible, vp, now, addCaster) && terrainSteps > 0;
+      // At altitude, let outstanding cross-fades release retired buffers, then skip all terrain traversal.
+      if (terrainSteps || lists.fading) animated = lists.prepare(visible, vp, now, addCaster) && terrainSteps > 0;
       stats.chunks = viewed.n + macros.n;
       stats.macroChunks = macros.n;
-      gl.activeTexture(gl.TEXTURE0);
-      // 8× / 4× / 2× anisotropic filtering for ultra / fancy / fast; touches GL only when the preset changes.
-      materials.setAnisotropy(anisotropyFor(settings.quality));
-      if (animated) materials.animate(Math.floor(now / 50));
+      if (terrainSteps) {
+        gl.activeTexture(gl.TEXTURE0);
+        materials.setAnisotropy(anisotropyFor(settings.quality));
+        if (animated) materials.animate(Math.floor(now / 50));
+        boundPage = -1;
+        bindAffines();
+      }
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
-      bindAffines();
       shadow.render(e, env.sun, drawCasters);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
@@ -234,13 +255,16 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       gl.depthMask(false);
       sky.use();
       gl.uniformMatrix4fv(sky.u('uInvViewProj'), false, inv);
-      gl.uniform3fv(sky.u('uHorizon'), env.horizon);
-      gl.uniform3fv(sky.u('uZenith'), env.zenith);
-      gl.uniform3fv(sky.u('uSunDir'), env.sun);
-      gl.uniform3fv(sky.u('uSunGlow'), env.glow);
-      gl.uniform1f(sky.u('uNight'), env.night);
-      gl.uniform1f(sky.u('uClearSky'), settings.raining ? 0.08 : 1);
-      gl.uniform1f(sky.u('uSkyless'), +env.skyless);
+      if (skyEnv !== env) {
+        gl.uniform3fv(sky.u('uHorizon'), env.horizon);
+        gl.uniform3fv(sky.u('uZenith'), env.zenith);
+        gl.uniform3fv(sky.u('uSunDir'), env.sun);
+        gl.uniform3fv(sky.u('uSunGlow'), env.glow);
+        gl.uniform1f(sky.u('uNight'), env.night);
+        gl.uniform1f(sky.u('uClearSky'), settings.raining ? 0.08 : 1);
+        gl.uniform1f(sky.u('uSkyless'), +env.skyless);
+        skyEnv = env;
+      }
       gl.bindVertexArray(null);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       stats.drawCalls++;
@@ -251,18 +275,21 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
         ground.use();
         gl.disable(gl.CULL_FACE);
         gl.uniformMatrix4fv(ground.u('uViewProj'), false, vp);
-        // Warm the relief around sunrise/sunset; skyless worlds use their fixed dimension tint.
-        const n = env.night;
-        const dusk = 4 * n * (1 - n) * (settings.raining ? 0.2 : 1);
-        if (env.skyless) gl.uniform3f(ground.u('uLight'), ...env.ambient);
-        else gl.uniform3f(ground.u('uLight'), 1 - 0.8 * n + 0.22 * dusk, 1 - 0.76 * n, 1 - 0.64 * n - 0.19 * dusk);
-        gl.uniform1f(ground.u('uNight'), n);
-        gl.uniform1f(ground.u('uSkyless'), +env.skyless);
-        gl.uniform3fv(ground.u('uBlockColor'), BLOCK_COLOR);
-        gl.uniform3fv(ground.u('uFogColor'), env.horizon);
+        if (groundEnv !== env) {
+          // Warm the relief around sunrise/sunset; skyless worlds use their fixed dimension tint.
+          const n = env.night;
+          const dusk = 4 * n * (1 - n) * (settings.raining ? 0.2 : 1);
+          if (env.skyless) gl.uniform3f(ground.u('uLight'), ...env.ambient);
+          else gl.uniform3f(ground.u('uLight'), 1 - 0.8 * n + 0.22 * dusk, 1 - 0.76 * n, 1 - 0.64 * n - 0.19 * dusk);
+          gl.uniform1f(ground.u('uNight'), n);
+          gl.uniform1f(ground.u('uSkyless'), +env.skyless);
+          gl.uniform3fv(ground.u('uBlockColor'), BLOCK_COLOR);
+          gl.uniform3fv(ground.u('uFogColor'), env.horizon);
+          gl.uniform1i(ground.u('uMap'), 3);
+          groundEnv = env;
+        }
         const fogEnd = Math.min(far, Math.max(focusDistance, tiles.y < e[1] ? e[1] - tiles.y : 0) * 1.8 + 2800);
         gl.uniform2f(ground.u('uFog'), fogEnd * 0.66, fogEnd);
-        gl.uniform1i(ground.u('uMap'), 3);
         gl.activeTexture(gl.TEXTURE3);
         for (const key of tiles.keys) {
           const t = overviewTex.get(key);
@@ -276,6 +303,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
         gl.enable(gl.CULL_FACE);
       }
       if (terrainSteps === 0) {
+        lists.clearFrame();
         stats.chunks = stats.macroChunks = 0;
         gl.bindVertexArray(null);
         dirty = false;
@@ -288,12 +316,15 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       gl.uniformMatrix4fv(main.u('uViewProj'), false, vp);
       gl.uniform1i(main.u('uTerrainSteps'), terrainSteps);
       gl.uniformMatrix4fv(main.u('uShadowMat'), false, shadow.matrix);
-      gl.uniform3fv(main.u('uSunDir'), env.sun);
-      gl.uniform3fv(main.u('uSunColor'), env.direct);
-      gl.uniform3fv(main.u('uAmbient'), env.ambient);
-      gl.uniform3fv(main.u('uBlockColor'), BLOCK_COLOR);
-      gl.uniform1f(main.u('uSkyless'), +env.skyless);
-      gl.uniform3fv(main.u('uFogColor'), env.horizon);
+      if (mainEnv !== env) {
+        gl.uniform3fv(main.u('uSunDir'), env.sun);
+        gl.uniform3fv(main.u('uSunColor'), env.direct);
+        gl.uniform3fv(main.u('uAmbient'), env.ambient);
+        gl.uniform3fv(main.u('uBlockColor'), BLOCK_COLOR);
+        gl.uniform1f(main.u('uSkyless'), +env.skyless);
+        gl.uniform3fv(main.u('uFogColor'), env.horizon);
+        mainEnv = env;
+      }
       // Voxy-style distant clarity: keep near & mid-field fog-free and push horizon fade far out.
       const farFog = Math.min(far, focusDistance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
       gl.uniform2f(main.u('uFog'), farFog * 0.66, farFog);
@@ -353,16 +384,16 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
 
     return {
       stats,
+      overviewViewport,
       gpuRenderer,
       get needsDraw() { return dirty || shadow.needsDraw || lists.fading; },
       get animated() { return animated; },
       async loadResources(json, signal) {
         if (dead) throw new Error('渲染器已释放');
         const ticket = ++generation;
-        const next = allocateMaterials(gl, json);
         const active = () => generation === ticket && !dead && !signal?.aborted;
+        const next = json ? await decodeMaterials(gl, json, null, active, signal) : allocateMaterials(gl, null);
         try {
-          if (json) await decodeMaterials(gl, json, next, active, signal);
           if (!active()) throw new DOMException('资源加载已取消', 'AbortError');
           lists.resetChunks(); shadow.reset(); dirty = true;
           materials.dispose(); materials = next;
@@ -384,11 +415,13 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
         if (overviewTex.remove(key)) dirty = true;
       },
       draw,
-      project(p) {
+      project(p, out = [0, 0]) {
         if (!hasEye || dead) return null;
-        const [x, y, z, w] = transformPoint(vp, p, eye);
+        const [x, y, z, w] = transformPoint(vp, p, eye, clipPoint);
         if (!(w > 0 && Math.abs(x) <= w && Math.abs(y) <= w && Math.abs(z) <= w)) return null;
-        return [(x / w + 1) * cssW / 2, (1 - y / w) * cssH / 2];
+        out[0] = (x / w + 1) * cssW / 2;
+        out[1] = (1 - y / w) * cssH / 2;
+        return out;
       },
       clip(p) {
         if (!hasEye || dead) return null;

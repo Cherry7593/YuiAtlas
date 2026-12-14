@@ -4,24 +4,9 @@ import { MAX_UPLOADS_PER_FRAME, READY_BUDGET_BYTES, UPLOAD_BUDGET_MS, type World
 
 const PALETTE_RANGE = /\b(block state|biome) id out of range\b/;
 
-/** Both layers must use the same snapshot, palette recovery flight and per-frame upload allowance. */
-export class StreamSession {
-  disposed = false;
-  /** Bumped on every full invalidation; tasks from an older generation never upload. */
-  gen = 0;
-  /** Client snapshot adopted through a change event (or at construction); -1 = none. */
-  snapshot = -1;
-  /** Oldest FrameData snapshot still valid for coordinates without a partial invalidation. */
-  base = 0;
-  dimension = -1;
-  paletteKey: string | null = null;
-  /** The single in-flight palette recovery shared by every job that failed on an unknown id. */
-  private paletteRefresh: Promise<void> | null = null;
-  dirty = true;
-  now = 0;
-  /** 2D-only heights (`setPaused`): nothing new is fetched and running work was cancelled. */
-  paused = false;
-  readyBudget: number;
+/** One allowance for all GPU installs between animation frames, including async completions. */
+export class FrameUploads {
+  private frame = NaN;
   private readonly uploadCap: number;
   /** Infinity with an explicit `uploadsPerFrame` (count only). */
   private readonly uploadBudget: number;
@@ -30,13 +15,7 @@ export class StreamSession {
   /** Time spent uploading since the last `update`. */
   private uploadMs = 0;
 
-  constructor(
-    private readonly client: VmapClient,
-    private readonly pool: MeshWorkerPool,
-    private readonly prefix: string,
-    readonly onError: (err: Error, retryingChunk?: boolean) => void,
-    options: WorldStreamOptions,
-  ) {
+  constructor(options: WorldStreamOptions = {}) {
     if (options.uploadsPerFrame !== undefined) {
       this.uploadCap = Math.max(1, options.uploadsPerFrame);
       this.uploadBudget = Infinity;
@@ -45,11 +24,11 @@ export class StreamSession {
       this.uploadBudget = Math.max(0, options.uploadBudgetMs ?? UPLOAD_BUDGET_MS);
     }
     this.clock = options.clock ?? (() => performance.now());
-    this.readyBudget = Math.max(0, options.readyBudgetBytes ?? READY_BUDGET_BYTES);
   }
 
   beginFrame(now: number): void {
-    this.now = now;
+    if (this.frame === now) return;
+    this.frame = now;
     this.uploads = 0;
     this.uploadMs = 0;
   }
@@ -67,6 +46,49 @@ export class StreamSession {
     } finally {
       if (this.uploadBudget !== Infinity) this.uploadMs += this.clock() - t0;
     }
+  }
+}
+
+/** Both layers must use the same snapshot, palette recovery flight and per-frame upload allowance. */
+export class StreamSession {
+  disposed = false;
+  /** Bumped on every full invalidation; tasks from an older generation never upload. */
+  gen = 0;
+  /** Client snapshot adopted through a change event (or at construction); -1 = none. */
+  snapshot = -1;
+  /** Oldest FrameData snapshot still valid for coordinates without a partial invalidation. */
+  base = 0;
+  dimension = -1;
+  paletteKey: string | null = null;
+  /** The single in-flight palette recovery shared by every job that failed on an unknown id. */
+  private paletteRefresh: Promise<void> | null = null;
+  dirty = true;
+  /** Earliest retry or residency change to consider on the normal planning cadence. */
+  replanAt = Infinity;
+  now = 0;
+  /** 2D-only heights (`setPaused`): nothing new is fetched and running work was cancelled. */
+  paused = false;
+  readyBudget: number;
+  readonly uploads: FrameUploads;
+
+  constructor(
+    private readonly client: VmapClient,
+    private readonly pool: MeshWorkerPool,
+    private readonly prefix: string,
+    readonly onError: (err: Error, retryingChunk?: boolean) => void,
+    options: WorldStreamOptions,
+  ) {
+    this.uploads = new FrameUploads(options);
+    this.readyBudget = Math.max(0, options.readyBudgetBytes ?? READY_BUDGET_BYTES);
+  }
+
+  beginFrame(now: number): void {
+    this.now = now;
+    this.uploads.beginFrame(now);
+  }
+
+  reprioritize(signal: AbortSignal, priority: number): void {
+    this.pool.setPriority?.(signal, priority);
   }
 
   /** Sharded clients bump the snapshot for every shard change: there the stream never pins it. */

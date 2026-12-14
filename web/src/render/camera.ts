@@ -6,7 +6,7 @@
  * drag keeps a decaying velocity (inertia). Long hops use an eased fly-to animation.
  * World positions are kept in float64 on the CPU; rendering is camera-relative.
  */
-import { clamp, copyVec3, cross, length, lerp, type Vec3 } from './math';
+import { clamp, copyVec3, length, lerp, type Vec3 } from './math';
 
 export type ViewMode = 'orbit' | 'top' | 'fly';
 
@@ -186,11 +186,11 @@ export class Camera {
 
   /** Make the goal equal the rendered pose (after direct assignments) and stop any inertia. */
   settle(): void {
-    this.goal.target = [...this.target];
+    copyVec3(this.goal.target, this.target);
     this.goal.yaw = this.yaw;
     this.goal.pitch = this.pitch;
     this.goal.distance = this.distance;
-    this.velocity = [0, 0, 0];
+    this.velocity.fill(0);
     this.yawVelocity = 0;
   }
 
@@ -233,7 +233,7 @@ export class Camera {
     let yaw = to.yaw ?? from.yaw;
     while (yaw - from.yaw > Math.PI) yaw -= 2 * Math.PI;
     while (yaw - from.yaw < -Math.PI) yaw += 2 * Math.PI;
-    this.velocity = [0, 0, 0];
+    this.velocity.fill(0);
     this.yawVelocity = 0;
     this.anim = {
       from,
@@ -272,6 +272,9 @@ export class Camera {
     }
     if (this.mode === 'fly') return false;
     const g = this.goal;
+    if (this.yawVelocity === 0 && this.velocity[0] === 0 && this.velocity[2] === 0 &&
+        this.yaw === g.yaw && this.pitch === g.pitch && this.distance === g.distance &&
+        this.target[0] === g.target[0] && this.target[1] === g.target[1] && this.target[2] === g.target[2]) return false;
     // inertia keeps gliding the goal after a released drag
     const decay = Math.exp(-K_FLING * dt);
     if (length(this.velocity) > 0.01) {
@@ -291,7 +294,7 @@ export class Camera {
     this.pitch += (g.pitch - this.pitch) * turn;
     if (!this.moving) {
       // snap the last fraction so a settled camera is exactly still (no endless sub-pixel replans)
-      this.target = [...g.target]; this.distance = g.distance; this.yaw = g.yaw; this.pitch = g.pitch;
+      copyVec3(this.target, g.target); this.distance = g.distance; this.yaw = g.yaw; this.pitch = g.pitch;
     }
     return was;
   }
@@ -414,7 +417,7 @@ export class Camera {
   /** Moves the target by a world-space delta. `immediate` keeps a dragged ground point glued to the cursor. */
   panBy(dx: number, dz: number, immediate = false): void {
     this.cancelAnimation();
-    this.velocity = [0, 0, 0];
+    this.velocity.fill(0);
     this.goal.target[0] += dx;
     this.goal.target[2] += dz;
     if (immediate) { this.target[0] += dx; this.target[2] += dz; }
@@ -456,17 +459,23 @@ export class Camera {
    * World point on the horizontal plane through the orbit target under a viewport position (pixels from
    * the viewport centre, +y down). Null near or above the horizon.
    */
-  groundPoint(px: number, py: number, viewportH: number): Vec3 | null {
+  groundPoint(px: number, py: number, viewportH: number, out?: Vec3): Vec3 | null {
     const scale = 2 * Math.tan(this.fov / 2) / Math.max(1, viewportH);
     const u = px * scale, v = -py * scale;
-    const f = this.forward(), r = this.right(), up = cross(r, f), eye = this.eye();
+    // forward + u·right + v·up, expanded so a drag needs no temporary ray vectors.
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+    const dy = sp + cp * v;
+    if (dy > -1e-4) return null;
+    const eye = this.eye(out);
     const plane = this.mode === 'fly' ? Math.min(eye[1] - 1, 64) : this.target[1];
-    const dir: Vec3 = [f[0] + r[0] * u + up[0] * v, f[1] + r[1] * u + up[1] * v, f[2] + r[2] * u + up[2] * v];
-    if (dir[1] > -1e-4) return null;
-    const t = (plane - eye[1]) / dir[1];
+    const t = (plane - eye[1]) / dy;
     const reach = Math.max(this.distance, 60) * 6;
-    if (!(t > 0) || t * length(dir) > reach) return null;
-    return [eye[0] + t * dir[0], plane, eye[2] + t * dir[2]];
+    if (!(t > 0) || t * t * (1 + u * u + v * v) > reach * reach) return null;
+    const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw), horizontal = cp - sp * v;
+    eye[0] += t * (sy * horizontal + cy * u);
+    eye[1] = plane;
+    eye[2] += t * (-cy * horizontal + sy * u);
+    return eye;
   }
 
   /** Free-fly translation in camera space (blocks). */

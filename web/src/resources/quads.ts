@@ -176,12 +176,12 @@ export class QuadTable {
   }
 
   /** Appends a quad; `ints` follows the QI layout. Returns its index. */
-  add(pos: ArrayLike<number>, uv: ArrayLike<number>, ints: ArrayLike<number>): number {
+  add(pos: ArrayLike<number>, uv: ArrayLike<number>, ints: ArrayLike<number>, uvOffset = 0): number {
     if (this.count >= this.tileable.length) this.grow();
     const q = this.count++;
     const fb = q * QF;
     for (let k = 0; k < 12; k++) this.f[fb + k] = pos[k]!;
-    for (let k = 0; k < 8; k++) this.f[fb + 12 + k] = uv[k]!;
+    for (let k = 0; k < 8; k++) this.f[fb + 12 + k] = uv[uvOffset + k]!;
     for (let k = 0; k < QI; k++) this.i[q * QI + k] = ints[k]!;
     const dir = ints[QI_DIR]!;
     if (dir >= 0 && dir < 6 && fullFace(this.f, fb, dir)) {

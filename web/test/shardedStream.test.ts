@@ -445,6 +445,23 @@ describe('sharded WorldStream: palette', () => {
     expect(s.visible()).toEqual(['0:0']);
   });
 
+  it('cancels one palette waiter without cancelling the shared refresh for a visible tile', async () => {
+    const s = setup({ '0:0': [[0, 0], [1, 0]] });
+    s.stream.update(topCamera(64, 32), 0);
+    for (const x of [0, 1]) s.client.resolveFrame(`0:${x}:0`);
+    await flush();
+    for (const x of [0, 1]) s.pool.fail(x, 0, new Error('block state id out of range'));
+    await flush();
+    expect(s.client.paletteRefreshes).toBe(1);
+    s.stream.update(topCamera(-190, 32), 100);
+    expect(s.stream.inFlight).toBe(1);
+    s.client.paletteGate.resolve();
+    await flush();
+    expect(s.client.requested()).toEqual(['0:0:0']);
+    expect(s.errors).toEqual([]);
+    s.stream.dispose();
+  });
+
   it('an id out of range refreshes the palette once for all failing jobs and refetches (the buffer is detached)', async () => {
     const s = setup({ '0:0': [[0, 0], [1, 0]] });
     const camera = topCamera(64, 32);

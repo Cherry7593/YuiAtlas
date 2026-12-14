@@ -298,6 +298,12 @@ export class MeshWorkerPool {
     return promise;
   }
 
+  /** The owning stream may move while a mesh waits behind the worker mailbox limit. */
+  setPriority(signal: AbortSignal, priority: number): void {
+    if (!Number.isFinite(priority)) return;
+    for (const job of this.waiting) if (job.signal === signal) job.priority = priority;
+  }
+
   /** Least busy endpoint with a free slot, or null when every worker is saturated. */
   private freeEndpoint(): Endpoint | null {
     let best: Endpoint | null = null;

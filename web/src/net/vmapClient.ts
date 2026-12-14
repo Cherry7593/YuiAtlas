@@ -150,6 +150,7 @@ export class VmapClient {
   private views: ShardView[] = [];
   /** Caller clock of the last `planShards` (retry backoff is measured on it). */
   private clock = 0;
+  private shardRetryAt = Infinity;
   private scheduling = false;
   private rescheduled = false;
   private resyncing: Promise<void> | null = null;
@@ -256,6 +257,11 @@ export class VmapClient {
     return this.versionKey;
   }
 
+  hasOverview(level: number, x: number, z: number): boolean {
+    const { sx, sz, n } = tileShards(level, x, z);
+    return this.table?.intersects(sx, sz, n) ?? false;
+  }
+
   /** Shards (with their ETags) inside overview tile (level, x, z), in (x, z) order; null while not sharded. */
   overviewMembers(level: number, x: number, z: number): OverviewMember[] | null {
     const table = this.table;
@@ -282,6 +288,7 @@ export class VmapClient {
     if (!this.overviewUrl || this.overviewSupported === false) return undefined;
     const url = versioned(`${this.overviewUrl}?level=${level}&x=${x}&z=${z}`, etag);
     const res = await this.fetchFn(url, { signal });
+    if (signal) checked(signal);
     if (res.status === 404) { this.overviewSupported = false; return undefined; }
     if (res.status !== 200 && res.status !== 204) {
       const retry = Number(res.headers.get('Retry-After'));
@@ -396,6 +403,12 @@ export class VmapClient {
     this.views = views.map(v => ({ x: v.x, z: v.z, radius: v.radius }));
     if (Number.isFinite(now)) this.clock = now;
     this.scheduleShards();
+  }
+
+  /** Stationary camera: advance the retry clock without rebuilding identical shard circles. */
+  tickShards(now: number): void {
+    this.clock = now;
+    if (now >= this.shardRetryAt) this.scheduleShards();
   }
 
   private reload(kind: SnapshotChange['kind'], chunks: [number, number][], target: string | null, recheck = false, publications?: Iterable<string>): Promise<void> {
@@ -758,7 +771,11 @@ export class VmapClient {
   private planOnce(table: ShardTable): void {
     const now = this.clock;
     const wanted = table.wanted(this.views);
-    for (const s of wanted.keys()) s.used = now;
+    this.shardRetryAt = Infinity;
+    for (const s of wanted.keys()) {
+      s.used = now;
+      if (!s.load && s.loadedEtag !== s.etag && s.retryAt > now) this.shardRetryAt = Math.min(this.shardRetryAt, s.retryAt);
+    }
     // Out of view: stop loading; an outdated list is evicted rather than refreshed.
     for (const s of [...table.loading]) if (!wanted.has(s)) this.abortLoad(s);
     for (const s of [...table.loaded]) if (!wanted.has(s) && s.loadedEtag !== s.etag && this.table === table) this.dropShard(s, false);

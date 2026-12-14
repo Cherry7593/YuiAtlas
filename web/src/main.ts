@@ -15,6 +15,7 @@ import { MeshWorkerPool } from './worker/pool';
 import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, takeSavedPose } from './ui/contextRecovery';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
 import { Hud, savedQuality } from './ui/hud';
+import { observeViewport } from './ui/input';
 import { coalesced } from './ui/placeIndex';
 import { LoadingSplash } from './ui/splash';
 import { createBridge, loadExtensions } from './ext/bridge';
@@ -50,7 +51,14 @@ async function start() {
   const splash = LoadingSplash.attach();
   const api = new Api(new URL('./', base).href, fetch.bind(window));
   const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
-  const renderer = createRenderer(canvas);
+  const session = new AbortController();
+  // /meta supplies both worlds and the immutable resource key. Overlap it with GL and worker startup.
+  let firstMeta: ReturnType<Api['meta']> | undefined = api.meta(session.signal);
+  firstMeta.catch(() => {}); // consumed by patient() below, unless synchronous GL setup fails
+  let renderer: ReturnType<typeof createRenderer>;
+  try { renderer = createRenderer(canvas); }
+  catch (error) { session.abort(); throw error; }
+  const viewport = observeViewport(canvas, session.signal);
   const device = currentDeviceEnv(renderer.gpuRenderer);
   const saved = savedQuality();
   const defaultQuality = saved ?? detectInitialQuality(device);
@@ -70,15 +78,13 @@ async function start() {
   const streamPreset = (q: Quality) => streamPresetFor(q, device.memoryGb);
   const camera = new Camera();
   const empty = new Set<string>();
-  const settings: RenderSettings = { time: 6000, dimension: 'overworld', shadows: defaultQuality !== 'fast', raining: false, quality: defaultQuality, renderScale: 1 };
+  const settings: RenderSettings = { viewport, time: 6000, dimension: 'overworld', shadows: defaultQuality !== 'fast', raining: false, quality: defaultQuality, renderScale: 1 };
   // Paint the sky dome immediately so the WebGL canvas never sits on its default black framebuffer during startup.
   renderer.draw(camera, settings, empty);
   const link = parseDeepLink(location.search, location.hash);
   // After a lost WebGL context the page reloads: the exact view it had is waiting in sessionStorage.
   const contextStore = sessionStore();
   let restored = takeSavedPose(contextStore, Date.now());
-  /** Aborted when the page stops: every request of the page hangs off it. */
-  const session = new AbortController();
   /** Aborted on every world switch: requests that only make sense for the world they were started for. */
   let worldAbort = new AbortController();
   let world: WorldMeta | undefined;
@@ -109,7 +115,7 @@ async function start() {
       clearContextFallback(contextStore);
       applyQuality(q);
     },
-  });
+  }, viewport);
   /** Stream LOD/budget preset and the 2D texture budget of a quality chip (manual or automatic switch). */
   function applyQuality(q: Quality) {
     const preset = streamPreset(q);
@@ -182,7 +188,7 @@ async function start() {
       if (!retryingChunk) return report(err);
       console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
     }, preset);
-    const overview = new OverviewLayer(client, renderer, resourcesHash, { budgetBytes: preset.overviewBudgetBytes });
+    const overview = new OverviewLayer(client, renderer, resourcesHash, { budgetBytes: preset.overviewBudgetBytes, uploads: stream.uploads });
     const updates = new MapUpdates(world.id, client, scheduleMeta, report);
     view = new WorldView(client, stream, overview, updates, camera, () => streamPreset(hud.quality));
     client.onChange(change => {
@@ -220,11 +226,15 @@ async function start() {
     const observed = view?.client, reconcile = observed?.metaReconciler();
     const load = <T>(run: () => Promise<T>) => initial ? patient(run) : run();
     if (initial) splash.setStage('connect');
-    const meta = await load(() => api.meta(session.signal));
+    const meta = await load(() => {
+      const pending = firstMeta;
+      firstMeta = undefined;
+      return pending ?? api.meta(session.signal);
+    });
     if (stopped) return;
     resourcesHash = meta.resourcesHash;
     view?.overview.setResources(resourcesHash);
-    // Start the snapshot handshake now. The animation loop (and thus meshing) starts after setResources.
+    // The snapshot and 2D tiles can already stream. Only meshing depends on setResources.
     // Every meta refresh re-applies web.title, so a config reload (or clearing it) reaches open pages.
     hud.setTitle(meta.title ?? '');
     if (initial) {
@@ -321,15 +331,6 @@ async function start() {
   window.addEventListener('focus', onFocus, events);
   window.addEventListener('blur', onBlur, events);
 
-  try { await refresh(true); } catch (err) { splash.dismiss(); if (stopped) return; disposePage(); throw err; }
-  if (stopped) return;
-  if (!world) splash.dismiss(); else splash.setStage('terrain');
-  live.start();
-  window.yuiAtlas = ext.bridge;
-  ext.emit('ready');
-  void loadExtensions(api.fetchFn, api.base, document, undefined, session.signal);
-  // Resource-pack replacements don't necessarily publish a new map frame.
-  timer = window.setInterval(scheduleMeta, 30_000);
   let last = performance.now(), lastLink = 0, lastStats = 0, lastMode = '';
   const pose = new Float64Array(5);
   const ground: NonNullable<RenderSettings['overview']> = { keys: [], y: 64 };
@@ -350,7 +351,7 @@ async function start() {
     const dtMs = Math.max(1, now - last);
     const dt = dtMs / 1000;
     last = now;
-    if (document.hidden) {
+    if (document.hidden || (!world && hash === null)) {
       frame = requestAnimationFrame(tick);
       return;
     }
@@ -358,13 +359,14 @@ async function start() {
     camera.update(now);
     const stream = view?.stream;
     const drawDim = world?.dimension ?? 'overworld';
-    const ov = view?.update(now, canvas.width, canvas.height, drawDim);
+    const { width, height } = renderer.overviewViewport;
+    const ov = view?.update(now, width, height, drawDim, hash !== null);
     const alpha = view?.alpha ?? 1;
     const env = world && live.worlds.get(world.id);
     const drawTime = hud.time ?? env?.time ?? 6000;
     const drawRain = env?.raining ?? false;
     camera.eye(eye);
-    const cw = canvas.clientWidth, ch = canvas.clientHeight, shown = stream?.visible.size ?? 0, tiles = ov?.version ?? -1;
+    const cw = viewport.width, ch = viewport.height, shown = stream?.visible.size ?? 0, tiles = ov?.version ?? -1;
     const d = drawn;
     const motion = d.w >= 0 && (eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw ||
       camera.pitch !== d.pitch || camera.fov !== d.fov);
@@ -376,8 +378,8 @@ async function start() {
     frameInput.motion = motion;
     frameInput.resized = resized;
     frameInput.alpha = alpha;
-    frameInput.loading = changed || renderer.needsDraw ||
-      (focused && Boolean((alpha > 0 && stream && (stream.inFlight || stream.macroInFlight)) || ov?.inFlight));
+    // HTTP and worker jobs do not change pixels until installation. Do not redraw a stalled request at 30 Hz.
+    frameInput.loading = changed || renderer.needsDraw || (splash.active && !!view && !view.firstView);
     frameInput.animated = renderer.animated;
     frameInput.focused = focused;
     frameInput.powerSave = hud.powerSave;
@@ -402,6 +404,7 @@ async function start() {
       d.quality = settings.quality = hud.quality;
       d.scale = guard.renderScale;
       settings.moving = resolution.moving;
+      settings.overviewScale = guard.renderScale;
       settings.renderScale = resolution.scale(guard.renderScale);
       if (ov) { ground.keys = ov.shown; ground.y = OVERVIEW_PLANE_Y[drawDim] ?? 64; }
       settings.overview = ov ? ground : undefined;
@@ -425,7 +428,7 @@ async function start() {
       if (view) canvas.dataset.overviewRequests = String(view.client.stats.overview);
     }
     const { projectionChanged } = pacer;
-    if (projectionChanged || overlay.needsUpdate) overlay.update(camera, renderer.clip, renderer.project);
+    if (projectionChanged || overlay.needsUpdate) overlay.update(camera, renderer.clip, renderer.project, cw, ch);
     if (idle.shouldUpdateHud(now, drew, hud.needsUpdate)) hud.update(fps, hudStats, renderer.project, projectionChanged);
     if (drew && ext.listening('cameraMove') && (lastMode !== camera.mode || pose[0] !== eye[0] || pose[1] !== eye[1] ||
         pose[2] !== eye[2] || pose[3] !== camera.yaw || pose[4] !== camera.pitch)) {
@@ -441,6 +444,15 @@ async function start() {
     frame = requestAnimationFrame(tick);
   };
   frame = requestAnimationFrame(tick);
+  try { await refresh(true); } catch (err) { splash.dismiss(); if (stopped) return; disposePage(); throw err; }
+  if (stopped) return;
+  if (!world) splash.dismiss(); else splash.setStage('terrain');
+  live.start();
+  window.yuiAtlas = ext.bridge;
+  ext.emit('ready');
+  void loadExtensions(api.fetchFn, api.base, document, undefined, session.signal);
+  // Resource-pack replacements don't necessarily publish a new map frame.
+  timer = window.setInterval(scheduleMeta, 30_000);
 }
 
 start().catch(err => {

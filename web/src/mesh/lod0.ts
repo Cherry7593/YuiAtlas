@@ -83,7 +83,7 @@ export function meshLod0(
   let anyPureWater = false;
   const column = (x: number, z: number): number => z * WIDTH + x;
   const key = (x: number, y: number, z: number): number => y * AREA + column(x, z);
-  let n = 0;
+  let n = 0, yLo = Infinity, yHi = -Infinity;
   for (const s of sections) {
     const ox = s.localCx * 16;
     const oz = s.localCz * 16;
@@ -96,6 +96,8 @@ export function meshLod0(
       const x = ox + lx;
       const z = oz + lz;
       const y = oy + ly;
+      if (y < yLo) yLo = y;
+      if (y > yHi) yHi = y;
       const stateId = s.states[i]!;
       vx[n] = x;
       vy[n] = y;
@@ -159,10 +161,10 @@ export function meshLod0(
     return b.opaque || (b.track === Track.CUBE && b.selfCull) ? -1 : b.fluid;
   };
 
-  /** Use recorded light verbatim; only estimate unrecorded samples. */
-  const cellLight = (x: number, y: number, z: number, own?: number): number => {
+  /** One grid lookup for both occlusion and recorded light. The centre is never masked. */
+  const cellLight = (x: number, y: number, z: number, own: number | undefined, checkOpaque: boolean): number => {
     const v = voxelAt(x, y, z);
-    if (v !== undefined) return vLight[v]!;
+    if (v !== undefined) return checkOpaque && blocks[vBlock[v]!]?.opaque ? -1 : vLight[v]!;
     if (own !== undefined) return own;
     const cx = Math.max(0, Math.min(WIDTH - 1, x));
     const cz = Math.max(0, Math.min(WIDTH - 1, z));
@@ -179,11 +181,10 @@ export function meshLod0(
   const cSky = [0, 0, 0, 0];
   const cBlk = [0, 0, 0, 0];
   const cAo = [3, 3, 3, 3];
-  const sampleCorners = cornerSampler(cellLight, blockAt, cSky, cBlk, cAo);
+  const sampleCorners = cornerSampler(cellLight, cSky, cBlk, cAo);
+  const facePos = [0, 0, 0], aoValues = [0, 0, 0, 0];
 
   const writers = [new VertexWriter(4096), new VertexWriter(1024), new VertexWriter(1024)];
-  let yLo = Infinity, yHi = -Infinity;
-  for (let i = 0; i < n; i++) { if (vy[i]! < yLo) yLo = vy[i]!; if (vy[i]! > yHi) yHi = vy[i]!; }
   const yBase = yBaseFor(yLo, yHi + 1);
   for (const w of writers) w.yBase = yBase;
   faces.reset();
@@ -217,7 +218,8 @@ export function meshLod0(
     const f = faces.push();
     const [sa, ta] = tangentAxes(dir);
     const axis = DIR_AXIS[dir]!;
-    const p = [x, y, z];
+    const p = facePos;
+    p[0] = x; p[1] = y; p[2] = z;
     faces.dir[f] = dir;
     faces.sub[f] = sub;
     faces.slice[f] = p[axis]!;
@@ -332,7 +334,7 @@ export function meshLod0(
     const fo = q * QF;
     const em = Math.max(0, Math.min(15, emission)) * 17;
     const offset = sub / 256;
-    const aoValues = cAo.map((ao) => AO_CURVE[ao]!);
+    for (let k = 0; k < 4; k++) aoValues[k] = AO_CURVE[cAo[k]!]!;
     for (let k = 0; k < 4; k++) {
       const p = fo + k * 3;
       const s = Math.max(0, Math.min(1, qf[p + sa]!));

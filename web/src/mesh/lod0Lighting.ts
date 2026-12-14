@@ -1,47 +1,40 @@
-import { tangentAxes, type CompiledBlock } from '../resources/baked';
+import { tangentAxes } from '../resources/baked';
 
-/** One sampler per mesh. Reuse the caller's corner arrays for both greedy faces and model quads. */
+/** Sample each of the four edge cells once: adjacent corners share their light and occlusion. */
 export function cornerSampler(
-  cellLight: (x: number, y: number, z: number, own?: number) => number,
-  blockAt: (x: number, y: number, z: number) => CompiledBlock | undefined,
+  cellLight: (x: number, y: number, z: number, own: number | undefined, checkOpaque: boolean) => number,
   cSky: number[], cBlk: number[], cAo: number[],
 ) {
-  const occludes = (x: number, y: number, z: number): number => blockAt(x, y, z)?.opaque ? 1 : 0;
-  /**
-   * Fills cSky/cBlk (0..255) and cAo (0..3) for the 4 rect corners of a unit face whose front cell is
-   * (fx,fy,fz). Corner order: 0=(s0,t0) 1=(s1,t0) 2=(s1,t1) 3=(s0,t1).
-   */
+  const p = [0, 0, 0];
+  const sample = (fallback?: number) => cellLight(p[0]!, p[1]!, p[2]!, fallback, true);
+  // Corner order: (s0,t0) (s1,t0) (s1,t1) (s0,t1). -1 denotes a blocked sample, never darkness.
   return (fx: number, fy: number, fz: number, dir: number, useAo: boolean, fallback?: number): void => {
     const [sa, ta] = tangentAxes(dir);
-    const center = cellLight(fx, fy, fz, fallback);
-    const s0 = center >> 4;
-    const b0 = center & 15;
+    const center = cellLight(fx, fy, fz, fallback, false);
+    p[0] = fx; p[1] = fy; p[2] = fz;
+    const s = p[sa]!, t = p[ta]!;
+    p[sa] = s - 1;
+    const left = sample(fallback);
+    p[sa] = s + 1;
+    const right = sample(fallback);
+    p[sa] = s;
+    p[ta] = t - 1;
+    const bottom = sample(fallback);
+    p[ta] = t + 1;
+    const top = sample(fallback);
     for (let c = 0; c < 4; c++) {
-      const ds = c === 1 || c === 2 ? 1 : -1;
-      const dt = c === 2 || c === 3 ? 1 : -1;
-      const p1 = [fx, fy, fz];
-      const p2 = [fx, fy, fz];
-      const p3 = [fx, fy, fz];
-      p1[sa]! += ds;
-      p2[ta]! += dt;
-      p3[sa]! += ds;
-      p3[ta]! += dt;
-      const o1 = occludes(p1[0]!, p1[1]!, p1[2]!);
-      const o2 = occludes(p2[0]!, p2[1]!, p2[2]!);
-      const o3 = o1 && o2 ? 1 : occludes(p3[0]!, p3[1]!, p3[2]!);
-      cAo[c] = useAo ? (o1 && o2 ? 0 : 3 - (o1 + o2 + o3)) : 3;
-      let ss = s0;
-      let bs = b0;
-      let cnt = 1;
-      for (const [p, blocked] of [[p1, o1], [p2, o2], [p3, o3]] as const) {
-        if (blocked) continue;
-        const l = cellLight(p[0]!, p[1]!, p[2]!, fallback);
-        ss += l >> 4;
-        bs += l & 15;
-        cnt++;
-      }
-      cSky[c] = Math.round((ss / cnt) * 17);
-      cBlk[c] = Math.round((bs / cnt) * 17);
+      const hiS = c === 1 || c === 2, hiT = c >= 2;
+      const a = hiS ? right : left, b = hiT ? top : bottom;
+      p[sa] = hiS ? s + 1 : s - 1;
+      p[ta] = hiT ? t + 1 : t - 1;
+      const diagonal = a < 0 && b < 0 ? -1 : sample(fallback);
+      let sky = center >> 4, block = center & 15, count = 1;
+      if (a >= 0) { sky += a >> 4; block += a & 15; count++; }
+      if (b >= 0) { sky += b >> 4; block += b & 15; count++; }
+      if (diagonal >= 0) { sky += diagonal >> 4; block += diagonal & 15; count++; }
+      cAo[c] = useAo ? count - 1 : 3;
+      cSky[c] = Math.round((sky / count) * 17);
+      cBlk[c] = Math.round((block / count) * 17);
     }
   };
 }

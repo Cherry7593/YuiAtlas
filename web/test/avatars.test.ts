@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { avatarSrc, Places } from '../src/ui/places';
+import { PlaceIndex } from '../src/ui/placeIndex';
+import { avatarSrc, nearestPins, Places } from '../src/ui/places';
 
 const uuid = '853c80ef-3c37-49fd-aa49-938b674adae6';
 const compact = uuid.replaceAll('-', '');
@@ -63,6 +64,17 @@ it('expands repeated UUID placeholders and encodes names as URL components', () 
   expect(avatarSrc('https://host/{uuid}/{uuid-dashed}/{uuid}?n={name}', uuid, 'a /&猫'))
     .toBe('https://host/' + compact + '/' + uuid + '/' + compact + '?n=a%20%2F%26%E7%8C%AB');
   expect(avatarSrc('{uuid-dashed}', compact, 'Steve')).toBe(uuid);
+});
+
+it('preserves stable nearest-first selection on a crowded marker layer without mutating the search index', () => {
+  const index = new PlaceIndex();
+  index.update([], Array.from({ length: 10_000 }, (_, i) => ({
+    id: String(i), label: 'p', x: i % 89, y: 64, z: i % 113,
+  })), 'world');
+  const distance = (p: typeof index.pinnedMarkers[number]) => (p.point[0] - 29) ** 2 + (p.point[2] - 17) ** 2;
+  const expected = index.pinnedMarkers.slice().sort((a, b) => distance(a) - distance(b)).slice(0, 120);
+  expect(nearestPins(index.pinnedMarkers, [29, 64, 17])).toEqual(expected);
+  expect(index.pinnedMarkers[0]?.key).toBe('marker:0');
 });
 
 it('keeps initials without a template', () => {

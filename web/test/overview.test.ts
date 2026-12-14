@@ -7,6 +7,8 @@ import { MapUpdates } from '../src/net/mapUpdates';
 import { MacroIndex } from '../src/stream/streamIndex';
 import { StreamMemory } from '../src/stream/streamMemory';
 import { firstViewPlan, StreamPlanner } from '../src/stream/streamPlanner';
+import { FrameUploads } from '../src/stream/streamSession';
+import { OVERVIEW_FS } from '../src/render/webgl2/shaders';
 import { WorldView } from '../src/stream/worldView';
 import { CancelledError, VmapClient, type ClientState, type FrameData, type MacroData, type OverviewTileBody, type SnapshotChange } from '../src/net/vmapClient';
 import { Camera, MAX_DISTANCE } from '../src/render/camera';
@@ -177,6 +179,65 @@ describe('planning', () => {
 });
 
 describe('OverviewLayer', () => {
+  it('refills the next frame without replanning or decoding a tile twice', async () => {
+    const decode = vi.fn(async () => ({}));
+    const { source, layer: l } = layer(undefined, undefined, { concurrency: 1, decode });
+    const c = camera(30_000);
+    l.updateCamera(c, W, H, 64, 0);
+    const plan = l.wanted;
+    expect(plan.length).toBeGreaterThan(1);
+    for (let i = 1; i <= plan.length; i++) {
+      await flush();
+      expect(l.shown).toHaveLength(i);
+      l.updateCamera(c, W, H, 64, 8 * i);
+    }
+    l.updateCamera(c, W, H, 64, 1000);
+    expect(l.wanted).toBe(plan);
+    expect(decode).toHaveBeenCalledTimes(plan.length);
+    expect(new Set(source.fetches).size).toBe(plan.length);
+    l.dispose();
+  });
+
+  it('shares the upload clock with terrain and closes deferred bitmaps when discarded', async () => {
+    let clock = 0;
+    const uploads = new FrameUploads({ clock: () => clock }), close = vi.fn();
+    const { layer: l, target } = layer(undefined, undefined, { concurrency: 3, uploads, decode: async () => ({ close }) });
+    const c = camera(30_000);
+    uploads.beginFrame(0);
+    uploads.timedUpload(() => { clock += 3; }); // a mesh consumed the frame
+    l.updateCamera(c, W, H, 64, 0);
+    await flush();
+    expect(l.inFlight).toBe(3);
+    expect(target.textures.size).toBe(0);
+    expect(close).not.toHaveBeenCalled();
+    const put = target.putOverview.bind(target);
+    target.putOverview = (...args) => { clock += 3; put(...args); };
+    uploads.beginFrame(8);
+    l.updateCamera(c, W, H, 64, 8);
+    expect(l.shown).toHaveLength(1);
+    expect(uploads.canUpload()).toBe(false);
+    l.dispose();
+    expect(close).toHaveBeenCalledTimes(3);
+    expect(l.inFlight).toBe(0);
+  });
+
+  it('cancels obsolete in-flight versions even when the camera is stationary', async () => {
+    const { layer: l, source } = layer(undefined, undefined, { concurrency: 1 });
+    source.auto = false;
+    const view = viewOfCamera(camera(30_000), W, H, 64);
+    l.update(view, 0);
+    const [key, old] = [...source.pending][0]!;
+    l.setResources('res2');
+    l.update(view, 8);
+    expect(source.pending.get(key)).not.toBe(old);
+    expect(source.fetches).toEqual([key, key]);
+    old({ etag: '"old"', body: new Blob() });
+    await flush();
+    expect(l.shown).toHaveLength(0);
+    expect(l.inFlight).toBe(1);
+    l.dispose();
+  });
+
   it('requests at most the cap for one screen at the ceiling, with bounded concurrency, and shows them coarse first', async () => {
     const { source, layer: l, target } = layer();
     source.auto = false;
@@ -225,6 +286,25 @@ describe('OverviewLayer', () => {
     for (const k of inFlight) expect(source.pending.has(k)).toBe(false); // aborted
   });
 
+  it('releases staged images and cancels other requests when the route disappears', async () => {
+    const uploads = new FrameUploads({ uploadsPerFrame: 1 }), close = vi.fn();
+    const { layer: l, source } = layer(undefined, undefined, { concurrency: 3, uploads, decode: async () => ({ close }) });
+    uploads.beginFrame(0);
+    uploads.timedUpload(() => {});
+    source.auto = false;
+    l.updateCamera(camera(30_000), W, H, 64, 0);
+    const [image, missing] = [...source.pending.values()];
+    image!({ etag: '"data"', body: new Blob() });
+    await flush();
+    expect(close).not.toHaveBeenCalled();
+    source.overviewSupported = false;
+    missing!(undefined);
+    await flush();
+    expect(close).toHaveBeenCalledOnce();
+    expect(l.inFlight).toBe(0);
+    expect(source.pending.size).toBe(0);
+  });
+
   it('turns inactive on a 404 so the page falls back to 3D only', async () => {
     const source = new Source();
     source.answer = '404';
@@ -233,6 +313,33 @@ describe('OverviewLayer', () => {
     await settle(l, camera(20_000), 0, 2);
     expect(l.active).toBe(false);
     expect(l.shown).toEqual([]);
+  });
+
+  it.each(['older', 'current', 'empty'])('keeps the first in-flight tile through a shard update (%s response)', async response => {
+    const { layer: l, source } = layer(undefined, undefined, { concurrency: 1 });
+    source.auto = false;
+    const c = camera(30_000);
+    l.updateCamera(c, W, H, 64, 0);
+    const [key, finish] = [...source.pending][0]!;
+    const { level, x, z } = l.wanted[0]!;
+    const old = overviewEtag('res1', level, x, z, members(level, x, z));
+    source.shardVersion = '1:1';
+    source.overviewMembers = (lv, tx, tz) => members(lv, tx, tz).map(m => ({ ...m, etag: '"updated"' }));
+    const current = overviewEtag('res1', level, x, z, source.overviewMembers(level, x, z));
+    expect(current).not.toBe(old);
+    l.updateCamera(c, W, H, 64, 100);
+    expect(source.pending.get(key)).toBe(finish);
+    finish({ etag: response === 'current' ? current : old, body: response === 'empty' ? null : new Blob() });
+    await flush();
+    expect(l.shown.includes(key)).toBe(response !== 'empty');
+    source.auto = true;
+    const count = () => source.fetches.filter(k => k === key).length;
+    await settle(l, c, 200, 10);
+    expect(l.shown).toContain(key);
+    expect(count()).toBe(response === 'empty' ? 2 : 1);
+    await settle(l, c, 20_100, 2);
+    expect(count()).toBe(response === 'current' ? 1 : 2);
+    l.dispose();
   });
 
   it('refetches a tile whose shards changed, but at most every 20 s', async () => {
@@ -327,6 +434,23 @@ describe('overview macro cap', () => {
 });
 
 describe('WorldStream pause (2D only)', () => {
+  it('shows the opening overview before the atlas, without starting a mesh or settling a false empty view', async () => {
+    const big = new BigWorld(), client = big as unknown as VmapClient;
+    const { layer: overview } = layer();
+    const stream = new WorldStream(client, pool, renderer, () => {});
+    const updates = new MapUpdates('w', client, () => {}, () => {});
+    const view = new WorldView(client, stream, overview, updates, camera(720), () => ({}));
+    view.update(0, W, H, 'overworld', false);
+    await flush();
+    expect(overview.shown.length).toBeGreaterThan(0);
+    expect(big.frameRequests + big.macroRequests).toBe(0);
+    expect(view.firstView).toBe(true);
+    view.update(16, W, H, 'overworld', true);
+    expect(big.macroRequests).toBeGreaterThan(0);
+    expect(view.firstView).toBe(false);
+    view.dispose();
+  });
+
   it('releases a queued publication when all opening tiles are backing off, not between batches', async () => {
     let applied = 0;
     const client = Object.assign(new BigWorld(), {
@@ -435,9 +559,51 @@ describe('renderer: 2D under 3D', () => {
     mesh.minY = 60; mesh.maxY = 70;
     r.put('a', mesh);
     r.putOverview('0/0/0', {} as TexImageSource, 0, 0, 2048);
-    return { f, r };
+    return { f, r, canvas };
   }
   const settings = { time: 6000, dimension: 'overworld', shadows: false, raining: false, quality: 'fast' as const };
+
+  it('does not replace pending tiles when motion resolution changes, but replans on a real resize', () => {
+    const { r, canvas } = rig();
+    const { layer: l, source } = layer();
+    source.auto = false;
+    const c = camera(900);
+    const plan = (renderScale: number, time: number) => {
+      r.draw(c, { ...settings, renderScale }, new Set());
+      const { width, height } = r.overviewViewport;
+      l.updateCamera(c, width, height, 64, time);
+      return l.wanted;
+    };
+    const sharp = plan(1, 0), requests = source.fetches.slice();
+    expect(requests.length).toBeGreaterThan(0);
+    expect(plan(0.75, OVERVIEW_PLAN_MS)).toBe(sharp);
+    expect(canvas.height).toBe(450);
+    expect(plan(1, 2 * OVERVIEW_PLAN_MS)).toBe(sharp);
+    expect(source.fetches).toEqual(requests);
+    Object.assign(canvas, { clientHeight: 480 });
+    expect(plan(1, 3 * OVERVIEW_PLAN_MS)).not.toBe(sharp);
+    r.draw(c, { ...settings, renderScale: 0.6, overviewScale: 0.8 }, new Set());
+    expect(canvas.height).toBe(288);
+    expect(r.overviewViewport.height).toBe(384);
+    l.dispose();
+    r.dispose();
+  });
+
+  it('reuses lighting uniforms across pure camera moves, keeping the alpha lamp channel and amber tint', () => {
+    const { f, r } = rig();
+    const c = camera(20_000), visible = new Set<string>();
+    const opts = { ...settings, overview: { keys: ['0/0/0'], y: 64 }, terrainAlpha: 0 };
+    r.draw(c, opts, visible);
+    c.target[0] += 20;
+    f.reset();
+    r.draw(c, opts, visible);
+    expect(f.count('uniform3fv')).toBe(0);
+    expect(f.count('uniform4f')).toBe(1);
+    expect(f.count('drawElements')).toBe(0);
+    expect(OVERVIEW_FS).toContain('t.a - 140.0 / 255.0');
+    expect(OVERVIEW_FS).toContain('vec3(0.58, 0.32, 0.09) * bl * bl * lamps');
+    r.dispose();
+  });
 
   it('relights the same overview texture through twilight and keeps skyless dimensions time-independent', () => {
     const { f, r } = rig();

@@ -44,7 +44,7 @@ export function pickLod(distance: number, current?: number, ranges: readonly num
 export function rectDistance(x: number, z: number, height: number, x0: number, z0: number, size: number): number {
   const dx = x < x0 ? x0 - x : x > x0 + size ? x - x0 - size : 0;
   const dz = z < z0 ? z0 - z : z > z0 + size ? z - z0 - size : 0;
-  return Math.hypot(dx, dz, height);
+  return Math.sqrt(dx * dx + dz * dz + height * height);
 }
 
 /** Distance from `(x, z)` to the nearest column of superchunk `(scX, scZ)`, combined with a height. */
@@ -55,7 +55,7 @@ export function superChunkDistance(x: number, z: number, height: number, scX: nu
 /** Distance `d` to the square `[x0, x0+size)²`, discounted when it lies straight ahead of the camera. */
 function forwardPriority(eye: readonly number[], fwd: readonly number[], fl: number, x0: number, z0: number, size: number, d: number): number {
   const dx = x0 + size / 2 - eye[0]!, dz = z0 + size / 2 - eye[2]!;
-  const dl = Math.hypot(dx, dz);
+  const dl = Math.sqrt(dx * dx + dz * dz);
   // Looking straight down (fl ≈ 0) has no horizontal forward direction.
   const dot = fl > 1e-6 && dl > 1e-6 ? (fwd[0]! * dx + fwd[2]! * dz) / (fl * dl) : 0;
   return d * (1 - FORWARD_BIAS * dot * Math.min(1, fl));
@@ -337,6 +337,8 @@ export class StreamPlanner {
           const resident = residents.get(coord);
           const d = superChunkDistance(eye[0], eye[2], height, scX, scZ);
           const lod = pickLod(d, was?.lod ?? resident?.lod, lodRanges);
+          // A sharded server can expose /overview without /macro. Keep the same clarity cap on direct frames.
+          if (this.maxMacroLod !== undefined && lod > this.maxMacroLod) return;
           let priority = forwardPriority(eye, fwd, fl, scX * SUPER_CHUNK, scZ * SUPER_CHUNK, SUPER_CHUNK, d);
           if (!resident) priority *= 0.5; // fill holes before refining
           wants.set(coord, { coord, scX, scZ, lod, priority });

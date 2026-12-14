@@ -104,12 +104,15 @@ export function createDrawLists(geo: Geometry, eye: Vec3, fwd: Vec3) {
   const fades = new Map<string, FadeAnim>();
   const retiring = new Map<string, RetiringChunk>();
   const prevVisible = new Set<string>();
+  // A pure overview frame can skip prepare entirely. Do not retain the last frame's sort buffers.
+  const clearFrame = () => {
+    viewed.clear(); macros.clear(); transparent.clear(); visibleMacros.clear();
+  };
   const resetChunks = () => {
     chunks.forEach(c => geo.remove(c)); chunks.clear();
     retiring.forEach(r => geo.remove(r.chunk)); retiring.clear();
     fades.clear(); prevVisible.clear();
-    // The draw lists outlive a frame: they must not keep freed chunks (and their sort data) alive.
-    viewed.clear(); macros.clear(); transparent.clear(); visibleMacros.clear();
+    clearFrame();
     forgetChanges();
   };
   /** Detail mask window origin of the current frame, in superchunks. */
@@ -337,7 +340,7 @@ export function createDrawLists(geo: Geometry, eye: Vec3, fwd: Vec3) {
   }
 
   return {
-    put, remove, resetChunks, prepare, sortBackToFront, viewed, macros, transparent, mask, fadeMask,
+    put, remove, resetChunks, clearFrame, prepare, sortBackToFront, viewed, macros, transparent, mask, fadeMask,
     get maskX() { return mox * 64; },
     get maskZ() { return moz * 64; },
     get fading() { return fades.size > 0 || retiring.size > 0; },

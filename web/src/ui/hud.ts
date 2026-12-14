@@ -3,7 +3,7 @@ import type { LiveStatus } from '../net/liveSocket';
 import type { Camera, ViewMode } from '../render/camera';
 import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
-import { MapInput } from './input';
+import { MapInput, type observeViewport } from './input';
 import { Places } from './places';
 import { PanelTabs, PANES, type Pane } from './panelTabs';
 
@@ -75,12 +75,14 @@ export class Hud {
   private toggle = byId<HTMLButtonElement>('panel-toggle');
   private input: MapInput;
   private places: Places;
+  private readonly coordValues = [NaN, NaN, NaN, NaN];
   private coords = (['coord-x', 'coord-y', 'coord-z', 'coord-h'] as const).map(id => byId(id));
   private stats = byId('stats');
   private tabs: PanelTabs;
   private hint = byId('hint');
   private hintToggle = byId<HTMLButtonElement>('hint-toggle');
   private hintTimer: number | undefined;
+  private heading = NaN;
   private needle = byId('needle');
   private qualityChips: HTMLButtonElement[] = [];
   private open = true;
@@ -91,9 +93,10 @@ export class Hud {
   private readonly copy = byId<HTMLButtonElement>('copy');
   private readonly toastEl = byId('toast');
 
-  constructor(private camera: Camera, callbacks: Callbacks) {
+  constructor(private camera: Camera, callbacks: Callbacks,
+    viewport: ReturnType<typeof observeViewport> = { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }) {
     const { signal } = this.events;
-    this.input = new MapInput(this.canvas, camera, m => this.setMode(m), signal);
+    this.input = new MapInput(this.canvas, camera, m => this.setMode(m), signal, viewport);
     this.places = new Places(p => {
       if (compact()) this.setPanel(false);
       camera.flyTo([...p]); this.canvas.focus({ preventScroll: true });
@@ -321,15 +324,22 @@ export class Hud {
       const refY = this.camera.referenceY(eye[1]);
       const height = Math.max(0, Math.round(eye[1] - refY));
       const distance = this.camera.mode === 'fly' ? null : this.camera.distance;
-      const [x, y, z] = (this.camera.mode === 'fly' ? this.camera.flyPos : focus).map(Math.floor);
-      const coords = [x, y, z, height].map(String);
+      const position = this.camera.mode === 'fly' ? this.camera.flyPos : focus;
       const loaded = readStats();
       const stats = statsText(fps, loaded.macro, loaded.detail, {
         detailWanted: loaded.detailWanted, detailLod: loaded.detailLod, macroLod: loaded.macroLod, distance, overview: loaded.overview,
       });
-      for (let i = 0; i < coords.length; i++) if (this.coords[i]!.textContent !== coords[i]) this.coords[i]!.textContent = coords[i]!;
+      for (let i = 0; i < this.coords.length; i++) {
+        const value = i === 3 ? height : Math.floor(position[i]!);
+        if (this.coordValues[i] === value) continue;
+        this.coordValues[i] = value;
+        this.coords[i]!.textContent = String(value);
+      }
       if (this.stats.textContent !== stats) this.stats.textContent = stats;
-      this.needle.style.transform = `rotate(${-this.camera.yaw}rad)`;
+    }
+    if (projectionChanged && this.heading !== this.camera.yaw) {
+      this.heading = this.camera.yaw;
+      this.needle.style.transform = `rotate(${-this.heading}rad)`;
     }
   }
 }

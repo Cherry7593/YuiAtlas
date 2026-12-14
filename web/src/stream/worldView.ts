@@ -39,7 +39,7 @@ export class WorldView {
     this.prefetch = null;
   }
 
-  update(now: number, width: number, height: number, dimension: string): OverviewLayer | undefined {
+  update(now: number, width: number, height: number, dimension: string, resourcesReady = true): OverviewLayer | undefined {
     const { camera, client, stream, overview } = this;
     const ov = client.sharded && overview.active ? overview : undefined;
     // Unknown while opening; a legacy world or a 404 restores the 6000-block ceiling.
@@ -50,11 +50,14 @@ export class WorldView {
       stream.setOptions(mode ? overviewOptions : { macroMaxRadius: MACRO_MAX_RADIUS, maxMacroLod: undefined });
     }
     this.alpha = ov ? terrainAlpha(this.height()) : 1;
-    stream.setPaused(this.alpha === 0);
-    if (this.alpha === 0 && this.prefetch) this.cancelPrefetch();
-    if (this.alpha > 0) stream.update(camera, now);
+    stream.uploads.beginFrame(now);
     ov?.updateCamera(camera, width, height, OVERVIEW_PLANE_Y[dimension] ?? 64, now);
     if (this.prefetch && firstViewMoved(this.prefetch, camera)) this.cancelPrefetch();
+    stream.setPaused(this.alpha === 0);
+    if (this.alpha === 0 && this.prefetch) this.cancelPrefetch();
+    // An empty mesh queue is not a settled view while the first atlas is still loading.
+    if (!resourcesReady) return ov;
+    if (this.alpha > 0) stream.update(camera, now);
 
     // An empty view settles too: a queued publication may add its very first shard.
     if (this.firstView && client.state === 'ready') {

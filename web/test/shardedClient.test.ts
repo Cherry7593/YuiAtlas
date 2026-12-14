@@ -395,7 +395,7 @@ describe('sharded VmapClient', () => {
     expect(client.superChunkCount).toBe(4);
   });
 
-  it('retries a failed shard load after a backoff measured on the planner clock', async () => {
+  it.each(['moving', 'still'])('retries a failed shard load after backoff while %s', async motion => {
     const { server, client, coordsCalls } = setup({ retries: 0 });
     await client.open();
     let fail = true;
@@ -407,9 +407,10 @@ describe('sharded VmapClient', () => {
     client.planShards([A_VIEW], 0);
     await until(() => coordsCalls().length === 1);
     await flush();
-    client.planShards([A_VIEW], 999);
+    const tick = (now: number) => motion === 'still' ? client.tickShards(now) : client.planShards([A_VIEW], now);
+    tick(999);
     expect(coordsCalls()).toHaveLength(1);
-    client.planShards([A_VIEW], 1000);
+    tick(1000);
     await until(() => client.superChunks().length === 2);
     expect(coordsCalls()).toHaveLength(2);
     expect(client.state).toBe('ready');

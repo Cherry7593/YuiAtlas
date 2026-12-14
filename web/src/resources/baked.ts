@@ -21,22 +21,12 @@ export function compileResources(json: BakedJson | null, colormaps: Colormaps = 
   layerIds.forEach((id, i) => layerOf.set(id, i));
   const table = QuadTable.empty(Math.max(64, json?.quads.length ?? 0));
   if (json) {
+    // Reuse the integer row, and read both position and UV directly from the baked row.
+    const ints = new Int32Array(10);
     for (const q of json.quads) {
-      const pos = q.slice(0, 12) as number[];
-      const uv = q.slice(12, 20) as number[];
-      const tex = String(q[20]);
-      table.add(pos, uv, [
-        layerOf.get(tex) ?? WHITE_LAYER,
-        Number(q[21]),
-        Number(q[22]),
-        Number(q[23]),
-        Number(q[24]),
-        Number(q[25]),
-        Number(q[26]),
-        Number(q[27]),
-        Number(q[28]),
-        Number(q[29]),
-      ]);
+      ints[0] = layerOf.get(String(q[20])) ?? WHITE_LAYER;
+      for (let k = 1; k < ints.length; k++) ints[k] = Number(q[20 + k]);
+      table.add(q as number[], q as number[], ints, 12);
     }
   }
   const blockNames: string[] = [];

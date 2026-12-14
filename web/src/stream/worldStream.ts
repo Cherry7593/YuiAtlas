@@ -47,6 +47,7 @@ export class WorldStream {
   private index: CoordIndex | null = null;
   private bytes = 0;
   private lastPlan = -Infinity;
+  private readonly planned = { x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, distance: NaN, mode: '', macro: false, lx: 0, lz: 0 };
   /** Set once `/macro` turned out unavailable: the detail layer alone streams every LOD from then on. */
   private macroOff = false;
   private macroIndex: MacroIndex | null = null;
@@ -104,6 +105,8 @@ export class WorldStream {
     }
   }
 
+  get uploads() { return this.session.uploads; }
+
   private get wants() { return this.detail.wants; }
   private get macroWants() { return this.macro.wants; }
   private get finished() { return this.detail.finished; }
@@ -122,7 +125,8 @@ export class WorldStream {
 
   /**
    * Pauses streaming while only the 2D overview is drawn: running fetches are cancelled, no queued work starts (also
-   * not from a task finishing later) and no shard coordinates are requested. Resident meshes stay for the way down.
+   * not from a task finishing later) and no shard coordinates are requested. Valid meshes stay for the way
+   * down unless their shard is invalidated or evicted by the coordinate cache.
    */
   setPaused(paused: boolean): void {
     if (paused === this.session.paused || this.session.disposed) return;
@@ -234,9 +238,21 @@ export class WorldStream {
     this.planner.track(camera, now);
     // Replan before uploading: a view change drops the queued meshes it no longer wants and reorders the rest.
     if ((this.session.dirty || now - this.lastPlan >= this.interval) && this.session.ready()) {
-      this.session.dirty = false;
       this.lastPlan = now;
-      this.plan(camera, now);
+      const macro = this.macroActive;
+      const p = this.planned, pos = camera.mode === 'fly' ? camera.flyPos : camera.target;
+      const [lx, lz] = this.lookahead;
+      if (this.session.dirty || now >= this.session.replanAt || p.macro !== macro || p.mode !== camera.mode ||
+          p.x !== pos[0] || p.y !== pos[1] || p.z !== pos[2] || p.yaw !== camera.yaw || p.pitch !== camera.pitch ||
+          p.distance !== camera.distance || p.lx !== lx || p.lz !== lz) {
+        this.session.dirty = false;
+        this.session.replanAt = Infinity;
+        p.x = pos[0]; p.y = pos[1]; p.z = pos[2]; p.yaw = camera.yaw; p.pitch = camera.pitch;
+        p.distance = camera.distance; p.mode = camera.mode; p.macro = macro; p.lx = lx; p.lz = lz;
+        this.plan(camera, now);
+      } else if (this.client.sharded) this.client.tickShards?.(now);
+      // Recovery and pressure timers must keep ticking even when the camera is at rest.
+      if (this.memory.govern(now, macro, this.finished.bytes, this.macroFinished.bytes)) this.session.dirty = true;
     }
     // Macro uploads fill holes; detail only refines. Both consume the same frame budget.
     this.macro.drain();
@@ -390,7 +406,7 @@ export class WorldStream {
     let pinned = 0;
     for (const coord of wants.keys()) {
       const r = this.detail.residents.get(coord);
-      if (!r) continue;
+      if (!r || (this.planner.maxMacroLod !== undefined && r.lod > this.planner.maxMacroLod)) continue;
       r.used = now;
       pinned += r.bytes;
       this.visible.add(this.prefix + coord);
@@ -408,7 +424,6 @@ export class WorldStream {
       if (this.macro.residents.size || this.macro.inFlight || this.macroWants.size) this.clearMacro();
       this.memory.pinnedMacro = 0;
     }
-    if (this.memory.govern(now, macro, this.finished.bytes, this.macroFinished.bytes)) this.session.dirty = true;
     this.detail.pump();
     this.macro.pump();
   }

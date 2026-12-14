@@ -716,8 +716,9 @@ describe('watertight far-field flat regions', () => {
     return out;
   }
   interface Quad { dir: number; x: number[]; y: number[]; z: number[]; key: string; ao: number[]; aoLo: number; aoHi: number; u: number[]; v: number[]; tiled: boolean }
-  function quadsOf(m: MeshResult, scale: number): Quad[] {
-    const view = new DataView(m.solid.vertices), out: Quad[] = [];
+  // Stream the footprint checks; only the two-pass seam test needs to retain all quads.
+  function* quadsOf(m: MeshResult, scale: number): Generator<Quad> {
+    const view = new DataView(m.solid.vertices);
     for (let q = 0; q < m.solid.quads; q++) {
       const vs = [0, 1, 2, 3].map(k => decodeVertex(view, (q * 4 + k) * VERTEX_BYTES, m.yBase));
       const v0 = vs[0]!, y = vs.map(v => v.y), lo = Math.min(...y), hi = Math.max(...y);
@@ -748,14 +749,13 @@ describe('watertight far-field flat regions', () => {
         if (!Number.isInteger(du) || !Number.isInteger(dv)) fail('tile coordinates are not rebased by whole blocks');
         for (const v of vs) if (v.u - v.x * scale !== du || v.v - v.z * scale !== dv) fail('tile coordinates do not follow the block grid');
       }
-      out.push({
+      yield {
         dir: v0.flags & 7, x: vs.map(v => v.x * scale), y, z: vs.map(v => v.z * scale),
         key: `${v0.layer}/${v0.rgb.toString(16)}/${v0.flags}/${v0.sky}/${v0.block}/${v0.emission}/${v0.affine}`,
         ao: vs.map(v => v.ao), aoLo: vs.find(v => v.y === lo)!.ao, aoHi: vs.find(v => v.y === hi)!.ao,
         u: vs.map(v => v.u), v: vs.map(v => v.v), tiled: (v0.flags & FLAG_TILE) !== 0,
-      });
+      };
     }
-    return out;
   }
   /**
    * What a mesh shows, cell by cell: every horizontal face that covers a sample point inside each cell (through
@@ -823,7 +823,7 @@ describe('watertight far-field flat regions', () => {
     const { pal, res } = resources();
     for (const [kind, lod, span] of [['terrain', 1, 8], ['plateaus', 2, 8], ['plateaus', 4, 16], ['terrain', 3, 8]] as const) {
       const m = meshMacroLodN(lod, span, 0, 0, grids(lod, span, kind), pal, res, opts);
-      const quads = quadsOf(m, span);
+      const quads = [...quadsOf(m, span)];
       // Every vertex, bucketed by height and by the axis-aligned grid line it lies on.
       const onX = new Map<string, number[]>(), onZ = new Map<string, number[]>();
       const push = (map: Map<string, number[]>, k: string, v: number) => { const l = map.get(k); if (l) l.push(v); else map.set(k, [v]); };
@@ -831,6 +831,7 @@ describe('watertight far-field flat regions', () => {
         push(onX, `${q.y[k]}:${q.z[k]}`, q.x[k]!); // lines of constant z: positions along x
         push(onZ, `${q.y[k]}:${q.x[k]}`, q.z[k]!);
       }
+      for (const lines of [onX, onZ]) for (const line of lines.values()) line.sort((a, b) => a - b);
       let long = 0;
       for (const q of quads) {
         for (const [i, j] of [[0, 1], [1, 2], [0, 2], [2, 3], [0, 3]] as const) {
@@ -840,7 +841,15 @@ describe('watertight far-field flat regions', () => {
           const [lo, hi] = alongX ? [Math.min(q.x[i]!, q.x[j]!), Math.max(q.x[i]!, q.x[j]!)] : [Math.min(q.z[i]!, q.z[j]!), Math.max(q.z[i]!, q.z[j]!)];
           if (hi - lo > 1 << lod) long++;
           const others = (alongX ? onX.get(`${q.y[i]}:${q.z[i]}`) : onZ.get(`${q.y[i]}:${q.x[i]}`))!;
-          for (const p of others) if (p > lo && p < hi) throw new Error(`T-junction at ${p} inside [${lo}, ${hi}] (${kind} LOD${lod})`);
+          // The first point strictly past lo suffices, even when many edges share this grid line.
+          let left = 0, right = others.length;
+          while (left < right) {
+            const mid = (left + right) >>> 1;
+            if (others[mid]! <= lo) left = mid + 1;
+            else right = mid;
+          }
+          const p = others[left];
+          if (p !== undefined && p < hi) throw new Error(`T-junction at ${p} inside [${lo}, ${hi}] (${kind} LOD${lod})`);
         }
       }
       expect(long).toBeGreaterThan(0); // regions really merged: the check above saw long edges
@@ -855,7 +864,7 @@ describe('watertight far-field flat regions', () => {
     expect(meshMacroLodN(1, 8, 0, 0, grids(1, 8, 'ocean'), pal, res, { ...opts, mergeFlat: false }).solid.quads).toBe(65536 + 1024);
     expect(ocean.solid.quads).toBe(64 + 32); // one top per superchunk footprint + one skirt per border side
     expect(ocean.solid.vertices.byteLength).toBe(96 * 80);
-    const tops = quadsOf(ocean, 8).filter(q => q.dir === 1);
+    const tops = [...quadsOf(ocean, 8)].filter(q => q.dir === 1);
     for (const q of tops) {
       expect(Math.max(...q.x) - Math.min(...q.x)).toBe(64);
       expect(Math.max(...q.z) - Math.min(...q.z)).toBe(64);
@@ -865,16 +874,17 @@ describe('watertight far-field flat regions', () => {
     }
     // Terraced land merges too, and a rough tile is never worse than one quad per cell.
     for (const [kind, lod, span] of [['plateaus', 1, 8], ['plateaus', 2, 8], ['terrain', 1, 8]] as const) {
-      const merged = meshMacroLodN(lod, span, 0, 0, grids(lod, span, kind), pal, res, opts).solid.quads;
+      const merged = meshMacroLodN(lod, span, 0, 0, grids(lod, span, kind), pal, res, opts);
       const reference = meshMacroLodN(lod, span, 0, 0, grids(lod, span, kind), pal, res, { ...opts, mergeFlat: false }).solid.quads;
-      expect(merged).toBeLessThan(reference * (kind === 'plateaus' ? 0.5 : 0.95));
-      for (const q of quadsOf(meshMacroLodN(lod, span, 0, 0, grids(lod, span, kind), pal, res, opts), span)) {
-        expect(Math.max(...q.x) - Math.min(...q.x)).toBeLessThanOrEqual(64);
-        expect(Math.max(...q.z) - Math.min(...q.z)).toBeLessThanOrEqual(64);
-        // No merged surface straddles a superchunk border.
+      expect(merged.solid.quads).toBeLessThan(reference * (kind === 'plateaus' ? 0.5 : 0.95));
+      // As in quadsOf, avoid constructing hundreds of thousands of success matchers.
+      for (const q of quadsOf(merged, span)) {
         for (const axis of [q.x, q.z]) {
           const lo = Math.min(...axis), hi = Math.max(...axis);
-          if (hi > lo) expect(Math.floor(lo / 64)).toBe(Math.floor((hi - 1e-6) / 64));
+          if (!(hi - lo <= 64)) throw new Error(`oversized quad [${lo}, ${hi}] (${kind} LOD${lod})`);
+          if (hi > lo && Math.floor(lo / 64) !== Math.floor((hi - 1e-6) / 64)) {
+            throw new Error(`quad straddles a superchunk border [${lo}, ${hi}] (${kind} LOD${lod})`);
+          }
         }
       }
     }

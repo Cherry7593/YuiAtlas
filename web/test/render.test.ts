@@ -512,6 +512,26 @@ describe('bidirectional LOD crossfade and macro fog emergence', () => {
     expect(fogEmerges()[0]).toBe(1);
   });
 
+  it('releases a retiring mesh after ascending to a 2D-only view without drawing terrain', () => {
+    const { fake, r, visible, camera, tick } = setup();
+    r.put('m8:0:0', solidMesh(0, 0, 2, 8));
+    visible.add('m8:0:0');
+    r.draw(camera, noon, visible);
+    r.put('m8:0:0', solidMesh(0, 0, 1, 8));
+    const high = { ...noon, terrainAlpha: 0 };
+    fake.reset();
+    r.draw(camera, high, visible);
+    tick(MACRO_CROSSFADE_MS + 1);
+    r.draw(camera, high, visible);
+    r.draw(camera, high, visible);
+    expect(fake.count('deleteVertexArray')).toBe(1);
+    expect(fake.count('drawElements')).toBe(0);
+    expect(r.stats.chunks).toBe(0);
+    r.draw(camera, noon, visible);
+    expect(r.stats.chunks).toBe(1);
+    r.dispose();
+  });
+
   it('crossfades same-key macro LOD upgrades complementarily without fog tint and frees the retiring mesh', () => {
     const { fake, r, visible, camera, tick, fadeSteps, fogEmerges } = setup();
     r.put('m8:0:0', solidMesh(0, 0, 2, 8));

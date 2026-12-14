@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cornerSampler } from '../src/mesh/lod0Lighting';
 import { meshLod0 } from '../src/mesh/lod0';
 import { meshLodGrid } from '../src/mesh/lodn';
 import { mapPalette, meshResources } from '../src/mesh/palette';
@@ -106,6 +107,28 @@ function grid(lod: number, cells: readonly { x: number; z: number; state: number
 }
 
 describe('LOD0 mesh render tracks', () => {
+  it('samples each shared edge once and masks the diagonal behind two opaque neighbours', () => {
+    const sky: number[] = [], block: number[] = [], ao: number[] = [];
+    const visits = new Set<number>();
+    // Top face in x/z, with a bright diagonal behind opaque west and north sides.
+    const samples = [0xff, -1, 0x12, -1, 0x44, 0x00, 0x81, 0x23, 0x77];
+    const sample = cornerSampler((x, y, z, own, checkOpaque) => {
+      const k = z * 3 + x;
+      expect(visits.has(k)).toBe(false);
+      visits.add(k);
+      expect([y, own, checkOpaque]).toEqual([-512, 15, k !== 4]);
+      return samples[k]!;
+    }, sky, block, ao);
+    for (const enabled of [true, false]) {
+      visits.clear();
+      sample(1, -512, 1, Dir.UP, enabled, 15);
+      expect([...visits].sort()).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(ao).toEqual(enabled ? [0, 2, 3, 2] : [3, 3, 3, 3]);
+      expect(sky).toEqual([68, 28, 55, 79]);
+      expect(block).toEqual([68, 34, 60, 45]);
+    }
+  });
+
   it('emits no vertices for an empty section list', () => {
     const { pal, res } = resources();
     const m = meshLod0(-2, 3, [], pal, res, { skyDefault: 15 });

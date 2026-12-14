@@ -17,6 +17,7 @@
  * - Residency: GPU textures under a byte budget, least recently used first out; shown and wanted tiles stay.
  *   A tile whose shards changed keeps showing until its refreshed image arrives (at most every 20 s per tile).
  */
+import type { FrameUploads } from './streamSession';
 import { HttpError } from '../net/api';
 import { OVERVIEW_MAX_LEVEL, OVERVIEW_PX, overviewEtag, tileBlocks, type OverviewMember } from '../net/overview';
 import type { OverviewTileBody } from '../net/vmapClient';
@@ -103,7 +104,7 @@ export function planOverview(view: OverviewView, exists: (level: number, x: numb
   const top = OVERVIEW_MAX_LEVEL, size = tileBlocks(top);
   const heap: OverviewTile[] = [];
   const push = (level: number, x: number, z: number) => {
-    if (!exists(level, x, z) || !inView(level, x, z)) return;
+    if (!inView(level, x, z) || !exists(level, x, z)) return;
     heap.push({ key: tileKey(level, x, z), level, x, z, priority: distance(level, x, z) });
   };
   for (let x = Math.floor((eye[0] - reach) / size); x <= Math.floor((eye[0] + reach) / size); x++) {
@@ -133,6 +134,7 @@ export function planOverview(view: OverviewView, exists: (level: number, x: numb
 export interface OverviewSource {
   overviewSupported: boolean | null;
   readonly shardVersion: string | null;
+  hasOverview?(level: number, x: number, z: number): boolean;
   overviewMembers(level: number, x: number, z: number): OverviewMember[] | null;
   fetchOverview(level: number, x: number, z: number, etag: string, signal?: AbortSignal): Promise<OverviewTileBody | undefined>;
 }
@@ -143,10 +145,20 @@ export interface OverviewTarget {
   removeOverview(key: string): void;
 }
 
-interface Resident { etag: string; bytes: number; used: number; loadedAt: number; empty: boolean }
-interface Task { abort: AbortController }
+interface Resident { tile: OverviewTile; etag: string; bytes: number; used: number; loadedAt: number; empty: boolean }
+interface Task {
+  abort: AbortController;
+  ready?: { image: TexImageSource; served: string };
+}
+
+function sameView(a: OverviewView, b: OverviewView): boolean {
+  return a.width === b.width && a.height === b.height && a.fov === b.fov && a.planeY === b.planeY && a.reach === b.reach &&
+    a.eye[0] === b.eye[0] && a.eye[1] === b.eye[1] && a.eye[2] === b.eye[2] &&
+    a.forward[0] === b.forward[0] && a.forward[1] === b.forward[1] && a.forward[2] === b.forward[2];
+}
 
 interface OverviewLayerOptions {
+  uploads?: FrameUploads;
   budgetBytes?: number;
   maxTiles?: number;
   concurrency?: number;
@@ -174,9 +186,14 @@ export class OverviewLayer {
   private disposed = false;
   private now = 0;
   private lastPlan = -Infinity;
+  private lastView?: OverviewView;
+  private lastVersion: string | null = null;
+  private nextLoad = Infinity;
+  private readonly uploads?: FrameUploads;
 
   constructor(private readonly source: OverviewSource, private readonly target: OverviewTarget, private resourcesHash: string,
     options: OverviewLayerOptions = {}) {
+    this.uploads = options.uploads;
     this.budget = options.budgetBytes ?? OVERVIEW_BUDGET_BYTES;
     this.maxTiles = options.maxTiles ?? OVERVIEW_MAX_TILES;
     this.concurrency = options.concurrency ?? OVERVIEW_CONCURRENCY;
@@ -211,42 +228,80 @@ export class OverviewLayer {
     if (hash === this.resourcesHash) return;
     this.resourcesHash = hash;
     this.etags.clear();
+    for (const [key, task] of this.tasks) this.cancel(key, task);
+    this.lastView = undefined;
     this.lastPlan = -Infinity;
   }
 
-  /** Skip both the view snapshot and planner allocations between planning deadlines. */
+  /** Fetch slots and staged images advance on the next frame, independently of the quadtree cooldown. */
   updateCamera(camera: Camera, width: number, height: number, planeY: number, now: number): void {
-    this.now = now;
     if (now - this.lastPlan >= OVERVIEW_PLAN_MS) this.update(viewOfCamera(camera, width, height, planeY), now);
+    else if (this.active) this.pump(now);
   }
 
-  /** Replans for `view` (at most every `OVERVIEW_PLAN_MS`) and starts the most urgent loads. */
   update(view: OverviewView, now: number): void {
+    if (!this.active) return;
+    if (now - this.lastPlan >= OVERVIEW_PLAN_MS) {
+      this.lastPlan = now;
+      const version = this.source.shardVersion;
+      if (this.lastVersion !== version || !this.lastView || !sameView(this.lastView, view)) {
+        // Metadata (including negative probes and 204s) must not grow with the entire flight path.
+        if ((this.exists?.known.size ?? 0) > 4096) this.exists = null;
+        if (this.etags.size > 1024) this.etags.clear();
+        if (this.failures.size > 256) {
+          for (const [key, failure] of this.failures) if (failure.until <= now) this.failures.delete(key);
+        }
+        this.lastView = view;
+        this.lastVersion = version;
+        const wanted = this.wanted = planOverview(view, (l, x, z) => this.tileExists(l, x, z), this.maxTiles);
+        // A hot shard can change faster than a download. Keep wanted images in flight and refresh
+        // using the served ETag; only leaving the view or replacing the pack invalidates the task.
+        for (const [key, task] of this.tasks) if (!wanted.some(t => t.key === key)) this.cancel(key, task);
+        this.show(wanted, now);
+        this.evict();
+        this.nextLoad = now;
+      }
+    }
+    this.pump(now);
+  }
+
+  private pump(now: number): void {
     this.now = now;
-    if (!this.active || now - this.lastPlan < OVERVIEW_PLAN_MS) return;
-    this.lastPlan = now;
-    const wanted = planOverview(view, (l, x, z) => this.tileExists(l, x, z), this.maxTiles);
-    this.wanted = wanted;
-    const keep = new Set(wanted.map(t => t.key));
-    for (const [k, t] of this.tasks) if (!keep.has(k)) { t.abort.abort(); this.tasks.delete(k); }
-    for (const t of wanted) {
-      if (this.tasks.size >= this.concurrency) break;
-      if (this.tasks.has(t.key) || (this.failures.get(t.key)?.until ?? 0) > now) continue;
+    // Wait for a fresh wanted set before refilling slots after a manifest update.
+    if (now < this.nextLoad || this.source.shardVersion !== this.lastVersion) return;
+    this.nextLoad = Infinity;
+    for (const t of this.wanted) {
+      const task = this.tasks.get(t.key);
+      if (task) {
+        if (task.ready) this.upload(t, task);
+        continue;
+      }
+      if (this.tasks.size >= this.concurrency) continue;
+      const retry = this.failures.get(t.key)?.until ?? 0;
+      if (retry > now) { this.nextLoad = Math.min(this.nextLoad, retry); continue; }
       const etag = this.etagOf(t);
       if (etag === null) continue;
       const r = this.residents.get(t.key);
-      if (r && (r.etag === etag || now - r.loadedAt < OVERVIEW_REFRESH_MS)) continue;
+      if (r?.etag === etag) continue;
+      if (r && now - r.loadedAt < OVERVIEW_REFRESH_MS) {
+        this.nextLoad = Math.min(this.nextLoad, r.loadedAt + OVERVIEW_REFRESH_MS);
+        continue;
+      }
       void this.load(t, etag);
     }
-    this.show(wanted, now);
-    this.evict();
+  }
+
+  private cancel(key: string, task: Task): void {
+    this.tasks.delete(key);
+    task.abort.abort();
+    const image = task.ready?.image;
+    if (image && 'close' in image) image.close();
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const t of this.tasks.values()) t.abort.abort();
-    this.tasks.clear();
+    for (const [key, task] of this.tasks) this.cancel(key, task);
     for (const [k, r] of this.residents) if (!r.empty) this.target.removeOverview(k);
     this.residents.clear();
     this.etags.clear();
@@ -263,7 +318,7 @@ export class OverviewLayer {
     if (this.exists?.version !== version) this.exists = { version, known: new Map() };
     const key = tileKey(level, x, z), known = this.exists.known;
     let has = known.get(key);
-    if (has === undefined) known.set(key, has = (this.source.overviewMembers(level, x, z)?.length ?? 0) > 0);
+    if (has === undefined) known.set(key, has = this.source.hasOverview?.(level, x, z) ?? (this.source.overviewMembers(level, x, z)?.length ?? 0) > 0);
     return has;
   }
 
@@ -285,37 +340,66 @@ export class OverviewLayer {
     try {
       const res = await this.source.fetchOverview(t.level, t.x, t.z, etag, task.abort.signal);
       if (this.tasks.get(t.key) !== task || this.disposed) return;
-      if (res === undefined) return; // 404: the layer turns inactive
-      // Recorded under the version the server actually served: a newer one than the URL named is refetched once the
-      // local shard table catches up, never mistaken for the requested version.
+      if (res === undefined) {
+        // A 404 permanently disables this client route: no further updates will drain staged images.
+        if (this.source.overviewSupported === false) this.dispose();
+        return;
+      }
+      if (!this.active) return;
+      // The server may already have a newer version than the one named by the request.
       const served = res.etag;
-      const size = tileBlocks(t.level);
       if (res.body === null) {
-        this.install(t.key, { etag: served, bytes: 0, used: this.now, loadedAt: this.now, empty: true });
+        // A superseded negative response must not hide coverage for another refresh window.
+        const current = this.etagOf(t);
+        if (current !== etag && current !== served) return;
+        this.install({ tile: t, etag: served, bytes: 0, used: this.now, loadedAt: this.now, empty: true });
         return;
       }
       const image = await this.decode(res.body);
-      try {
-        if (this.tasks.get(t.key) !== task || this.disposed) return;
-        this.target.putOverview(t.key, image, t.x * size, t.z * size, size);
-      } finally {
+      if (task.abort.signal.aborted || !this.active) {
         if ('close' in image) image.close();
+        return;
       }
-      this.install(t.key, { etag: served, bytes: OVERVIEW_TILE_BYTES, used: this.now, loadedAt: this.now, empty: false });
+      task.ready = { image, served };
+      this.upload(t, task);
     } catch (e) {
-      if (task.abort.signal.aborted || this.disposed) return;
-      const prev = this.failures.get(t.key);
-      const count = (prev?.count ?? 0) + 1;
-      // 503: the server is still generating (honour its Retry-After); anything else backs off exponentially (≤ 1 min).
-      const retryAfter = e instanceof HttpError && 'retryAfterMs' in e && typeof e.retryAfterMs === 'number' ? e.retryAfterMs : 1000;
-      const wait = e instanceof HttpError && e.status === 503 ? Math.max(retryAfter, 1000 * Math.min(4, count)) : Math.min(60_000, 2000 * 2 ** (count - 1));
-      this.failures.set(t.key, { count, until: this.now + wait });
+      if (!task.abort.signal.aborted) this.failed(t.key, e);
     } finally {
-      if (this.tasks.get(t.key) === task) this.tasks.delete(t.key);
+      if (!task.ready && this.tasks.get(t.key) === task) this.tasks.delete(t.key);
+      this.nextLoad = this.now;
     }
   }
 
-  private install(key: string, r: Resident): void {
+  /** Staged bitmaps occupy their fetch slots, so a slow GPU never creates an unbounded decode queue. */
+  private upload(t: OverviewTile, task: Task): void {
+    if (this.uploads && !this.uploads.canUpload()) { this.nextLoad = this.now; return; }
+    const { image, served } = task.ready!;
+    const size = tileBlocks(t.level);
+    const put = () => {
+      this.target.putOverview(t.key, image, t.x * size, t.z * size, size);
+      this.install({ tile: t, etag: served, bytes: OVERVIEW_TILE_BYTES, used: this.now, loadedAt: this.now, empty: false });
+    };
+    try {
+      if (this.uploads) this.uploads.timedUpload(put); else put();
+    } catch (e) {
+      this.failed(t.key, e);
+    } finally {
+      if ('close' in image) image.close();
+      this.tasks.delete(t.key);
+      this.nextLoad = this.now;
+    }
+  }
+
+  private failed(key: string, e: unknown): void {
+    const count = (this.failures.get(key)?.count ?? 0) + 1;
+    // 503: the server is still generating (honour Retry-After); other failures back off up to a minute.
+    const retryAfter = e instanceof HttpError && 'retryAfterMs' in e && typeof e.retryAfterMs === 'number' ? e.retryAfterMs : 1000;
+    const wait = e instanceof HttpError && e.status === 503 ? Math.max(retryAfter, 1000 * Math.min(4, count)) : Math.min(60_000, 2000 * 2 ** (count - 1));
+    this.failures.set(key, { count, until: this.now + wait });
+  }
+
+  private install(r: Resident): void {
+    const key = r.tile.key;
     const prev = this.residents.get(key);
     if (prev) this.bytes -= prev.bytes;
     if (prev && !prev.empty && r.empty) this.target.removeOverview(key);
@@ -349,8 +433,9 @@ export class OverviewLayer {
       if (!covered) loading.push(t);
     }
     if (loading.length) {
-      for (const k of this.residents.keys()) {
-        const [l, x, z] = k.split('/').map(Number) as [number, number, number];
+      for (const r of this.residents.values()) {
+        if (r.empty) continue;
+        const { key: k, level: l, x, z } = r.tile;
         for (const t of loading) {
           if (l >= t.level) continue;
           const f = 2 ** (t.level - l);
@@ -358,7 +443,7 @@ export class OverviewLayer {
         }
       }
     }
-    const next = [...out].sort((a, b) => Number(b.split('/')[0]) - Number(a.split('/')[0]) || (a < b ? -1 : a > b ? 1 : 0));
+    const next = [...out].sort((a, b) => b.charCodeAt(0) - a.charCodeAt(0) || (a < b ? -1 : a > b ? 1 : 0));
     // Coarse first: dropping the finest extras keeps every wanted tile covered (by its ancestor) at bounded draws.
     if (next.length > 2 * this.maxTiles) next.length = 2 * this.maxTiles;
     if (next.length !== this.shown.length || next.some((k, i) => k !== this.shown[i])) {
@@ -369,8 +454,12 @@ export class OverviewLayer {
 
   /** Least recently used textures beyond the budget; shown and wanted tiles always stay. */
   private evict(): void {
-    if (this.bytes <= this.budget) return;
+    if (this.bytes <= this.budget && this.residents.size <= 256) return;
     const keep = new Set([...this.shown, ...this.wanted.map(t => t.key)]);
+    if (this.residents.size > 256) {
+      for (const [key, r] of this.residents) if (r.empty && !keep.has(key)) this.residents.delete(key);
+    }
+    if (this.bytes <= this.budget) return;
     const idle = [...this.residents].filter(([k]) => !keep.has(k)).sort((a, b) => a[1].used - b[1].used);
     for (const [k, r] of idle) {
       if (this.bytes <= this.budget) break;
