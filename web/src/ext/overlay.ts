@@ -19,7 +19,8 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string):
   const n = document.createElement(tag); n.className = className; return n;
 }
 
-type Pin = { el: HTMLButtonElement; marker: PoiMarker };
+type Pin = { el: HTMLButtonElement; marker: PoiMarker; x: number; y: number; frame: number };
+type Project = (p: Vec3, out?: [number, number]) => [number, number] | null;
 type Toggle = { row: HTMLLabelElement; name: HTMLSpanElement; input: HTMLInputElement };
 
 export class ExtOverlay {
@@ -48,7 +49,8 @@ export class ExtOverlay {
   private readonly events = new AbortController();
   private readonly point: Vec3 = [0, 0, 0];
   private readonly visible: VectorMarker[] = [];
-  private readonly visiblePins = new Set<string>();
+  private pinFrame = 0;
+  private readonly pixel: [number, number] = [0, 0];
 
   constructor(private readonly store: LayerStore, private readonly listedChanged: () => void) {
     const map = document.getElementById('map')!;
@@ -85,9 +87,9 @@ export class ExtOverlay {
 
   get needsUpdate(): boolean { return this.store.version !== this.version || this.popupDirty; }
 
-  update(camera: Camera, clip: Clip, project: (p: Vec3) => [number, number] | null): void {
+  update(camera: Camera, clip: Clip, project: Project, w: number, h: number): void {
     if (this.store.version !== this.version) this.rebuild();
-    const w = this.layer.clientWidth, h = this.layer.clientHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.popupDirty = false;
     const eye = camera.eye(this.eye);
     const view = this.pois.length || this.vectors.length ? clipView(clip, w, h, eye) : null;
@@ -158,30 +160,34 @@ export class ExtOverlay {
     this.painted = true;
   }
 
-  private place(eye: Vec3, view: ClipView | null, project: (p: Vec3) => [number, number] | null, w: number, h: number): void {
+  private place(eye: Vec3, view: ClipView | null, project: Project, w: number, h: number): void {
     if (!this.pois.length && !this.pins.size && !this.openPoint) return;
-    const shown = this.visiblePins;
-    shown.clear();
+    const frame = ++this.pinFrame;
+    let shown = 0;
     // Thousands of POIs: range and view are checked inline (no array, no call into the renderer) and only the few
     // that may be on screen get the exact projection.
     const ex = eye[0], ey = eye[1], ez = eye[2];
     for (const { key, m } of this.pois) {
-      if (shown.size >= MAX_PINS) break;
+      if (shown >= MAX_PINS) break;
       if (!poiInRange(m, ex, ey, ez) || (view && !mayShow(view, m.x, m.y, m.z))) continue;
       this.point[0] = m.x; this.point[1] = m.y; this.point[2] = m.z;
-      const pos = project(this.point);
+      const pos = project(this.point, this.pixel);
       if (!pos || pos[0] < -64 || pos[1] < -64 || pos[0] > w + 64 || pos[1] > h + 64) continue;
       const pin = this.pins.get(key) ?? this.pin(key, m);
       const ax = m.iconUrl ? m.iconAnchorX : DOT_ANCHOR, ay = m.iconUrl ? m.iconAnchorY : DOT_ANCHOR;
-      const t = `translate(${Math.round(pos[0] - ax)}px,${Math.round(pos[1] - ay)}px)`;
-      if (pin.el.style.transform !== t) pin.el.style.transform = t;
-      shown.add(key);
+      const x = Math.round(pos[0] - ax), y = Math.round(pos[1] - ay);
+      if (pin.x !== x || pin.y !== y) {
+        pin.el.style.transform = `translate(${x}px,${y}px)`;
+        pin.x = x; pin.y = y;
+      }
+      pin.frame = frame;
+      shown++;
     }
     // Off-screen pins are dropped, so the DOM never holds more than MAX_PINS of them.
-    for (const [key, pin] of this.pins) if (!shown.has(key)) { pin.el.remove(); this.pins.delete(key); }
+    for (const [key, pin] of this.pins) if (pin.frame !== frame) { pin.el.remove(); this.pins.delete(key); }
     if (this.openPoint) {
       // The popup follows its pin: hidden while the POI is culled by distance or off screen.
-      const pos = this.openKey && shown.has(this.openKey) ? project(this.openPoint) : null;
+      const pos = this.openKey && this.pins.has(this.openKey) ? project(this.openPoint, this.pixel) : null;
       this.popup.hidden = !pos;
       if (pos) this.popup.style.transform = `translate(${Math.round(pos[0])}px,${Math.round(pos[1])}px) translate(-50%,calc(-100% - 14px))`;
     }
@@ -197,7 +203,7 @@ export class ExtOverlay {
     } else el.append(node('i', 'ext-dot'));
     el.onclick = e => { e.stopPropagation(); this.open(key, m); };
     this.pinLayer.insertBefore(el, this.popup);
-    const pin = { el, marker: m };
+    const pin = { el, marker: m, x: NaN, y: NaN, frame: 0 };
     this.pins.set(key, pin);
     return pin;
   }

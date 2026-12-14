@@ -31,6 +31,8 @@ const TAP_SLOP = 6;
 const DOUBLE_TAP_MS = 320;
 
 export class Gestures {
+  private readonly from: Vec3 = [0, 0, 0];
+  private readonly to: Vec3 = [0, 0, 0];
   private pointers = new Map<number, Point>();
   private samples: Sample[] = [];
   private twoFinger: 'pending' | 'pinch' | 'tilt' | null = null;
@@ -64,7 +66,7 @@ export class Gestures {
     if (!prev) return;
     const dx = e.x - prev.x, dy = e.y - prev.y;
     if (!dx && !dy) return;
-    if (this.pointers.size >= 2) this.multi(e.id, prev, e.x, e.y);
+    if (this.pointers.size >= 2) this.multi(prev, e.x, e.y);
     else if (prev.action === 'pan') this.drag(prev.x, prev.y, e.x, e.y, now);
     else {
       this.camera.rotate(dx, prev.action === 'rotate' && this.camera.mode === 'top' ? 0 : dy);
@@ -141,15 +143,15 @@ export class Gestures {
     c.panBy((fx * forward + rx * right) * speed, (fz * forward + rz * right) * speed);
   }
 
-  private ground(x: number, y: number): Vec3 | null {
+  private ground(x: number, y: number, out = this.from): Vec3 | null {
     const { width, height } = this.size();
-    return this.camera.groundPoint(x - width / 2, y - height / 2, height);
+    return this.camera.groundPoint(x - width / 2, y - height / 2, height, out);
   }
 
   /** Drag the ground: the world point under the previous cursor position follows the cursor. */
   private drag(x0: number, y0: number, x1: number, y1: number, now: number): void {
     const c = this.camera;
-    const a = this.ground(x0, y0), b = this.ground(x1, y1);
+    const a = this.ground(x0, y0), b = this.ground(x1, y1, this.to);
     if (a && b) {
       let dx = a[0] - b[0], dz = a[2] - b[2];
       const max = Math.max(32, c.distance * 1.5), len = Math.hypot(dx, dz);
@@ -166,8 +168,9 @@ export class Gestures {
     if (this.samples.length > 32) this.samples.shift();
   }
 
-  private multi(id: number, moving: Point, x: number, y: number): void {
-    const other = [...this.pointers.entries()].find(([k]) => k !== id)?.[1];
+  private multi(moving: Point, x: number, y: number): void {
+    let other: Point | undefined;
+    for (const p of this.pointers.values()) if (p !== moving) { other = p; break; }
     if (!other) return;
     const c = this.camera;
     if (c.mode === 'fly') {
@@ -210,6 +213,25 @@ const MODES: Record<string, ViewMode> = { Digit1: 'orbit', Digit2: 'top', Digit3
 const ZOOM_IN = new Set(['Equal', 'NumpadAdd']), ZOOM_OUT = new Set(['Minus', 'NumpadSubtract']);
 const BOOST = 3;
 
+/** The map and both overlay layers fill the same CSS box. Never measure it after a pin write or per input event. */
+export function observeViewport(canvas: HTMLCanvasElement, signal: AbortSignal) {
+  const box = { left: 0, top: 0, width: 0, height: 0 };
+  const measure = () => {
+    const rect = canvas.getBoundingClientRect();
+    box.left = rect.left; box.top = rect.top;
+    box.width = Math.round(rect.width); box.height = Math.round(rect.height);
+  };
+  measure();
+  if (typeof ResizeObserver !== 'undefined') {
+    const observer = new ResizeObserver(measure);
+    observer.observe(canvas);
+    signal.addEventListener('abort', () => observer.disconnect(), { once: true });
+  }
+  window.addEventListener('resize', measure, { signal });
+  window.addEventListener('scroll', measure, { signal, passive: true });
+  return box;
+}
+
 /** DOM bindings for `Gestures`. All pointer distances and viewport dimensions are in CSS pixels. */
 export class MapInput {
   readonly gestures: Gestures;
@@ -218,14 +240,12 @@ export class MapInput {
   private boost = false;
   private clickOrigin: [number, number] | null = null;
 
-  constructor(canvas: HTMLCanvasElement, camera: Camera, setMode: (mode: ViewMode) => void, signal: AbortSignal) {
+  constructor(canvas: HTMLCanvasElement, camera: Camera, setMode: (mode: ViewMode) => void, signal: AbortSignal,
+    viewport: ReturnType<typeof observeViewport>) {
     const events = { signal };
-    const g = this.gestures = new Gestures(camera, () => ({ width: canvas.clientWidth, height: canvas.clientHeight }));
-    const local = (e: { clientX: number; clientY: number }) => {
-      const r = canvas.getBoundingClientRect();
-      return { x: e.clientX - r.left, y: e.clientY - r.top };
-    };
-    const sample = (e: PointerEvent) => ({ id: e.pointerId, ...local(e), button: e.button, type: e.pointerType, shift: e.shiftKey, ctrl: e.ctrlKey });
+    const g = this.gestures = new Gestures(camera, () => viewport);
+    const sample = (e: PointerEvent) => ({ id: e.pointerId, x: e.clientX - viewport.left, y: e.clientY - viewport.top,
+      button: e.button, type: e.pointerType, shift: e.shiftKey, ctrl: e.ctrlKey });
     canvas.addEventListener('contextmenu', e => e.preventDefault(), events);
     canvas.addEventListener('pointerdown', e => {
       if (e.button > 2 || document.pointerLockElement === canvas) return;
@@ -236,7 +256,7 @@ export class MapInput {
       this.clickOrigin = e.pointerType === 'mouse' && e.button === 0 && camera.mode === 'fly' ? [e.clientX, e.clientY] : null;
     }, events);
     canvas.addEventListener('pointermove', e => {
-      if (document.pointerLockElement === canvas) return;
+      if (!g.active || document.pointerLockElement === canvas) return;
       if (this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) >= 4) this.clickOrigin = null;
       g.move(sample(e));
     }, events);
@@ -255,8 +275,7 @@ export class MapInput {
     canvas.addEventListener('dblclick', e => {
       if (e.button !== 0 || camera.mode === 'fly') return;
       e.preventDefault();
-      const p = local(e);
-      g.doubleClick(p.x, p.y);
+      g.doubleClick(e.clientX - viewport.left, e.clientY - viewport.top);
     }, events);
     document.addEventListener('mousemove', e => {
       if (document.pointerLockElement === canvas && camera.mode === 'fly') camera.rotate(e.movementX, e.movementY);
@@ -264,9 +283,8 @@ export class MapInput {
     document.addEventListener('pointerlockchange', () => this.reset(), events);
     canvas.addEventListener('wheel', e => {
       e.preventDefault();
-      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
-      const p = local(e);
-      g.wheel(e.deltaY * unit, p.x, p.y);
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? viewport.height : 1;
+      g.wheel(e.deltaY * unit, e.clientX - viewport.left, e.clientY - viewport.top);
     }, { passive: false, signal });
 
     document.addEventListener('keydown', e => {

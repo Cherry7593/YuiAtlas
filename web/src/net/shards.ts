@@ -107,6 +107,16 @@ export class ShardTable {
   forSuperChunk(scX: number, scZ: number): ShardState | undefined { return this.at(shardOf(scX), shardOf(scZ)); }
   values(): Iterable<ShardState> { return this.map.values(); }
 
+  /** Presence probes during quadtree descent do not need a sorted member list or any member copies. */
+  intersects(sx: number, sz: number, n: number): boolean {
+    if (n * n > this.map.size) {
+      for (const s of this.map.values()) if (s.x >= sx && s.x < sx + n && s.z >= sz && s.z < sz + n) return true;
+    } else {
+      for (let x = sx; x < sx + n; x++) for (let z = sz; z < sz + n; z++) if (this.at(x, z)) return true;
+    }
+    return false;
+  }
+
   /** WS carries a delta; only a complete manifest also removes unlisted entries. */
   update(list: readonly ShardMeta[], full = false, keep?: Set<string>): { changed: ShardState[]; removed: ShardState[] } {
     const changed: ShardState[] = [], removed: ShardState[] = [];

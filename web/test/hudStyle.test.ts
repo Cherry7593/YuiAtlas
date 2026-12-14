@@ -137,6 +137,11 @@ describe('hud.css guard rails', () => {
 
   it('never transitions transform on map-projected extension POI pins (prevents drag lag/wobble)', () => {
     expect(block('.ext-layer .ext-poi')).toContain('transition: none;');
+    // Later hover, active and media-query rules must not reinstate a movement transition.
+    for (const [, declarations] of css.matchAll(/[^{}]*\.ext-poi[^{}]*\{([^{}]*)\}/g)) {
+      expect(declarations).not.toMatch(/transition(?:-property)?\s*:\s*(?!none\s*;|0s\s*;)[^;]*(?:all|transform|translate)/);
+      expect(declarations).not.toMatch(/transition-duration\s*:\s*[1-9]/);
+    }
     expect(css).not.toMatch(/:where\([^)]*\.ext-layer[^)]*\)\s*:where\([^)]*button[^)]*\)[^{]*\{[^}]*transition:[^}]*transform/);
   });
 

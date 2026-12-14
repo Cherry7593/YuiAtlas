@@ -250,7 +250,12 @@ export function emptyMesh(scX: number, scZ: number, lod: number): MeshResult {
 }
 
 export function transferables(m: MeshResult): ArrayBuffer[] {
-  return [m.solid.vertices, m.cutout.vertices, m.translucent.vertices].filter((b) => b.byteLength > 0);
+  const buffers: ArrayBuffer[] = [];
+  if (m.solid.vertices.byteLength) buffers.push(m.solid.vertices);
+  if (m.cutout.vertices.byteLength) buffers.push(m.cutout.vertices);
+  if (m.translucent.vertices.byteLength) buffers.push(m.translucent.vertices);
+  // Keep the tiny height summary (at most 16² shorts) in the structured clone.
+  return buffers;
 }
 
 /** Vanilla-like light curve (0..15 → 0..1 brightness), used for HUD previews and tests. */

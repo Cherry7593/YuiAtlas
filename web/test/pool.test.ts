@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { snapshot } from './vmapFixture';
-import { emptyMesh } from '../src/mesh/vertex';
+import { emptyMesh, transferables } from '../src/mesh/vertex';
 import { CancelledError } from '../src/net/vmapClient';
 import { compileResources } from '../src/resources/baked';
 import { MAX_INFLIGHT_PER_WORKER, MeshJobError, MeshWorkerPool, defaultWorkerCount, type MacroJob, type MeshJob } from '../src/worker/pool';
@@ -149,6 +149,29 @@ describe('defaultWorkerCount', () => {
 });
 
 describe('MeshWorkerPool priority queue', () => {
+  it('applies new camera priorities before dispatch without copying the input or mesh output', async () => {
+    const pool = makePool(), w = FakeWorker.instances[0]!, done = new Set<number>();
+    const post = vi.spyOn(w, 'postMessage');
+    const moved = new AbortController(), next = tagged(3);
+    const jobs = [pool.mesh(tagged(0)), pool.mesh(tagged(1)), pool.mesh(tagged(2), { priority: 1 }),
+      pool.mesh(next, { priority: 100, signal: moved.signal })];
+    pool.setPriority(moved.signal, 0);
+    answer(w, done);
+    expect(jobsOf(w).at(-1)?.scX).toBe(3);
+    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ scX: 3 }), [next.compressed]);
+    for (let i = 0; i < 3; i++) answer(w, done);
+    await Promise.all(jobs);
+    pool.dispose();
+
+    const result = emptyMesh(0, 0, 1);
+    result.solid.vertices = new ArrayBuffer(128);
+    result.scMaxY = new Int16Array([300]);
+    const received = structuredClone(result, { transfer: transferables(result) });
+    expect(result.solid.vertices.byteLength).toBe(0);
+    expect(result.scMaxY[0]).toBe(300);
+    expect(received.scMaxY?.[0]).toBe(300);
+  });
+
   it('posts at most MAX_INFLIGHT_PER_WORKER jobs per worker and keeps the rest on the main thread', () => {
     const pool = makePool(2);
     const [a, b] = FakeWorker.instances as [FakeWorker, FakeWorker];

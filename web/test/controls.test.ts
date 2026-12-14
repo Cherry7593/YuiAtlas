@@ -1,10 +1,39 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AUTO_TOP_END, AUTO_TOP_START, autoPitch, Camera, LEGACY_MAX_DISTANCE, MAX_DISTANCE, START_DISTANCE, START_PITCH, TOP_PITCH } from '../src/render/camera';
 import { depthRange } from '../src/render/renderer';
-import { Gestures } from '../src/ui/input';
+import { Gestures, MapInput, observeViewport } from '../src/ui/input';
 
 const W = 1000, H = 800;
 const DEG = Math.PI / 180;
+
+it('uses one CSS box for hover, drag and wheel until resize, and disconnects on abort', () => {
+  const win = new EventTarget(), abort = new AbortController();
+  const measure = vi.fn(() => ({ left: 12, top: 10, width: W, height: H }));
+  const canvas = Object.assign(new EventTarget(), { getBoundingClientRect: measure, focus() {}, setPointerCapture() {} });
+  const fire = (type: string, clientX: number) => canvas.dispatchEvent(Object.assign(new Event(type), {
+    pointerId: 1, pointerType: 'mouse', button: 0, clientX, clientY: H / 2 + 10, deltaY: -10, deltaMode: 2,
+  }));
+  try {
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { querySelectorAll: () => [] }));
+    const map = canvas as unknown as HTMLCanvasElement;
+    const box = observeViewport(map, abort.signal), camera = new Camera();
+    new MapInput(map, camera, () => {}, abort.signal, box);
+    fire('pointermove', 0);
+    fire('pointerdown', W / 2 + 12);
+    for (let i = 0; i < 100; i++) fire('pointermove', W / 2 + 12 + i);
+    fire('wheel', W / 2 + 12);
+    expect(camera.target[0]).not.toBe(0);
+    expect(camera.goal.distance).toBeLessThan(START_DISTANCE);
+    expect(measure).toHaveBeenCalledTimes(1);
+    measure.mockReturnValue({ left: 0, top: 0, width: 420, height: 700 });
+    win.dispatchEvent(new Event('resize'));
+    expect(box.width).toBe(420);
+    abort.abort();
+    win.dispatchEvent(new Event('resize'));
+    expect(measure).toHaveBeenCalledTimes(2);
+  } finally { abort.abort(); vi.unstubAllGlobals(); }
+});
 
 function rig(x = 0, z = 0, distance = 200) {
   const camera = new Camera();

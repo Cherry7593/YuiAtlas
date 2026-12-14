@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { emptyMesh, type MeshResult } from '../src/mesh/vertex';
 import { CancelledError, type ClientState, type FrameData, type SnapshotChange, type VmapClient } from '../src/net/vmapClient';
 import { Camera } from '../src/render/camera';
@@ -275,6 +275,39 @@ describe('WorldStream lifecycle', () => {
 });
 
 describe('WorldStream scheduling', () => {
+  it('leaves a stationary queue alone, but reprioritizes after a turn without duplicate requests', () => {
+    const { client, stream } = setup(grid(2), {}, true);
+    const priorities = vi.spyOn(client, 'setPriority'), request = vi.spyOn(client, 'request');
+    const cam = topCamera(32, 32);
+    for (let t = 0; t < 1000; t += 10) stream.update(cam, t);
+    expect(priorities).not.toHaveBeenCalled();
+    cam.yaw += 0.4;
+    stream.update(cam, 1100);
+    expect(priorities).toHaveBeenCalledTimes(MAX_TASKS);
+    expect(request).toHaveBeenCalledTimes(MAX_TASKS);
+  });
+
+  it('also enforces the overview clarity cap on the no-macro route', () => {
+    const { client, stream } = setup([[0, 0]], { maxMacroLod: 1 }, true);
+    stream.update(topCamera(32, 32, 500), 0);
+    expect(client.requested()).toEqual([]);
+    stream.setOptions({ maxMacroLod: undefined });
+    stream.update(topCamera(32, 32, 500), 1);
+    expect(client.requested()).toEqual(['2:0:0']);
+  });
+
+  it('drains near results ahead of older distant completions even between plans', async () => {
+    const { client, pool, renderer, stream } = setup([[0, 0], [1, 0], [2, 0]], { uploadsPerFrame: 1 }, true);
+    const cam = topCamera(32, 32);
+    stream.update(cam, 0);
+    for (const x of [1, 2, 0]) client.resolve(0, x, 0);
+    await flush();
+    for (const x of [1, 2, 0]) pool.finish(x, 0);
+    await flush();
+    stream.update(cam, 8);
+    expect(renderer.puts()).toEqual(['1:0@0', '0:0@0']);
+  });
+
   it('replans at most every PLAN_INTERVAL_MS and cancels tasks that leave the candidates', () => {
     const { client, stream } = setup(grid(3), {}, true);
     const cam = topCamera(32, 32);

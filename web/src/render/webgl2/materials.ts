@@ -216,7 +216,11 @@ export function animator(gl: WebGL2RenderingContext, pages: readonly Page[], ani
   };
 }
 
-const base64Bytes = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+function base64Bytes(s: string) {
+  const raw = atob(s), bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
 const int = (v: unknown, min = 0): v is number => Number.isInteger(v) && (v as number) >= min;
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -277,12 +281,12 @@ export async function decodePngRedChannel(bytes: Uint8Array): Promise<Uint8Array
     const rowOff = y * (stride + 1);
     const f = raw[rowOff]!;
     if (f > 4) return null;
-    for (let i = 0; i < stride; i++) {
+    if (f === 0) curr.set(raw.subarray(rowOff + 1, rowOff + 1 + stride));
+    else for (let i = 0; i < stride; i++) {
       const x = raw[rowOff + 1 + i]!;
       const a = i >= bpp ? curr[i - bpp]! : 0;
       const b = prev[i]!;
-      if (f === 0) curr[i] = x;
-      else if (f === 1) curr[i] = (x + a) & 255;
+      if (f === 1) curr[i] = (x + a) & 255;
       else if (f === 2) curr[i] = (x + b) & 255;
       else if (f === 3) curr[i] = (x + ((a + b) >> 1)) & 255;
       else {
@@ -299,17 +303,33 @@ export async function decodePngRedChannel(bytes: Uint8Array): Promise<Uint8Array
   return out;
 }
 
+/** A task boundary without nested timer clamping. Release both ports before resuming or aborting. */
+function yieldAtlasBatch(): Promise<void> {
+  return new Promise(resolve => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
 /**
  * Index pages are all fetched + decoded in parallel (raw pixels), then read back one at a time with a single
  * full-page getImageData each. Legacy base64 sheets are decoded one by one exactly as before.
  */
-export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJson, m: Materials, active: () => boolean,
-  signal?: AbortSignal): Promise<void> {
+export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJson, existing: Materials | null, active: () => boolean,
+  signal?: AbortSignal): Promise<Materials> {
   const atlasGroups = new Map<number, string[]>();
   const pngGroups = new Map<number, string[]>();
-  const layers = new Map(m.resources.layerIds.map((id, i) => [id, i] as const));
+  let m: Materials;
+  let owned: Materials | undefined;
+  const layers = new Map<string, number>();
   for (const [id, tex] of Object.entries(json.textures)) {
-    const [groups, key] = tex.atlas ? [atlasGroups, tex.atlas[0]] : [pngGroups, tex.png ?? -1];
+    const groups = tex.atlas ? atlasGroups : pngGroups;
+    const key = tex.atlas ? tex.atlas[0] : tex.png ?? -1;
     const group = groups.get(key);
     if (group) group.push(id); else groups.set(key, [id]);
   }
@@ -361,13 +381,6 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
   };
 
   check();
-  let rgb = new Uint8Array(0), alpha = rgb;
-  if (atlasGroups.size) {
-    if (!json.palette) throw new Error('材质调色板缺失');
-    rgb = base64Bytes(json.palette.rgb);
-    alpha = base64Bytes(json.palette.a);
-    if (rgb.length !== alpha.length * 3) throw new Error('材质调色板长度不一致');
-  }
   const abort = new AbortController();
   // The owner's signal (page session) stops the page downloads at once, not only at the next `check()`.
   const cancel = () => abort.abort();
@@ -388,6 +401,24 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
   pages.forEach(p => p.catch(() => {})); // awaited in order below; avoid unhandled rejections meanwhile
   let next = 0;
   try {
+    // The HTTP requests above overlap model compilation and GPU storage allocation.
+    m = existing ?? (owned = allocateMaterials(gl, json));
+    m.resources.layerIds.forEach((id, i) => layers.set(id, i));
+    let palette = new Uint32Array(0);
+    if (atlasGroups.size) {
+      if (!json.palette) throw new Error('材质调色板缺失');
+      const rgb = base64Bytes(json.palette.rgb), alpha = base64Bytes(json.palette.a);
+      if (rgb.length !== alpha.length * 3) throw new Error('材质调色板长度不一致');
+      // Both packed views use native byte order; the output stays straight RGBA on any platform.
+      palette = new Uint32Array(alpha.length);
+      const rgba = new Uint8Array(palette.buffer);
+      for (let i = 0; i < alpha.length; i++) {
+        rgba[i * 4] = rgb[i * 3]!;
+        rgba[i * 4 + 1] = rgb[i * 3 + 1]!;
+        rgba[i * 4 + 2] = rgb[i * 3 + 2]!;
+        rgba[i * 4 + 3] = alpha[i]!;
+      }
+    }
     for (const [png, ids] of pngGroups) {
       check();
       const b64 = json.pngs[png];
@@ -412,13 +443,20 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
         red = new Uint8Array(data.length >> 2); // the index stream is the red channel, row-major
         for (let i = 0; i < red.length; i++) red[i] = data[i << 2]!;
       }
+      let deadline = performance.now() + 5, placed = 0;
       for (const id of ids) {
+        // Large packs can contain thousands of slices. Yield between batches, not within a texture.
+        if (++placed % 64 === 0 && !document.hidden && performance.now() >= deadline) {
+          await yieldAtlasBatch();
+          check();
+          deadline = performance.now() + 5;
+        }
         const t = json.textures[id]!;
         const [, start, count] = t.atlas!;
         const [offset, colors] = t.pal ?? [0, 0];
         const n = t.w * t.h;
         if (!int(t.w, 1) || !int(t.h, 1) || !int(start) || !int(count, 1) || !int(offset) || !int(colors, t.pal ? 1 : 0) || colors > 65536 ||
-          start + (!t.pal ? 4 : colors > 256 ? 2 : 1) * count * n > red.length || offset + colors > alpha.length) throw new Error(`纹理索引数据无效：${id}`);
+          start + (!t.pal ? 4 : colors > 256 ? 2 : 1) * count * n > red.length || offset + colors > palette.length) throw new Error(`纹理索引数据无效：${id}`);
         place(id, t, count, i => {
           const out = new Uint8Array(n * 4);
           if (!t.pal) {
@@ -429,31 +467,29 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
             }
             return out;
           }
-          const lo = start + i * n;
+          const lo = start + i * n, packed = new Uint32Array(out.buffer);
           for (let p = 0; p < n; p++) {
             const k = red[lo + p]! | (colors > 256 ? red[lo + count * n + p]! << 8 : 0);
             if (k >= colors) throw new Error(`纹理调色板索引越界：${id}`);
-            const c = offset + k;
-            out[p * 4] = rgb[c * 3]!;
-            out[p * 4 + 1] = rgb[c * 3 + 1]!;
-            out[p * 4 + 2] = rgb[c * 3 + 2]!;
-            out[p * 4 + 3] = alpha[c]!;
+            packed[p] = palette[offset + k]!;
           }
           return out;
         });
       }
     }
+    // One-time load step for the static layers; animations refresh their own mip chains afterwards.
+    for (const p of m.pages) {
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    }
+    m.animate = animator(gl, m.pages, animations);
+    return m;
   } catch (err) {
+    owned?.dispose();
     abort.abort();
     for (const p of pages.slice(next)) p.then(d => { if ('bitmap' in d) d.bitmap.close(); }, () => {});
     throw err;
   } finally {
     signal?.removeEventListener('abort', cancel);
   }
-  // One-time load step for the static layers; animations refresh their own mip chains afterwards.
-  for (const p of m.pages) {
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, p.texture);
-    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
-  }
-  m.animate = animator(gl, m.pages, animations);
 }

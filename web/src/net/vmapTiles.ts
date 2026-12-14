@@ -1,5 +1,5 @@
 /** Pinned response lookup and first-view speculation. Only validated bodies enter TileCache. */
-import { MACRO_LODS, MACRO_MAX_BYTES, MACRO_SPANS, decodeMacro } from '../vmap/macro';
+import { MACRO_LODS, MACRO_MAX_BYTES, MACRO_SPANS, validateMacro } from '../vmap/macro';
 import { SHARD_MAX_COUNT, inShard, shardKey, shardOf, type ShardManifest } from './shards';
 import type { TileCache } from './tileCache';
 import {
@@ -60,7 +60,7 @@ export class VmapTiles {
 
   /** Regular requests defer malformed packets to the worker; prefetch must discard them even without a cache. */
   private admitMacro(url: string, etag: string, body: Uint8Array, tile: PrefetchTile): boolean {
-    try { decodeMacro(body, tile); } catch { return false; }
+    try { validateMacro(body, tile); } catch { return false; }
     this.keep(url, etag, body);
     return true;
   }

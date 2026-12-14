@@ -108,16 +108,16 @@ export function copyVec3(out: Vec3, source: Vec3): Vec3 {
 }
 
 /** Subtract the optional world origin in CPU doubles before projecting, without a temporary vector. */
-export function transformPoint(m: ArrayLike<number>, p: Vec3, origin?: Vec3): [number, number, number, number] {
+export function transformPoint(m: ArrayLike<number>, p: Vec3, origin?: Vec3,
+  out: [number, number, number, number] = [0, 0, 0, 0]): [number, number, number, number] {
   const x = origin ? p[0] - origin[0] : p[0];
   const y = origin ? p[1] - origin[1] : p[1];
   const z = origin ? p[2] - origin[2] : p[2];
-  return [
-    m[0]! * x + m[4]! * y + m[8]! * z + m[12]!,
-    m[1]! * x + m[5]! * y + m[9]! * z + m[13]!,
-    m[2]! * x + m[6]! * y + m[10]! * z + m[14]!,
-    m[3]! * x + m[7]! * y + m[11]! * z + m[15]!,
-  ];
+  out[0] = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
+  out[1] = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
+  out[2] = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+  out[3] = m[3]! * x + m[7]! * y + m[11]! * z + m[15]!;
+  return out;
 }
 
 export function cross(a: Vec3, b: Vec3): Vec3 {

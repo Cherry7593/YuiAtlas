@@ -2,7 +2,7 @@ import type { Marker, Player } from '../net/api';
 import type { Vec3 } from '../render/math';
 import { PlaceIndex, type Place, type PlaceKind as Kind } from './placeIndex';
 
-type Pin = { el: HTMLSpanElement; name: HTMLSpanElement; dir: HTMLElement | null };
+type Pin = { el: HTMLSpanElement; name: HTMLSpanElement; dir: HTMLElement | null; x: number; y: number; heading: number };
 const PAGE = 50, MAX_PINS = 120, DEG = Math.PI / 180;
 const EMPTY: Record<Kind, string> = { player: '当前暂无在线玩家', marker: '当前世界还没有地标' };
 const NO_MATCH: Record<Kind, string> = { player: '没有找到匹配的玩家', marker: '没有找到匹配的地标' };
@@ -26,6 +26,26 @@ export function avatarSrc(template: string, uuid: string, name: string): string 
   return template.replaceAll('{uuid}', compact).replaceAll('{uuid-dashed}', dashed).replaceAll('{name}', encodeURIComponent(name));
 }
 
+/** Bound the sort workspace to two pages of pins, preserving input order for ties. */
+export function nearestPins(source: Place[], center: Vec3): Place[] {
+  if (source.length <= MAX_PINS) return source;
+  const distance = (p: Place) => (p.point[0] - center[0]) ** 2 + (p.point[2] - center[2]) ** 2;
+  const near: Place[] = [];
+  const trim = () => {
+    near.sort((a, b) => distance(a) - distance(b));
+    near.length = MAX_PINS;
+    return distance(near[MAX_PINS - 1]!);
+  };
+  let limit = Infinity;
+  for (const p of source) {
+    if (near.length >= MAX_PINS && distance(p) >= limit) continue;
+    near.push(p);
+    if (near.length === 2 * MAX_PINS) limit = trim();
+  }
+  if (near.length >= MAX_PINS) trim();
+  return near;
+}
+
 /** Both the accessible index and the lightweight visual labels use the same current-world snapshot. */
 export class Places {
   avatarUrl = '';
@@ -35,6 +55,8 @@ export class Places {
   private limit = PAGE;
   private query = '';
   private list = document.getElementById('places-list')!;
+  private readonly pane = document.getElementById('pane-find')!;
+  private readonly pixel: [number, number] = [0, 0];
   private panel = document.getElementById('panel')!;
   private layer = document.getElementById('pins')!;
   private players = document.getElementById('players-tab')!;
@@ -46,7 +68,10 @@ export class Places {
   get needsProjection(): boolean { return this.dirty; }
 
   private dirty = true;
-  private lastCenter: Vec3 | null = null;
+  private centerX = NaN;
+  private centerZ = NaN;
+  private markerVersion = -1;
+  private nearby: Place[] = [];
   private rows = new Map<string, HTMLButtonElement>();
   private more = el('button', 'more', '显示更多');
   private empty = el('p', 'empty');
@@ -77,7 +102,7 @@ export class Places {
     this.rows.clear();
   }
 
-  private get open(): boolean { return this.panel.dataset.open !== 'false'; }
+  private get open(): boolean { return this.panel.dataset.open !== 'false' && !this.pane.hidden; }
 
   /**
    * `markers` and `listed` are the static half: pass the same arrays again while they are unchanged and only the
@@ -137,7 +162,7 @@ export class Places {
     const places = this.filtered();
     const page = places.slice(0, this.limit), keys = new Set(page.map(p => p.key));
     for (const [key, row] of this.rows) if (!keys.has(key)) { row.remove(); this.rows.delete(key); }
-    this.empty.remove();
+    if (places.length && this.empty.isConnected) this.empty.remove();
     for (let i = 0; i < page.length; i++) {
       const p = page[i]!; let row = this.rows.get(p.key);
       if (!row) {
@@ -156,7 +181,7 @@ export class Places {
     }
     if (!places.length) {
       setText(this.empty, this.query && this.index.groups[this.tab].length ? NO_MATCH[this.tab] : EMPTY[this.tab]);
-      this.list.append(this.empty);
+      if (!this.empty.isConnected) this.list.append(this.empty);
     }
     if (places.length > page.length) { if (!this.more.isConnected) this.list.append(this.more); } else this.more.remove();
   }
@@ -170,26 +195,33 @@ export class Places {
     node.append(name); this.layer.append(node);
     const key = p.key;
     node.onclick = () => { const place = this.index.get(key); if (place) this.go(place.point); };
-    return { el: node, name, dir };
+    return { el: node, name, dir, x: NaN, y: NaN, heading: NaN };
   }
 
-  project(center: Vec3, project: (p: Vec3) => [number, number] | null, cameraYaw = 0): void {
-    // Do not create thousands of label nodes for a marker-heavy world. Keep all entries in the index.
-    if (this.dirty || (!this.lastCenter || Math.hypot(center[0] - this.lastCenter[0], center[2] - this.lastCenter[2]) > 24) && this.index.size > MAX_PINS) {
-      // Extension markers draw themselves: only players and server markers are pin candidates.
-      const pool = [...(this.showPlayers.checked ? this.index.groups.player : []), ...(this.showMarkers.checked ? this.index.pinnedMarkers : [])];
-      const distance = (p: Place) => (p.point[0] - center[0]) ** 2 + (p.point[2] - center[2]) ** 2;
-      if (pool.length > MAX_PINS) pool.sort((a, b) => distance(a) - distance(b));
-      this.candidates = pool.slice(0, MAX_PINS); this.lastCenter = [...center]; this.dirty = false;
+  project(center: Vec3, project: (p: Vec3, out?: [number, number]) => [number, number] | null, cameraYaw = 0): void {
+    // Listed extension markers never consume HUD pin slots. Reuse the static shortlist on player updates.
+    const players = this.index.groups.player, markers = this.index.pinnedMarkers;
+    const crowded = players.length + markers.length > MAX_PINS;
+    const moved = crowded && (center[0] - this.centerX) ** 2 + (center[2] - this.centerZ) ** 2 > 24 ** 2;
+    if (this.dirty || moved) {
+      if (moved || this.markerVersion !== this.index.markerVersion) {
+        this.nearby = nearestPins(markers, center);
+        this.markerVersion = this.index.markerVersion;
+        this.centerX = center[0]; this.centerZ = center[2];
+      }
+      const pool = this.showPlayers.checked ? players.slice() : [];
+      if (this.showMarkers.checked) pool.push(...this.nearby);
+      this.candidates = nearestPins(pool, center);
+      this.dirty = false;
       const keys = new Set(this.candidates.map(p => p.key));
       for (const [key, pin] of this.pins) if (!keys.has(key)) { pin.el.remove(); this.pins.delete(key); }
     }
     for (const p of this.candidates) {
       const point = this.point;
       point[0] = p.point[0]; point[1] = p.point[1] + (p.kind === 'player' ? 2.3 : .8); point[2] = p.point[2];
-      const pos = project(point);
+      const pos = project(point, this.pixel);
       let pin = this.pins.get(p.key);
-      if (!pos || !(pos[0] >= 0 && pos[1] >= 0 && pos[0] <= window.innerWidth && pos[1] <= window.innerHeight)) {
+      if (!pos) { // renderer.project already clips to the canvas
         if (pin && !pin.el.hidden) pin.el.hidden = true; continue;
       }
       if (!pin) { pin = this.pin(p); this.pins.set(p.key, pin); }
@@ -202,12 +234,18 @@ export class Places {
         if (p.yaw === null) { if (!pin.dir.hidden) pin.dir.hidden = true; }
         else {
           if (pin.dir.hidden) pin.dir.hidden = false;
-          const rotate = `rotate(${headingOnScreen(p.yaw, cameraYaw)}deg)`;
-          if (pin.dir.style.transform !== rotate) pin.dir.style.transform = rotate;
+          const heading = headingOnScreen(p.yaw, cameraYaw);
+          if (pin.heading !== heading) {
+            pin.dir.style.transform = `rotate(${heading}deg)`;
+            pin.heading = heading;
+          }
         }
       }
-      const transform = `translate(${Math.round(pos[0])}px,${Math.round(pos[1])}px) translate(-50%,-100%)`;
-      if (pin.el.style.transform !== transform) pin.el.style.transform = transform;
+      const x = Math.round(pos[0]), y = Math.round(pos[1]);
+      if (pin.x !== x || pin.y !== y) {
+        pin.el.style.transform = `translate(${x}px,${y}px) translate(-50%,-100%)`;
+        pin.x = x; pin.y = y;
+      }
     }
   }
 }

@@ -41,6 +41,15 @@ interface MacroExpect {
 
 /** Strict decode: magic, version, parameters (and the requested ones), record bounds, uniqueness and exact end. */
 export function decodeMacro(bytes: Uint8Array, expect?: MacroExpect): MacroPacket {
+  return parseMacro(bytes, expect, true);
+}
+
+/** Cache admission checks the exact same bounds and headers without materialising worker-only records. */
+export function validateMacro(bytes: Uint8Array, expect: MacroExpect): void {
+  parseMacro(bytes, expect, false);
+}
+
+function parseMacro(bytes: Uint8Array, expect: MacroExpect | undefined, collect: boolean): MacroPacket {
   if (bytes.length > MACRO_MAX_BYTES) throw new VmapError('macro packet too large');
   const r = new ByteReader(bytes);
   if (r.remaining < MACRO_HEADER_SIZE) throw new VmapError('macro header truncated');
@@ -58,7 +67,7 @@ export function decodeMacro(bytes: Uint8Array, expect?: MacroExpect): MacroPacke
   if (expect && (expect.lod !== lod || expect.span !== span || expect.mx !== mx || expect.mz !== mz))
     throw new VmapError('macro packet does not match the request');
   const seen = new Uint8Array(span * span);
-  const records: MacroRecord[] = new Array(count);
+  const records: MacroRecord[] = new Array(collect ? count : 0);
   for (let i = 0; i < count; i++) {
     if (r.remaining < MACRO_RECORD_HEADER_SIZE) throw new VmapError('macro record truncated');
     const localX = r.u8();
@@ -72,7 +81,8 @@ export function decodeMacro(bytes: Uint8Array, expect?: MacroExpect): MacroPacke
     const crc32 = r.u32();
     if (compressedSize < 1 || compressedSize > MAX_BLOCK || uncompressedSize < 1 || uncompressedSize > MAX_BLOCK)
       throw new VmapError('macro frame size out of range');
-    records[i] = { localX, localZ, compressedSize, uncompressedSize, crc32, bytes: r.slice(compressedSize) };
+    if (collect) records[i] = { localX, localZ, compressedSize, uncompressedSize, crc32, bytes: r.slice(compressedSize) };
+    else { r.need(compressedSize); r.pos += compressedSize; }
   }
   r.expectEnd('macro packet');
   return { lod, span, mx, mz, records };
