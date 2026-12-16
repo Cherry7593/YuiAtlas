@@ -8,10 +8,12 @@ import { MapUpdates } from '../src/net/mapUpdates';
 import { initRenderer } from '../src/render/renderer';
 import { fakeGl } from './fakeGl';
 
-it('stops HUD callbacks and clears transient feedback without unmounting page extensions on GL loss', async () => {
+function stubHudPage() {
   class Element extends EventTarget {
     dataset: Record<string, string> = {};
     hidden = true;
+    textContent = '';
+    focus = vi.fn();
     append() {}
     after() {}
     setAttribute() {}
@@ -27,12 +29,48 @@ it('stops HUD callbacks and clears transient feedback without unmounting page ex
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id)!;
   };
+  vi.stubGlobal('document', Object.assign(new Element(), {
+    documentElement: new Element(), getElementById: get, createElement: () => new Element(),
+  }));
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, matchMedia: () => ({ matches: false }) }));
+  return get;
+}
+
+it('ignores unloaded coordinates, then copies the displayed XYZ without camera height and returns focus to the map', async () => {
   vi.useFakeTimers();
   try {
-    vi.stubGlobal('document', Object.assign(new Element(), {
-      documentElement: new Element(), getElementById: get, createElement: () => new Element(),
-    }));
-    vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, matchMedia: () => ({ matches: false }) }));
+    const get = stubHudPage();
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const camera = new Camera();
+    const hud = new Hud(camera, { copy: vi.fn(), world: vi.fn(), spawn: vi.fn() });
+    const click = () => get('copy-coords').dispatchEvent(new Event('click'));
+    click();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(get('toast').hidden).toBe(true);
+
+    camera.target = [12790.9, 272.5, -63254.1];
+    hud.update(120, () => ({ macro: 0, detail: 0 }), () => null, false);
+    camera.target = [0, 64, 0]; // The next HUD refresh has not happened yet.
+    get('map').focus.mockClear();
+    click();
+    expect(get('map').focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('12790 272 -63255');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get('toast').textContent).toBe('已复制坐标 12790 272 -63255');
+    hud.dispose();
+    click();
+    expect(writeText).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+it('stops HUD callbacks and clears transient feedback without unmounting page extensions on GL loss', async () => {
+  vi.useFakeTimers();
+  try {
+    const get = stubHudPage();
     const copy = vi.fn(async () => {});
     const hud = new Hud(new Camera(), { copy, world: vi.fn(), spawn: vi.fn() });
     const overlay = new ExtOverlay(new LayerStore('https://example.org/'), vi.fn());

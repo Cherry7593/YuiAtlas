@@ -114,6 +114,17 @@ describe('hud.css guard rails', () => {
     expect(block('.zoom')).toMatch(/right: var\(--right\); bottom: var\(--bottom\)/);
   });
 
+  it('makes only the two-line readout clickable, leaving the compass transparent to map gestures', () => {
+    expect(block('.coord-badge')).toContain('pointer-events: none;');
+    expect(block('.readout')).toContain('pointer-events: auto;');
+    const button = html.match(/<button id="copy-coords"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
+    expect(button).toContain('class="readout"');
+    expect(button).toContain('title="点一下复制坐标"');
+    expect(button).toContain('id="coords"');
+    expect(button).toContain('id="stats"');
+    expect(button).not.toContain('class="compass"');
+  });
+
   it('keeps the drawer between the top-right tools and the bottom-right zoom / 群系与结构 buttons', () => {
     const panel = block('.panel');
     expect(panel).toMatch(/top: calc\(var\(--top\) \+ var\(--bar\) \+ var\(--gap\) \+ var\(--ext-top\)\)/);

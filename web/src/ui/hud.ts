@@ -3,6 +3,7 @@ import type { LiveStatus } from '../net/liveSocket';
 import type { Camera, ViewMode } from '../render/camera';
 import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
+import { copyText } from './clipboard';
 import { MapInput, type observeViewport } from './input';
 import { Places } from './places';
 import { PanelTabs, PANES, type Pane } from './panelTabs';
@@ -23,6 +24,7 @@ interface Callbacks {
 const STATUS: Record<LiveStatus, string> = { connecting: '连接中…', open: '实时已连接', closed: '连接已断开，正在重连' };
 const PANEL_LABEL = { open: '隐藏面板', closed: '展开面板' } as const;
 const COPY_LABEL = '复制坐标链接', COPIED_LABEL = '已复制链接';
+const COPY_FAILED = '复制失败，请检查浏览器剪贴板权限';
 const FOLLOW_LABEL = '跟随服务器';
 const HINT_KEY = 'yuiatlas.hint.dismissed';
 const QUALITY_KEY = 'yuiatlas.quality';
@@ -133,8 +135,21 @@ export class Hud {
       if (copying) return;
       copying = true;
       try { await callbacks.copy(); if (signal.aborted) return; this.setCopied(true); this.toast(COPIED_LABEL); }
-      catch { if (!signal.aborted) this.toast('复制失败，请检查浏览器剪贴板权限'); }
+      catch { if (!signal.aborted) this.toast(COPY_FAILED); }
       finally { copying = false; }
+    }, { signal });
+
+    let copyingCoords = false;
+    byId('copy-coords').addEventListener('click', async () => {
+      this.canvas.focus({ preventScroll: true });
+      // Use the last displayed integers, not a camera pose between HUD updates.
+      const xyz = this.coordValues.slice(0, 3);
+      if (copyingCoords || !xyz.every(Number.isInteger)) return;
+      const text = xyz.join(' ');
+      copyingCoords = true;
+      try { await copyText(text); this.toast(`已复制坐标 ${text}`); }
+      catch { this.toast(COPY_FAILED); }
+      finally { copyingCoords = false; }
     }, { signal });
 
     this.initTime();

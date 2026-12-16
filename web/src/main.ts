@@ -13,6 +13,7 @@ import { WorldView } from './stream/worldView';
 import { OVERVIEW_PLANE_Y, OverviewLayer } from './stream/overviewLayer';
 import { MeshWorkerPool } from './worker/pool';
 import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, takeSavedPose } from './ui/contextRecovery';
+import { copyText } from './ui/clipboard';
 import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
 import { Hud, savedQuality } from './ui/hud';
 import { observeViewport } from './ui/input';
@@ -35,17 +36,6 @@ const CONTEXT_RESTORE_WAIT_MS = 10_000;
 const NO_MARKERS: Marker[] = [];
 const DIMENSION_ID: Record<WorldMeta['dimension'], number> = { overworld: 0, nether: 1, end: 2 };
 const base = pageBase(location);
-
-async function copyLink(url: string) {
-  // Plain HTTP is common on a LAN; the secure-context clipboard API may not exist.
-  if (navigator.clipboard) return navigator.clipboard.writeText(url);
-  const input = document.createElement('textarea');
-  input.value = url; input.style.position = 'fixed'; input.style.opacity = '0';
-  const focus = document.activeElement;
-  document.body.append(input); input.select();
-  try { if (!document.execCommand('copy')) throw new Error('clipboard unavailable'); }
-  finally { input.remove(); if (focus instanceof HTMLElement) focus.focus(); }
-}
 
 async function start() {
   const splash = LoadingSplash.attach();
@@ -108,7 +98,7 @@ async function start() {
   const hud = new Hud(camera, {
     world: id => select(id, false),
     spawn: () => { if (world) camera.flyTo(world.spawn, 140); },
-    copy: () => copyLink(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
+    copy: () => copyText(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
     defaultQuality,
     quality: q => {
       guard.onManualQuality(performance.now());
