@@ -109,10 +109,10 @@
 
     <div class="coord-badge glass" role="group" aria-label="当前坐标">
       <div class="compass" aria-hidden="true"><span>N</span><i id="needle"></i></div>
-      <div class="readout">
-        <div id="coords"><span><i>X</i><b id="coord-x">—</b></span><span><i>Y</i><b id="coord-y">—</b></span><span><i>Z</i><b id="coord-z">—</b></span><span class="alt"><i>镜头高</i><b id="coord-h">—</b></span></div>
-        <div id="stats">— FPS · — 大块</div>
-      </div>
+      <button id="copy-coords" class="readout" type="button" title="点一下复制坐标" aria-label="点一下复制坐标" aria-describedby="coords stats">
+        <span id="coords"><span><i>X</i><b id="coord-x">—</b></span><span><i>Y</i><b id="coord-y">—</b></span><span><i>Z</i><b id="coord-z">—</b></span><span class="alt"><i>镜头高</i><b id="coord-h">—</b></span></span>
+        <span id="stats">— FPS · — 大块</span>
+      </button>
     </div>
 
     <nav class="dock glass" aria-label="视图模式">
