@@ -13,6 +13,7 @@ val paperApi = "io.papermc.paper:paper-api:26.2.build.127-stable"
 
 dependencies {
     implementation(project(":core"))
+    implementation("org.bstats:bstats-bukkit:3.2.1")
     implementation("com.google.code.gson:gson:2.11.0")
     compileOnly(paperApi)
     implementation(kotlin("stdlib"))
@@ -75,6 +76,7 @@ tasks.shadowJar {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
     relocate("kotlin", "${project.group}.libs.kotlin")
+    relocate("org.bstats", "${project.group}.libs.bstats")
     relocate("io.airlift.compress", "${project.group}.libs.airlift.compress")
     relocate("net.jpountz", "${project.group}.libs.jpountz")
     relocate("org.intellij.lang.annotations", "${project.group}.libs.annotations.intellij")
