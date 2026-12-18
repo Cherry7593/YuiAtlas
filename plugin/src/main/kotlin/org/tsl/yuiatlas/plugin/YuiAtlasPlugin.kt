@@ -1,9 +1,11 @@
 package org.tsl.yuiatlas.plugin
 
+import org.bstats.bukkit.Metrics
 import org.bukkit.command.PluginCommand
 import org.bukkit.event.HandlerList
 import org.bukkit.plugin.java.JavaPlugin
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Level
 
 /**
@@ -12,6 +14,7 @@ import java.util.logging.Level
  */
 class YuiAtlasPlugin : JavaPlugin() {
     private val gate = EnableGate()
+    private val metrics = AtomicReference<Metrics?>()
 
     @Volatile
     private var host: PaperRuntimeHost? = null
@@ -48,6 +51,15 @@ class YuiAtlasPlugin : JavaPlugin() {
         server.pluginManager.registerEvents(live, this)
         live.start()
 
+        // bStats reads/writes its config; initialize once per enable on the lifecycle thread.
+        host.withActive {
+            if (!gate.isOpen(epoch)) return@withActive
+            val instance = Metrics(this, 36129)
+            if (!gate.runIfOpen(epoch) { metrics.set(instance) }) instance.shutdown()
+        }.whenComplete { _, t ->
+            if (t != null) logger.log(Level.WARNING, "Failed to start bStats", t)
+        }
+
         // Worlds are loaded at this point (load: POSTWORLD); start the first generation in the background,
         // then register YuiAtlasApi once worlds and publicUrl are ready so ServiceRegisterEvent listeners
         // immediately observe active worlds instead of an empty set.
@@ -80,12 +92,17 @@ class YuiAtlasPlugin : JavaPlugin() {
         }
     }
 
+    private fun stopMetrics() {
+        metrics.getAndSet(null)?.shutdown()
+    }
+
     /** Irreversible pre-disable hook. Bukkit service events and listener removal stay on onDisable's thread. */
     fun prepareHotUnload(): CompletableFuture<Void> {
         gate.close()
         val current = host ?: return CompletableFuture.completedFuture(null)
         val failure = ShutdownSteps.run(listOf(
             ShutdownSteps.Step("stop publishing generations") { current.beginShutdown() },
+            ShutdownSteps.Step("stop bStats", ::stopMetrics),
             ShutdownSteps.Step("stop live collector") { live?.stop() },
         )) { step, t -> logger.log(Level.WARNING, "YuiAtlas hot unload step '$step' failed", t) }
         val drain = current.prepareHotUnload()
@@ -106,6 +123,7 @@ class YuiAtlasPlugin : JavaPlugin() {
         val failure = ShutdownSteps.run(
             listOf(
                 ShutdownSteps.Step("stop publishing generations") { host?.beginShutdown() },
+                ShutdownSteps.Step("stop bStats", ::stopMetrics),
                 ShutdownSteps.Step("unregister services") { server.servicesManager.unregisterAll(plugin) },
                 ShutdownSteps.Step("close extension API") { extensions?.close() },
                 ShutdownSteps.Step("stop live collector") { live?.stop() },
