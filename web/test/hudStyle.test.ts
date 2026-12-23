@@ -114,9 +114,13 @@ describe('hud.css guard rails', () => {
     expect(block('.zoom')).toMatch(/right: var\(--right\); bottom: var\(--bottom\)/);
   });
 
-  it('makes only the two-line readout clickable, leaving the compass transparent to map gestures', () => {
+  it('makes the compass reset north and the two-line readout copy coordinates', () => {
     expect(block('.coord-badge')).toContain('pointer-events: none;');
+    expect(block('.compass')).toContain('pointer-events: auto;');
     expect(block('.readout')).toContain('pointer-events: auto;');
+    const compass = html.match(/<button id="compass"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
+    expect(compass).toContain('class="compass"');
+    expect(compass).toContain('title="回正北向"');
     const button = html.match(/<button id="copy-coords"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
     expect(button).toContain('class="readout"');
     expect(button).toContain('title="点一下复制坐标"');
