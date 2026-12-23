@@ -299,6 +299,16 @@ export class Camera {
     return was;
   }
 
+  /** Smoothly turn the camera heading back to north (yaw = 0, -Z up) along the shortest angle. */
+  resetNorth(): void {
+    if (this.mode === 'fly') {
+      this.yaw = 0;
+      this.settle();
+      return;
+    }
+    this.animateTo({ yaw: 0 }, 350);
+  }
+
   /** Smoothly focus a world point. */
   flyTo(p: Vec3, distance = Math.min(this.distance, 140), topMin = 220): void {
     this.groundY = p[1];

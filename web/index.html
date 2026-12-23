@@ -108,7 +108,7 @@
     <div class="zoom glass" role="group" aria-label="缩放"><button id="zoom-in" aria-label="放大" title="放大">+</button><button id="zoom-out" aria-label="缩小" title="缩小">−</button></div>
 
     <div class="coord-badge glass" role="group" aria-label="当前坐标">
-      <div class="compass" aria-hidden="true"><span>N</span><i id="needle"></i></div>
+      <button id="compass" class="compass" type="button" title="回正北向" aria-label="回正北向"><span aria-hidden="true">N</span><i id="needle" aria-hidden="true"></i></button>
       <button id="copy-coords" class="readout" type="button" title="点一下复制坐标" aria-label="点一下复制坐标" aria-describedby="coords stats">
         <span id="coords"><span><i>X</i><b id="coord-x">—</b></span><span><i>Y</i><b id="coord-y">—</b></span><span><i>Z</i><b id="coord-z">—</b></span><span class="alt"><i>镜头高</i><b id="coord-h">—</b></span></span>
         <span id="stats">— FPS · — 大块</span>

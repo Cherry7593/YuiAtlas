@@ -127,6 +127,7 @@ export class Hud {
 
     this.world.addEventListener('change', () => { this.places.live([], [], this.world.value); callbacks.world(this.world.value); }, { signal });
     byId('spawn').addEventListener('click', () => { if (compact()) this.setPanel(false); callbacks.spawn(); this.canvas.focus({ preventScroll: true }); }, { signal });
+    byId('compass').addEventListener('click', () => { camera.resetNorth(); this.canvas.focus({ preventScroll: true }); }, { signal });
     byId('zoom-in').addEventListener('click', () => camera.zoom(1 / 1.35, null), { signal });
     byId('zoom-out').addEventListener('click', () => camera.zoom(1.35, null), { signal });
 
