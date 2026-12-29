@@ -188,14 +188,14 @@ impl<'a> Cur<'a> {
     }
 }
 
-fn check_depth(depth: usize) -> Result<()> {
+pub(super) fn check_depth(depth: usize) -> Result<()> {
     if depth > MAX_DEPTH {
         bail!("NBT nesting deeper than {MAX_DEPTH}");
     }
     Ok(())
 }
 
-fn min_payload_size(ty: u8) -> Result<usize> {
+pub(super) fn min_payload_size(ty: u8) -> Result<usize> {
     Ok(match ty {
         BYTE => 1,
         SHORT => 2,
@@ -220,7 +220,7 @@ fn be_i64(b: &[u8], at: usize) -> i64 {
 }
 
 /// Java "modified UTF-8" structural check, identical to `NbtReader.readUtf` (overlong forms accepted).
-fn validate_mutf8(s: &[u8], base: usize) -> Result<()> {
+pub(super) fn validate_mutf8(s: &[u8], base: usize) -> Result<()> {
     let mut i = 0;
     while i < s.len() {
         let a = s[i];

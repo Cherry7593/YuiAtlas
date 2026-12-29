@@ -41,6 +41,9 @@ class DirtySuperChunkQueue {
         return out
     }
 
+    /** Unmarks [key]. Its ticket stays behind and is skipped, or serves a later mark of the same key. */
+    fun remove(key: Key): Boolean = worlds[key.world]?.remove(key) == true
+
     fun removeWorld(world: String): Boolean = worlds.remove(world)?.isNotEmpty() == true
     val size: Int get() = worlds.values.sumOf { it.size }
     fun sizeOf(world: String): Int = worlds[world]?.size ?: 0

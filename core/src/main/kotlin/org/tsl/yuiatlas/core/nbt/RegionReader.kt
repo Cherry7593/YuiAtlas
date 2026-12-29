@@ -19,18 +19,21 @@ import java.util.zip.InflaterInputStream
 class RegionFormatException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 data class RegionReadOptions(
-    /** Upper bound for a single decompressed chunk (zip-bomb guard). */
+    /** Upper bound for the decompressed data of a single chunk that is kept in memory (the map fields). */
     val maxDecompressedBytes: Int = 64 * 1024 * 1024,
     /** Skip proto-chunks whose `Status` is present and not `full` (half-generated border chunks). */
     val skipIncomplete: Boolean = true,
     val nbtLimits: NbtLimits = NbtLimits(),
+    /** Upper bound for a chunk's whole decompressed stream, including skipped fields (zip-bomb guard). */
+    val maxStreamedBytes: Long = 1024L * 1024 * 1024,
 )
 
 /**
  * Anvil `.mca` reader. Supports compression ids 1 (GZip), 2 (Zlib), 3 (none), 4 (LZ4 block stream)
  * and the external `c.<x>.<z>.mcc` flag (0x80).
  *
- * Only the sectors of each chunk are read (random access), the NBT tree is discarded after parsing,
+ * Only the sectors of each chunk are read (random access), fields the map does not use (block entities, entities,
+ * ...) are dropped while decompressing (see [ChunkNbtFilter]), the NBT tree is discarded after parsing,
  * and palette strings are interned through [pool], so reading all 1024 chunks stays compact.
  */
 class RegionReader(
@@ -67,7 +70,7 @@ class RegionReader(
         errorList.clear()
         openRegion().use { ch ->
             val header = readHeader(ch) ?: return
-            val scratch = InflateBuffer()
+            val scratch = ChunkNbtFilter(options)
             for (i in 0 until 1024) {
                 val lx = i and 31
                 val lz = i shr 5
@@ -120,7 +123,7 @@ class RegionReader(
         if (slots.isEmpty()) return SelectedRead(chunks, failures, null)
         openRegion().use { ch ->
             val header = readHeader(ch) ?: return SelectedRead(chunks, failures, errorList.firstOrNull())
-            val scratch = InflateBuffer()
+            val scratch = ChunkNbtFilter(options)
             for (slot in LinkedHashSet(slots)) {
                 val (lx, lz) = slot
                 try {
@@ -147,12 +150,12 @@ class RegionReader(
         }
     }
 
-    /** Raw chunk NBT (for diagnostics). */
+    /** Raw, complete chunk NBT (for diagnostics); all of it counts towards [RegionReadOptions.maxDecompressedBytes]. */
     fun readChunkNbt(localX: Int, localZ: Int): NbtCompound? {
         require(localX in 0..31 && localZ in 0..31) { "local chunk coordinates must be 0..31" }
         return openRegion().use { ch ->
             val header = readHeader(ch) ?: return null
-            readEntry(ch, header, localX, localZ)
+            readEntry(ch, header, localX, localZ, mapFieldsOnly = false)
         }
     }
 
@@ -182,7 +185,8 @@ class RegionReader(
     }
 
     private fun readEntry(
-        ch: FileChannel, header: IntArray, lx: Int, lz: Int, scratch: InflateBuffer = InflateBuffer(),
+        ch: FileChannel, header: IntArray, lx: Int, lz: Int,
+        scratch: ChunkNbtFilter = ChunkNbtFilter(options), mapFieldsOnly: Boolean = true,
     ): NbtCompound? {
         val loc = header[lx + lz * 32]
         if (loc == 0) return null
@@ -204,78 +208,37 @@ class RegionReader(
         val external = compression and EXTERNAL_FLAG != 0
         val codec = compression and EXTERNAL_FLAG.inv()
 
-        val payload: ByteArray = if (external) {
+        val payload: InputStream = if (external) {
             val rx = regionX ?: throw RegionFormatException("external chunk but region name is non-standard")
             val rz = regionZ ?: throw RegionFormatException("external chunk but region name is non-standard")
             val mcc = path.resolveSibling("c.${rx * 32 + lx}.${rz * 32 + lz}.mcc")
             if (!Files.isRegularFile(mcc)) throw RegionFormatException("missing external chunk file ${mcc.fileName}")
             val sz = Files.size(mcc)
-            if (sz > options.maxDecompressedBytes) throw RegionFormatException("external chunk too large ($sz)")
-            Files.readAllBytes(mcc)
+            if (sz > options.maxStreamedBytes) throw RegionFormatException("external chunk too large ($sz)")
+            // Streamed, not loaded: an incompressible or uncompressed .mcc is as large as its content.
+            Files.newInputStream(mcc).buffered(64 * 1024)
         } else {
             if (length.toLong() - 1 > sectorCount.toLong() * SECTOR - 5) {
                 throw RegionFormatException("chunk length $length exceeds $sectorCount allocated sectors")
             }
             val data = ByteBuffer.allocate(length - 1)
             readFully(ch, data, base + 5)
-            data.array()
+            ByteArrayInputStream(data.array())
         }
-        return decompress(codec, payload, scratch).readRootCompound()
+        return payload.use { source -> decode(codec, source).use { scratch.read(it, mapFieldsOnly) } }.readRootCompound()
     }
 
-    private fun decompress(codec: Int, payload: ByteArray, scratch: InflateBuffer): NbtReader {
-        if (codec == NONE) {
-            if (payload.size > options.maxDecompressedBytes) throw RegionFormatException("chunk too large")
-            return NbtReader(payload, limits = options.nbtLimits)
+    private fun decode(codec: Int, payload: InputStream): InputStream = try {
+        when (codec) {
+            GZIP -> GZIPInputStream(payload)
+            ZLIB -> InflaterInputStream(payload)
+            NONE -> payload
+            LZ4 -> LZ4BlockInputStream(payload)
+            CUSTOM -> throw RegionFormatException("custom (127) compression is not supported")
+            else -> throw RegionFormatException("unknown compression type $codec")
         }
-        val input: InputStream = try {
-            when (codec) {
-                GZIP -> GZIPInputStream(ByteArrayInputStream(payload))
-                ZLIB -> InflaterInputStream(ByteArrayInputStream(payload))
-                LZ4 -> LZ4BlockInputStream(ByteArrayInputStream(payload))
-                CUSTOM -> throw RegionFormatException("custom (127) compression is not supported")
-                else -> throw RegionFormatException("unknown compression type $codec")
-            }
-        } catch (e: IOException) {
-            throw e as? RegionFormatException ?: RegionFormatException("bad compressed stream: ${e.message}", e)
-        }
-        return try {
-            input.use { scratch.readBounded(it, options) }
-        } catch (e: RegionFormatException) {
-            throw e
-        } catch (e: IOException) {
-            throw RegionFormatException("decompression failed: ${e.message}", e)
-        } catch (e: RuntimeException) { // lz4-java signals corrupt input with LZ4Exception (unchecked)
-            throw RegionFormatException("decompression failed: ${e.message}", e)
-        }
-    }
-
-    // Local to one read operation. NbtReader copies tag arrays, so the next slot can reuse the bytes.
-    private class InflateBuffer {
-        private var bytes = ByteArray(0)
-
-        fun readBounded(input: InputStream, options: RegionReadOptions): NbtReader {
-            val limit = options.maxDecompressedBytes
-            var data = bytes
-            var size = 0
-            while (true) {
-                if (size == data.size) {
-                    // Probe for EOF before growing, including when the payload exactly fills the limit.
-                    val next = input.read()
-                    if (next < 0) break
-                    if (size >= limit) throw RegionFormatException("decompressed chunk exceeds $limit bytes")
-                    val capacity = minOf(limit.toLong(), maxOf(16 * 1024L, size * 2L)).toInt()
-                    data = data.copyOf(capacity)
-                    if (capacity <= 256 * 1024) bytes = data
-                    data[size++] = next.toByte()
-                    continue
-                }
-                val n = input.read(data, size, data.size - size)
-                if (n < 0) break
-                size += n
-            }
-            return NbtReader(data, length = size, limits = options.nbtLimits)
-        }
+    } catch (e: IOException) {
+        throw e as? RegionFormatException ?: RegionFormatException("bad compressed stream: ${e.message}", e)
     }
 
     private fun readFully(ch: FileChannel, buf: ByteBuffer, position: Long) {

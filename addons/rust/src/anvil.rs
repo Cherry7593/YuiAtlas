@@ -3,19 +3,21 @@
 //! * The 1024-entry location table is read once in [`Region::open`] and cached; chunk reads use
 //!   positional I/O (`pread`) on a shared handle, so one `Region` can serve many threads (`Region: Sync`).
 //! * Compression ids 1 (GZip), 2 (Zlib), 3 (none), 4 (LZ4 block stream) plus the external
-//!   `c.<x>.<z>.mcc` flag (0x80). Output is bounded by [`codec::MAX_DECOMPRESSED`].
+//!   `c.<x>.<z>.mcc` flag (0x80). Only map fields are kept while decompressing (see [`prune`]): they are
+//!   bounded by [`codec::MAX_DECOMPRESSED`], the whole stream by [`codec::MAX_STREAMED`].
 //! * `chunk()` returns `Ok(None)` for absent entries and proto-chunks whose `Status` is not full, and an
 //!   error for every corrupt entry (bad sectors, truncated payload, bad stream, bad NBT, bad sections).
 
 mod codec;
 mod nbt;
 mod parse;
+mod prune;
 #[cfg(test)]
 mod testutil;
 
 use std::{
     fs::File,
-    io::Read,
+    io::{BufRead, BufReader, Cursor, Read},
     path::{Path, PathBuf},
 };
 
@@ -84,7 +86,7 @@ impl Region {
         parse::parse_chunk(&raw).with_context(ctx)
     }
 
-    /// Raw, decompressed chunk NBT (validated by the caller), or `None` when the slot is empty.
+    /// Decompressed chunk NBT reduced to its map fields, or `None` when the slot is empty.
     fn read_entry(&self, lx: u8, lz: u8) -> Result<Option<Vec<u8>>> {
         let loc = self.locations[index(lx, lz)];
         if loc == 0 {
@@ -110,8 +112,11 @@ impl Region {
             bail!("invalid chunk length {length}");
         }
         let codec = compression & !EXTERNAL_FLAG;
-        let limit = codec::MAX_DECOMPRESSED;
-        let payload = if compression & EXTERNAL_FLAG != 0 {
+        let limits = prune::Limits {
+            retained: codec::MAX_DECOMPRESSED,
+            streamed: codec::MAX_STREAMED,
+        };
+        let payload: Box<dyn BufRead> = if compression & EXTERNAL_FLAG != 0 {
             let (x, z) = (
                 self.rx.wrapping_mul(32).wrapping_add(lx as i32),
                 self.rz.wrapping_mul(32).wrapping_add(lz as i32),
@@ -126,17 +131,16 @@ impl Region {
             let Some(meta) = meta else {
                 bail!("missing external chunk file {file_name}")
             };
-            if meta.len() > limit as u64 {
+            if meta.len() > limits.streamed {
                 bail!("external chunk too large ({})", meta.len());
             }
-            let mut data = Vec::with_capacity(meta.len() as usize);
-            File::open(&mcc)
-                .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut data))
+            // Streamed, not loaded: an incompressible or uncompressed .mcc is as large as its content.
+            let file = File::open(&mcc)
                 .with_context(|| format!("read external chunk file {file_name}"))?;
-            if data.len() > limit {
-                bail!("external chunk too large ({})", data.len());
-            }
-            data
+            Box::new(BufReader::with_capacity(
+                64 * 1024,
+                file.take(limits.streamed),
+            ))
         } else {
             let body = (length - 1) as u64;
             if body > count * SECTOR - 5 {
@@ -145,9 +149,9 @@ impl Region {
             let mut data = vec![0u8; body as usize];
             read_exact_at(&self.file, &mut data, base + 5)
                 .context("unexpected end of region file")?;
-            data
+            Box::new(Cursor::new(data))
         };
-        codec::decompress(codec, payload, limit).map(Some)
+        prune::map_fields(codec::open(codec, payload)?, limits).map(Some)
     }
 }
 
@@ -300,6 +304,112 @@ mod tests {
         assert!(r.chunk(7, 0).unwrap().is_none());
         assert!(!r.present(32, 0) && !r.present(0, 255));
         assert!(r.chunk(32, 0).unwrap_err().to_string().contains("0..31"));
+    }
+
+    /// `stone_chunk` fields preceded by `bytes` of shulker boxes, below `Level` for the old layout.
+    fn storage_hall(legacy: bool, field: &str, bytes: usize) -> Vec<u8> {
+        let items: Vec<u8> = (0..64 * 1024).map(|i| (i / 512) as u8).collect();
+        let boxes = (0..=bytes / items.len())
+            .map(|_| {
+                T::comp(vec![
+                    ("id", T::str("minecraft:shulker_box")),
+                    ("Items", T::Bytes(items.clone())),
+                ])
+            })
+            .collect();
+        let palette = T::List(STRING, vec![T::str("end_stone")]);
+        let (sections, section) = if legacy {
+            ("Sections", ("Palette", palette))
+        } else {
+            (
+                "sections",
+                ("block_states", T::comp(vec![("palette", palette)])),
+            )
+        };
+        let body = T::comp(vec![
+            (field, T::List(COMPOUND, boxes)),
+            ("Status", T::str("full")),
+            (
+                sections,
+                T::List(COMPOUND, vec![T::comp(vec![("Y", T::Byte(-4)), section])]),
+            ),
+        ]);
+        encode(&if legacy {
+            T::comp(vec![("DataVersion", T::Int(2586)), ("Level", body)])
+        } else {
+            body
+        })
+    }
+
+    #[test]
+    fn huge_block_entities_do_not_count_as_map_data() {
+        let dir = tempfile::tempdir().unwrap();
+        const HUGE: usize = 70 * 1024 * 1024;
+        let modern = storage_hall(false, "block_entities", HUGE);
+        assert!(modern.len() > codec::MAX_DECOMPRESSED);
+        let external = |codec, nbt: &[u8]| Entry::Chunk {
+            payload: compress(codec, nbt),
+            codec,
+            external: true,
+        };
+        let entries = vec![
+            ((0, 0), chunk(ZLIB, &modern)),
+            ((1, 0), chunk(GZIP, &modern)),
+            ((2, 0), chunk(LZ4, &modern)),
+            ((3, 0), external(NONE, &modern)),
+            (
+                (4, 0),
+                chunk(ZLIB, &storage_hall(true, "TileEntities", HUGE)),
+            ),
+            // The same volume inside a field the map needs is still refused.
+            ((5, 0), chunk(ZLIB, &storage_hall(false, "Sections", HUGE))),
+        ];
+        drop(modern);
+        let path = write_region(dir.path(), 0, 0, entries);
+        let r = Region::open(&path, 0, 0).unwrap();
+        for lx in 0..5 {
+            let c = r.chunk(lx, 0).unwrap().unwrap();
+            assert_eq!((c.len(), top_state(&c)), (1, "minecraft:end_stone"));
+            let kept = r.read_entry(lx, 0).unwrap().unwrap();
+            assert!(kept.len() < 256, "chunk {lx} keeps {} bytes", kept.len());
+        }
+        let err = format!("{:#}", r.chunk(5, 0).unwrap_err());
+        assert!(err.contains("chunk exceeds 67108864 bytes"), "{err}");
+    }
+
+    #[test]
+    fn codec_trailers_are_verified_after_the_root_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let nbt = stone_chunk("ok");
+        let damaged = |codec, damage: fn(&mut Vec<u8>)| {
+            let mut payload = compress(codec, &nbt);
+            damage(&mut payload);
+            Entry::Chunk {
+                payload,
+                codec,
+                external: false,
+            }
+        };
+        let path = write_region(
+            dir.path(),
+            0,
+            0,
+            vec![
+                (
+                    (0, 0),
+                    damaged(GZIP, |b| *b.iter_mut().nth_back(7).unwrap() ^= 1),
+                ),
+                ((1, 0), damaged(ZLIB, |b| *b.last_mut().unwrap() ^= 1)),
+                ((2, 0), damaged(LZ4, |b| b.truncate(b.len() - 21))),
+                ((3, 0), damaged(ZLIB, |_| {})),
+            ],
+        );
+        let r = Region::open(&path, 0, 0).unwrap();
+        for lx in 0..3 {
+            let err = format!("{:#}", r.chunk(lx, 0).unwrap_err());
+            assert!(err.contains("decompression failed"), "chunk {lx}: {err}");
+        }
+        assert!(r.chunk(3, 0).unwrap().is_some());
     }
 
     #[test]

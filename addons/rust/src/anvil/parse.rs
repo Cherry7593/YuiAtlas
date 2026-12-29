@@ -15,6 +15,19 @@ use anyhow::{Result, bail};
 use super::nbt::{self, COMPOUND, Doc, LongArray, STRING, Tag};
 use crate::model::{Chunk, Name, Section};
 
+/// 1.13–1.17 wrapper compound around the chunk body.
+pub const LEVEL: &str = "Level";
+/// Every chunk body field the map reads, at the root and inside [`LEVEL`]; all others are dropped while
+/// decompressing. Keep identical to `ChunkNbtParser.MAP_FIELDS`: both sides must reject the same chunks.
+pub const MAP_FIELDS: [&str; 6] = [
+    "DataVersion",
+    "xPos",
+    "zPos",
+    "Status",
+    "sections",
+    "Sections",
+];
+
 pub const AIR: &str = "minecraft:air";
 pub const BLOCKS: usize = 4096;
 pub const BIOMES: usize = 64;
@@ -33,7 +46,7 @@ pub fn parse_chunk(buf: &[u8]) -> Result<Option<Chunk>> {
     let root = nbt::root(buf)?; // validates the entire document
     let d = Doc::new(buf);
     let [level, r_status, r_sections, r_sections_old] =
-        d.get(Some(root), ["Level", "Status", "sections", "Sections"])?;
+        d.get(Some(root), [LEVEL, "Status", "sections", "Sections"])?;
     let (b_status, b_sections, b_sections_old) = match d.compound(level) {
         Some(level) => {
             let [s, a, b] = d.get(Some(level), ["Status", "sections", "Sections"])?;
