@@ -4,6 +4,8 @@ import { parseMarker, shapeContains, type ShapeMarker } from '../src/ext/markerS
 import { ExtOverlay, popupCorner } from '../src/ext/overlay';
 import { Camera } from '../src/render/camera';
 import type { Vec3 } from '../src/render/math';
+import { HEALTH_LAYER, parseHealth, regionLayer } from '../src/ui/health';
+import { setLocale } from '../src/ui/i18n';
 import { MapInput, type MapPress } from '../src/ui/input';
 
 /** Just enough DOM for the overlay: a node tree with text, attributes and handlers. */
@@ -67,7 +69,7 @@ beforeEach(() => {
   store.setWorld('world');
   overlay = new ExtOverlay(store, () => {}, toast);
 });
-afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+afterEach(() => { setLocale('zh-CN', null); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('coordinate popup', () => {
   it('shows the picked block (negatives floored), copies it and hands focus back to the map', async () => {
@@ -198,6 +200,52 @@ describe('structures and biome regions', () => {
     store.setServer('world', [{ id: 'b', label: 'B', markers: [flat('r', square(0, 0, 4))] }]);
     update();
     expect(popup().hidden).toBe(true);
+  });
+
+  it('offers a link only for markers that carry a safe one, never for a picked block', async () => {
+    store.addClient('s', { label: 'S', markers: [
+      flat('own', square(0, 0, 10), { link: 'https://wiki.example/own' }),
+      flat('text', square(100, 0, 10), { detail: '介绍：https://wiki.example/text。' }),
+      flat('bad', square(200, 0, 10), { link: 'javascript:alert(1)' }),
+    ] });
+    update();
+    const link = one('ext-link') as El & { href?: string };
+    overlay.area(down(5, 5)); expect([link.hidden, link.href]).toEqual([false, 'https://wiki.example/own']);
+    overlay.area(down(105, 5)); expect([link.hidden, link.href]).toEqual([false, 'https://wiki.example/text']);
+    overlay.area(down(205, 5)); expect(link.hidden).toBe(true);
+    overlay.area(down(5, 5));
+    await overlay.ground(async () => [1, 2, 3]);
+    expect(link.hidden).toBe(true);
+  });
+
+  it('opens the smallest of overlapping server regions and keeps it across samples', () => {
+    const region = (centerX: number, half: number, tps: number) => ({ world: 'world', centerX, centerZ: 0, minX: centerX - half, maxX: centerX + half - 1,
+      minZ: -half, maxZ: half - 1, tps, mspt: 10, utilisation: 0.1, chunks: 1, players: 0, entities: 0 });
+    const sample = (tps: number) => store.addClient(HEALTH_LAYER, regionLayer(parseHealth({
+      folia: true, sampledAtMs: 1, globalTps: 20, globalMspt: 1, regions: [region(0, 50, tps), region(10, 500, 5)] })!, 'world', true));
+    sample(19.5); update();
+    overlay.area(down(3, 4));
+    expect(popup().textContent).toContain('TPS 19.5');
+    expect(one('ext-xyz').textContent).toBe('3 ~ 4');
+    sample(18); update();
+    expect([popup().hidden, popup().textContent.includes('TPS 18.0'), one('ext-xyz').textContent]).toEqual([false, true, '3 ~ 4']);
+  });
+
+  it('opens a listed region by id on its anchor and stays there when it is redrawn', () => {
+    const zone = (s: number) => store.addClient('z', { label: 'Z', markers: [flat('zone', square(0, 0, s), { maxDistance: 1 })] });
+    zone(10); expect(overlay.openById('client:z/zone')).toBe(true);
+    update(); expect([popup().hidden, one('ext-xyz').textContent]).toEqual([false, '5 ~ 5']);
+    zone(40); update(); expect([popup().hidden, one('ext-xyz').textContent]).toEqual([false, '20 ~ 20']);
+  });
+
+  it('speaks the current language', async () => {
+    setLocale('en', null);
+    await overlay.ground(async () => null);
+    writeText.mockRejectedValue(new Error('denied'));
+    await overlay.ground(async () => [1, 2, 3]);
+    click(one('ext-copy')); await tick();
+    expect(toast.mock.calls.flat()).toEqual(['No ground here, try another spot', 'Copy failed, please copy it manually']);
+    expect(popup().attrs['aria-label']).toBe('Coords');
   });
 
   it('tests outlines like the canvas fill: concave notches, both windings, holes cut by a bridge', () => {

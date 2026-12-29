@@ -5,6 +5,42 @@ import org.tsl.yuiatlas.core.extract.Dimension
 import java.nio.file.Files
 import java.nio.file.Path
 
+/** Optional map page modules (`web.features`); published in `/api/v1/meta` as `features`. */
+data class WebFeatures(
+    val globalSearch: Boolean = true,
+    val themeToggle: Boolean = true,
+    val localeToggle: Boolean = true,
+    val altitude: Boolean = false,
+    val stats: Boolean = true,
+    val coordsCopy: Boolean = true,
+    /** Also a privacy switch: when `false` the server never publishes positions or player counts. */
+    val players: Boolean = true,
+    val markers: Boolean = true,
+    /** Off by default: it exposes TPS and the location of active regions to every visitor. */
+    val healthMonitor: Boolean = false,
+)
+
+/** Only effective while [WebFeatures.healthMonitor] is on. */
+data class HealthSettings(
+    val sampleIntervalSeconds: Long = 5,
+    /** Folia: publish the bounds and load of every active region. */
+    val showRegions: Boolean = true,
+)
+
+/** Presentation defaults and module switches forwarded to the map page. */
+data class WebUi(
+    /** `auto`, `zh-CN` or `en`. */
+    val locale: String = "auto",
+    /** `light`, `dark` or `system`. */
+    val theme: String = "light",
+    /** HTTP(S) URL or same-origin path; empty when not configured. */
+    val logoUrl: String = "",
+    /** Lowercase `#rrggbb`; empty when not configured. */
+    val accentColor: String = "",
+    val features: WebFeatures = WebFeatures(),
+    val health: HealthSettings = HealthSettings(),
+)
+
 data class WebSettings(
     val enabled: Boolean,
     val bind: String,
@@ -16,6 +52,9 @@ data class WebSettings(
     val staticOverrideDir: Path?,
     /** Page title shown in the browser tab and map header; empty means the web default `YuiAtlas 3D 地图`. */
     val title: String = "",
+    /** CSP `frame-ancestors` sources, validated and never empty. */
+    val frameAncestors: List<String> = AtlasConfig.DEFAULT_FRAME_ANCESTORS,
+    val ui: WebUi = WebUi(),
 )
 
 data class RenderSettings(
@@ -78,6 +117,9 @@ data class AtlasConfig(
         const val DEFAULT_PORT = 8125
         const val DEFAULT_BIND = "0.0.0.0"
         val DEFAULT_CORS_ORIGINS = listOf("*")
+        val DEFAULT_FRAME_ANCESTORS = listOf("'self'")
+        val WEB_LOCALES = listOf("auto", "zh-CN", "en")
+        val WEB_THEMES = listOf("light", "dark", "system")
         const val DEFAULT_WORKER_THREADS = 2
         const val DEFAULT_FLUSH_INTERVAL_SECONDS = 60L
         const val DEFAULT_COMPACT_DEAD_RATIO = 0.35
@@ -89,6 +131,14 @@ data class AtlasConfig(
         private const val DEFAULTS_KEY = "default"
         private val AVATAR_URL = Regex("https?://[^\\s/?#]+\\S*", RegexOption.IGNORE_CASE)
         private val PUBLIC_URL = Regex("https?://[^\\s/?#]+(/[^\\s?#]*)?", RegexOption.IGNORE_CASE)
+
+        /** Absolute HTTP(S), `./…` or `/…` but not `//…`; browsers read `\` as `/`, so it is rejected everywhere. */
+        private val LOGO_URL = Regex("(https?://([^\\s\\p{Cntrl}\\\\/?#]+)|\\./|/(?!/))[^\\s\\p{Cntrl}\\\\]*", RegexOption.IGNORE_CASE)
+        private val ACCENT_COLOR = Regex("#[0-9a-fA-F]{6}")
+        /** `https://` + the longest DNS name + `:65535`. */
+        private const val MAX_ORIGIN_LENGTH = 8 + 253 + 6
+        private const val HOST_LABEL = "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+        private val FRAME_ORIGIN = Regex("https?://$HOST_LABEL(\\.$HOST_LABEL)*(:([0-9]{1,5}))?")
 
         /**
          * @param dataFolder plugin data folder; relative paths (vanilla jar, resource packs, static override dir) resolve against it.
@@ -125,6 +175,8 @@ data class AtlasConfig(
                         warn("配置 web.title 过长（$length 字符），已截断为前 $MAX_TITLE_LENGTH 个字符")
                     }
                 },
+                frameAncestors = frameAncestors(root, r, warn),
+                ui = webUi(root, r, warn),
             )
 
             val render = RenderSettings(
@@ -179,6 +231,78 @@ data class AtlasConfig(
             return AtlasConfig(web, render, resources, live, defaults, overrides)
         }
 
+        private fun webUi(root: ConfigurationSection, r: ConfigReader, warn: (String) -> Unit): WebUi {
+            r.expectSection(root, "web.features")
+            r.expectSection(root, "web.health")
+            val features = WebFeatures()
+            val health = HealthSettings()
+            fun feature(key: String, def: Boolean) = r.bool(root, "web.features.$key", def)
+            return WebUi(
+                locale = r.choice(root, "web.locale", WEB_LOCALES, "auto"),
+                theme = r.choice(root, "web.theme", WEB_THEMES, "light"),
+                logoUrl = r.string(root, "web.logo-url", "").let { url ->
+                    if (url.isEmpty() || isLogoUrl(url)) url
+                    else "".also { warn("配置 web.logo-url 无效，需为 http(s) 地址或以 ./、/ 开头的站内路径，已改为未配置") }
+                },
+                accentColor = r.string(root, "web.accent-color", "").let { color ->
+                    if (color.isEmpty() || ACCENT_COLOR.matches(color)) color.lowercase()
+                    else "".also { warn("配置 web.accent-color=$color 无效，格式为 #RRGGBB，已改为未配置") }
+                },
+                features = WebFeatures(
+                    globalSearch = feature("global-search", features.globalSearch),
+                    themeToggle = feature("theme-toggle", features.themeToggle),
+                    localeToggle = feature("locale-toggle", features.localeToggle),
+                    altitude = feature("altitude", features.altitude),
+                    stats = feature("stats", features.stats),
+                    coordsCopy = feature("coords-copy", features.coordsCopy),
+                    players = feature("players", features.players),
+                    markers = feature("markers", features.markers),
+                    healthMonitor = feature("health-monitor", features.healthMonitor),
+                ),
+                health = HealthSettings(
+                    sampleIntervalSeconds = r.long(
+                        root, "web.health.sample-interval-seconds", health.sampleIntervalSeconds, 1L..60L,
+                    ),
+                    showRegions = r.bool(root, "web.health.show-regions", health.showRegions),
+                ),
+            )
+        }
+
+        /** Fails closed: an empty list, or one whose entries are all invalid, forbids embedding. */
+        private fun frameAncestors(root: ConfigurationSection, r: ConfigReader, warn: (String) -> Unit): List<String> {
+            val path = "web.frame-ancestors"
+            val raw = root.get(path) ?: return DEFAULT_FRAME_ANCESTORS
+            if (raw !is List<*> && raw !is String) {
+                warn("配置 $path 需要字符串列表，已改用 'self'")
+                return DEFAULT_FRAME_ANCESTORS
+            }
+            val sources = r.stringList(root, path).mapNotNull { item ->
+                val source = item.lowercase()
+                when {
+                    // YAML strips the quotes of a plain 'self' / 'none' entry.
+                    source.trim('\'') == "self" -> "'self'"
+                    source.trim('\'') == "none" -> "'none'"
+                    isFrameOrigin(source) -> source
+                    else -> null.also { warn("配置 $path 中的 $item 无效，只支持 'self'、'none' 或 http(s)://域名[:端口]，已忽略") }
+                }
+            }.distinct()
+            return if (sources.isEmpty() || "'none'" in sources) listOf("'none'") else sources
+        }
+
+        private fun isLogoUrl(url: String): Boolean {
+            val match = LOGO_URL.matchEntire(url) ?: return false
+            val authority = match.groupValues[2]
+            return authority.isEmpty() || HttpOrigins.parseAuthority(authority) != null
+        }
+
+        private fun isFrameOrigin(source: String): Boolean {
+            // Also bounds the regex: its repeated labels recurse once per label.
+            if (source.length > MAX_ORIGIN_LENGTH) return false
+            val match = FRAME_ORIGIN.matchEntire(source) ?: return false
+            val port = match.groupValues.last()
+            return port.isEmpty() || port.toInt() in 1..65535
+        }
+
         private fun resolve(base: Path, raw: String): Path {
             val p = Path.of(raw.trim())
             return (if (p.isAbsolute) p else base.resolve(p)).normalize()
@@ -203,6 +327,20 @@ private class ConfigReader(private val warn: (String) -> Unit) {
         val v = sec.get(path) ?: return def
         if (v is ConfigurationSection || v is List<*>) return def.also { invalid(path, v, def) }
         return v.toString().trim()
+    }
+
+    /** One of [options], ignoring case and treating `_` as `-`; blank means [def]. */
+    fun choice(sec: ConfigurationSection, path: String, options: List<String>, def: String): String {
+        val raw = string(sec, path, def).ifEmpty { return def }
+        val key = raw.replace('_', '-')
+        return options.firstOrNull { it.equals(key, ignoreCase = true) } ?: def.also {
+            warn("配置 $path=$raw 无效，可选 ${options.joinToString("、")}，已改用 $def")
+        }
+    }
+
+    fun expectSection(sec: ConfigurationSection, path: String) {
+        val v = sec.get(path) ?: return
+        if (v !is ConfigurationSection) warn("$path 不是有效的配置段，已使用默认值")
     }
 
     fun long(sec: ConfigurationSection, path: String, def: Long, range: LongRange, label: String = path): Long {

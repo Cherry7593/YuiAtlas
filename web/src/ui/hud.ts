@@ -1,12 +1,17 @@
-import type { WorldMeta, Player, Marker } from '../net/api';
+import type { WorldMeta, Player, Marker, WebFeatures } from '../net/api';
 import type { LiveStatus } from '../net/liveSocket';
 import type { Camera, ViewMode } from '../render/camera';
 import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
 import { copyText } from './clipboard';
+import { formatCoords, GlobalSearch, type Coords } from './globalSearch';
+import { HealthPanel, type HealthHost } from './healthPanel';
+import { localized, onLocale, t } from './i18n';
 import { MapInput, type MapPress, type observeViewport } from './input';
+import type { Place } from './placeIndex';
 import { Places } from './places';
 import { PanelTabs, PANES, type Pane } from './panelTabs';
+import { DEFAULT_FEATURES, localStore, readStored, writeStored } from './settings';
 
 import { applyTitle, clock, statsText } from './hudText';
 export { applyTitle, DEFAULT_TITLE, resolveTitle, statsText, type TitleTarget } from './hudText';
@@ -19,47 +24,39 @@ interface Callbacks {
   press?: MapPress;
   /** Only a player choice persists the preset and pins the guard. */
   quality?(q: Quality): void;
+  /** Opens the popup of an extension marker (`<layer key>/<marker id>`). */
+  openMarker?(key: string): void;
+  toggleTheme?(): void;
+  toggleLocale?(): void;
+  health?: HealthHost;
   /** Hardware-detected fallback quality used on first visit (when no saved preference exists). */
   defaultQuality?: Quality;
 }
 
-const STATUS: Record<LiveStatus, string> = { connecting: '连接中…', open: '实时已连接', closed: '连接已断开，正在重连' };
-const PANEL_LABEL = { open: '隐藏面板', closed: '展开面板' } as const;
-const COPY_LABEL = '复制坐标链接', COPIED_LABEL = '已复制链接';
-const COPY_FAILED = '复制失败，请检查浏览器剪贴板权限';
-const FOLLOW_LABEL = '跟随服务器';
 const HINT_KEY = 'yuiatlas.hint.dismissed';
 const QUALITY_KEY = 'yuiatlas.quality';
 const POWER_SAVE_KEY = 'yuiatlas.powerSave';
-const HINTS = { map: '左键平移 · 右键旋转 · 滚轮拉近 · 双击聚焦', fly: '左键转向 · WASD 飞行 · 空格上升 · Shift 下降' } as const;
-const TOUCH_HINTS = { map: '单指平移 · 双指缩放与旋转 · 双指上下滑动俯仰 · 双击聚焦', fly: '拖动环顾四周 · 方向键与上升下降按钮飞行' } as const;
-const HINT_LABEL = { open: '收起操作说明（?）', closed: '操作说明（?）' } as const;
+/** Listed extension markers appear in the place index under this key prefix. */
+const EXT_PLACE = 'marker:ext:';
 /** First-visit onboarding: the shortcut card folds itself away after this long. */
 const HINT_AUTO_MS = 12_000;
 const compact = () => window.matchMedia('(max-width: 760px)').matches;
 
 function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
-  if (!node) throw new Error(`地图页面缺少元素：${id}`);
+  if (!node) throw new Error(t('errorMissingElement', { id }));
   return node as T;
 }
-/** Typing targets keep `?` for themselves (own search box, YuiRoad search, selects …). */
-function editable(t: EventTarget | null): boolean {
-  return t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
-}
-function hintDismissed(): boolean {
-  try { return localStorage.getItem(HINT_KEY) === '1'; } catch { return false; }
-}
-function rememberHint(): void {
-  try { localStorage.setItem(HINT_KEY, '1'); } catch { /* private mode: dismiss for this visit only */ }
+/** Typing targets keep `?` and `/` for themselves (search boxes, extension fields, also inside a shadow root). */
+function editable(e: KeyboardEvent): boolean {
+  const target = e.composedPath()[0] ?? e.target;
+  return target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 }
 function parseQuality(v: string | null | undefined): Quality | null {
   return v === 'ultra' || v === 'fancy' || v === 'fast' ? v : null;
 }
 export function savedQuality(): Quality | null {
-  try {
-    return parseQuality(localStorage.getItem(QUALITY_KEY));
-  } catch { return null; }
+  return parseQuality(readStored(localStore(), QUALITY_KEY));
 }
 
 export class Hud {
@@ -96,25 +93,45 @@ export class Hud {
   private copiedTimer: number | undefined;
   private readonly copy = byId<HTMLButtonElement>('copy');
   private readonly toastEl = byId('toast');
+  private features: WebFeatures = DEFAULT_FEATURES;
+  private readonly search: GlobalSearch;
+  private readonly health: HealthPanel;
+  private title = '';
+  private link: LiveStatus = 'connecting';
+  /** The socket was open or failed before: a new attempt is a reconnect. */
+  private linked = false;
+  private showTime: () => void = () => {};
 
   constructor(private camera: Camera, callbacks: Callbacks,
     viewport: ReturnType<typeof observeViewport> = { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }) {
     const { signal } = this.events;
     this.input = new MapInput(this.canvas, camera, m => this.setMode(m), signal, viewport, callbacks.press);
-    this.places = new Places(p => {
+    const go = (place: Place) => {
       if (compact()) this.setPanel(false);
-      camera.flyTo([...p]); this.canvas.focus({ preventScroll: true });
+      camera.flyTo([...place.point]); this.canvas.focus({ preventScroll: true });
+      if (place.key.startsWith(EXT_PLACE)) callbacks.openMarker?.(place.key.slice(EXT_PLACE.length));
+    };
+    this.places = new Places(go, signal);
+    this.search = new GlobalSearch({
+      find: query => this.places.find(query),
+      place: go,
+      coords: c => this.jump(c),
+      leave: () => this.canvas.focus({ preventScroll: true }),
+    }, signal);
+    this.health = new HealthPanel(callbacks.health && {
+      ...callbacks.health,
+      go: (world, point) => { if (compact()) this.setPanel(false); callbacks.health!.go(world, point); this.canvas.focus({ preventScroll: true }); },
     }, signal);
     for (const button of this.modes) {
       const mode = button.dataset.mode;
       if (mode === 'orbit' || mode === 'top' || mode === 'fly') button.addEventListener('click', () => this.setMode(mode), { signal });
     }
 
-    // Category tabs: 查找 (default) / 图层 / 显示. Each pane scrolls on its own.
+    // Category tabs: 查找 (default) / 图层 / 监控 (when enabled) / 显示. Each pane scrolls on its own.
     this.tabs = new PanelTabs(
       Array.from(document.querySelectorAll<HTMLButtonElement>('#panel [role=tab][data-pane]')),
       Object.fromEntries(PANES.map(p => [p, byId(`pane-${p}`)])) as Record<Pane, HTMLElement>,
-      pane => { if (pane === 'find' && this.open) this.places.renderList(); },
+      () => this.paneShown(),
     );
 
     // Keep the world visible on first paint, even on wide screens.
@@ -129,6 +146,9 @@ export class Hud {
 
     this.world.addEventListener('change', () => { this.places.live([], [], this.world.value); callbacks.world(this.world.value); }, { signal });
     byId('spawn').addEventListener('click', () => { if (compact()) this.setPanel(false); callbacks.spawn(); this.canvas.focus({ preventScroll: true }); }, { signal });
+    byId('health-pill').addEventListener('click', () => { this.tabs.select('health'); this.setPanel(true); }, { signal });
+    byId('theme-toggle').addEventListener('click', () => { callbacks.toggleTheme?.(); this.syncTheme(); }, { signal });
+    byId('lang-toggle').addEventListener('click', () => callbacks.toggleLocale?.(), { signal });
     byId('compass').addEventListener('click', () => { camera.resetNorth(); this.canvas.focus({ preventScroll: true }); }, { signal });
     byId('zoom-in').addEventListener('click', () => camera.zoom(1 / 1.35, null), { signal });
     byId('zoom-out').addEventListener('click', () => camera.zoom(1.35, null), { signal });
@@ -137,8 +157,8 @@ export class Hud {
     this.copy.addEventListener('click', async () => {
       if (copying) return;
       copying = true;
-      try { await callbacks.copy(); if (signal.aborted) return; this.setCopied(true); this.toast(COPIED_LABEL); }
-      catch { if (!signal.aborted) this.toast(COPY_FAILED); }
+      try { await callbacks.copy(); if (signal.aborted) return; this.setCopied(true); this.toast(t('copiedLink')); }
+      catch { if (!signal.aborted) this.toast(t('copyFailed')); }
       finally { copying = false; }
     }, { signal });
 
@@ -147,11 +167,11 @@ export class Hud {
       this.canvas.focus({ preventScroll: true });
       // Use the last displayed integers, not a camera pose between HUD updates.
       const xyz = this.coordValues.slice(0, 3);
-      if (copyingCoords || !xyz.every(Number.isInteger)) return;
+      if (!this.features.coordsCopy || copyingCoords || !xyz.every(Number.isInteger)) return;
       const text = xyz.join(' ');
       copyingCoords = true;
-      try { await copyText(text); this.toast(`已复制坐标 ${text}`); }
-      catch { this.toast(COPY_FAILED); }
+      try { await copyText(text); this.toast(`${t('copiedCoords')} ${text}`); }
+      catch { this.toast(t('copyFailed')); }
       finally { copyingCoords = false; }
     }, { signal });
 
@@ -160,28 +180,93 @@ export class Hud {
     shadows.addEventListener('change', () => { this.shadows = shadows.checked; }, { signal });
     this.shadows = shadows.checked;
     const powerSave = byId<HTMLInputElement>('power-save');
-    try { this.powerSave = localStorage.getItem(POWER_SAVE_KEY) === '1'; } catch { /* storage unavailable */ }
+    this.powerSave = readStored(localStore(), POWER_SAVE_KEY) === '1';
     powerSave.checked = this.powerSave;
     powerSave.addEventListener('change', () => {
       this.powerSave = powerSave.checked;
-      try { localStorage.setItem(POWER_SAVE_KEY, this.powerSave ? '1' : '0'); } catch { /* this visit only */ }
+      writeStored(localStore(), POWER_SAVE_KEY, this.powerSave ? '1' : '0');
     }, { signal });
     this.initQuality(callbacks);
 
-    // Shortcut card: folded by default; `?` (dock button or key) unfolds it above the mode dock.
-    this.hintToggle.addEventListener('click', () => this.setHint(this.hint.hidden !== false), { signal });
+    // Shortcut card: folded by default; `?` (panel button or key) unfolds it above the mode dock.
+    this.hintToggle.addEventListener('click', () => {
+      const open = this.hint.hidden !== false;
+      if (open && compact()) this.setPanel(false); // the sheet would cover the card
+      this.setHint(open);
+    }, { signal });
     byId('hint-close').addEventListener('click', () => { this.setHint(false); this.canvas.focus({ preventScroll: true }); }, { signal });
     document.addEventListener('keydown', e => {
-      if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey && !editable(e.target)) { e.preventDefault(); this.setHint(this.hint.hidden !== false); return; }
-      if (e.key === 'Escape' && !this.hint.hidden && this.hint.contains(document.activeElement)) { this.setHint(false); this.hintToggle.focus(); }
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (e.key === '?' && plain && !editable(e)) { e.preventDefault(); this.setHint(this.hint.hidden !== false); return; }
+      if (e.key === '/' && plain && this.features.globalSearch && !editable(e)) { e.preventDefault(); this.search.focus(); return; }
+      if (e.key === 'Escape' && !this.hint.hidden && this.hint.contains(document.activeElement)) {
+        this.setHint(false); (this.open ? this.hintToggle : this.canvas).focus({ preventScroll: true });
+      }
     }, { signal });
-    if (hintDismissed()) this.setHint(false, false);
+    if (readStored(localStore(), HINT_KEY) === '1') this.setHint(false, false);
     else {
       this.setHint(true, false);
       this.hintTimer = window.setTimeout(() => this.setHint(false), HINT_AUTO_MS);
     }
 
     this.syncMode();
+    this.syncTheme();
+    onLocale(() => this.refreshText(), signal);
+    for (const type of ['online', 'offline']) window.addEventListener(type, () => this.status(this.link), { signal });
+  }
+
+  /** Applies the server's module switches (on every `/meta` refresh). */
+  configure(features: WebFeatures): void {
+    this.features = features;
+    this.search.enabled = features.globalSearch;
+    byId('theme-toggle').hidden = !features.themeToggle;
+    byId('lang-toggle').hidden = !features.localeToggle;
+    byId('coord-badge').dataset.altitude = String(features.altitude);
+    this.stats.hidden = !features.stats;
+    byId<HTMLButtonElement>('copy-coords').disabled = !features.coordsCopy;
+    this.places.configure({ player: features.players, marker: features.markers });
+    this.search.refresh();
+    byId('show-players-row').hidden = !features.players;
+    byId('show-markers-row').hidden = !features.markers;
+    this.health.configure({ enabled: features.healthMonitor, showRegions: features.healthShowRegions, players: features.players });
+    this.tabs.setHidden('health', !features.healthMonitor);
+    this.tabs.setHidden('find', !features.players && !features.markers);
+    this.syncHint();
+  }
+
+  /** Latest report from the live socket (raw; ignored while monitoring is off). */
+  healthReport(raw: unknown): void { this.health.update(raw); }
+
+  private refreshText(): void {
+    this.setTitle(this.title);
+    this.status(this.link);
+    this.setPanelTitle();
+    this.setCopied(this.copy.dataset.done === 'true');
+    this.syncTheme(); this.syncHint(); this.showTime();
+    this.places.refreshText(); this.search.refresh(); this.health.render();
+    this.statsAt = -Infinity;
+  }
+
+  /** The theme button names the theme it switches to. */
+  syncTheme(): void {
+    const dark = document.documentElement.dataset.theme === 'dark', button = byId('theme-toggle');
+    button.title = t(dark ? 'themeToLight' : 'themeToDark');
+    button.querySelector('use')?.setAttribute('href', dark ? '#sun' : '#moon');
+    const label = button.querySelector('.label');
+    if (label) label.textContent = t(dark ? 'themeLight' : 'themeDark');
+  }
+
+  private jump(c: Coords): void {
+    if (compact()) this.setPanel(false);
+    const y = c.y ?? this.camera.focus()[1];
+    this.camera.flyTo([c.x, Math.max(-128, Math.min(y, 700)), c.z]);
+    this.toast(`${t('jumpedCoords')} ${formatCoords(c)}`);
+  }
+
+  private paneShown(): void {
+    if (!this.open) return;
+    if (this.tabs.current === 'find') this.places.renderList();
+    else if (this.tabs.current === 'health') void this.health.opened();
   }
 
   dispose(): void {
@@ -200,25 +285,29 @@ export class Hud {
     const options = list.map(w => {
       const o = document.createElement('option'); o.value = w.id; o.textContent = w.displayName || w.id; return o;
     });
-    if (!options.length) { const o = document.createElement('option'); o.value = ''; o.textContent = '暂无世界'; options.push(o); }
+    if (!options.length) { const o = document.createElement('option'); o.value = ''; localized(o, 'worldEmpty'); options.push(o); }
     const next = options.find(o => o.value === selected)?.value ?? options[0]!.value;
     if (next !== this.world.value) { this.places.live([], [], next); this.input.endPress(); }
     this.world.replaceChildren(...options); this.world.value = next; this.world.disabled = !list.length;
     byId<HTMLButtonElement>('spawn').disabled = !list.length;
+    this.health.setWorld(next || null);
   }
 
   status(s: LiveStatus): void {
-    const el = byId('sync'); el.dataset.state = s;
-    const text = STATUS[s];
+    this.link = s;
+    const el = byId('sync'), offline = s !== 'open' && (navigator.onLine === false || this.events.signal.aborted);
+    if (s !== 'connecting') this.linked = true;
+    el.dataset.state = offline ? 'closed' : s;
+    const text = t(s === 'open' ? 'syncLive' : offline ? 'syncOffline' : this.linked ? 'syncReconnecting' : 'syncConnecting');
     if (el.textContent !== text) el.textContent = text;
   }
 
   setAvatarUrl(template: string): void { this.places.avatarUrl = template; }
 
-  /** Applies the server-configured `web.title`; blank keeps [DEFAULT_TITLE]. */
-  setTitle(title: string): void { applyTitle(document, title); }
+  /** Applies the server-configured `web.title`; blank keeps the localized default. */
+  setTitle(title: string): void { this.title = title; applyTitle(document, title); }
 
-  live(players: readonly Player[], markers: readonly Marker[], world: string, listed?: readonly Marker[]): void { this.places.live(players, markers, world, listed); }
+  live(players: readonly Player[], markers: readonly Marker[], world: string, listed?: readonly Marker[]): void { this.places.live(players, markers, world, listed); this.search.refresh(); }
 
   notice(kind: string, text: string): void {
     const el = byId('notice'); el.dataset.kind = kind; el.textContent = text; el.hidden = !text;
@@ -228,14 +317,17 @@ export class Hud {
     const chips = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-time]'));
     const slider = byId<HTMLInputElement>('time'), out = byId<HTMLOutputElement>('time-out');
     const wrap = slider.closest<HTMLElement>('.slider');
-    const set = (t: number | null) => {
-      this.time = t;
-      if (t !== null) slider.value = String(t);
-      const key = t === null ? '' : String(t);
+    const set = (time: number | null) => {
+      this.time = time;
+      if (time !== null) slider.value = String(time);
+      const key = time === null ? '' : String(time);
       for (const c of chips) c.setAttribute('aria-pressed', String(c.dataset.time === key));
-      const text = t === null ? FOLLOW_LABEL : clock(t);
+      this.showTime();
+      if (wrap) wrap.dataset.following = String(time === null);
+    };
+    this.showTime = () => {
+      const text = this.time === null ? t('timeFollow') : clock(this.time);
       out.textContent = text; slider.setAttribute('aria-valuetext', text);
-      if (wrap) wrap.dataset.following = String(t === null);
     };
     for (const c of chips) c.addEventListener('click', () => set(c.dataset.time ? Number(c.dataset.time) : null), { signal: this.events.signal });
     slider.addEventListener('input', () => set(Number(slider.value)), { signal: this.events.signal });
@@ -248,7 +340,7 @@ export class Hud {
       const quality = parseQuality(c.dataset.quality);
       if (quality) c.addEventListener('click', () => {
         this.setQuality(quality);
-        try { localStorage.setItem(QUALITY_KEY, quality); } catch { /* private mode: this visit only */ }
+        writeStored(localStore(), QUALITY_KEY, quality);
         callbacks.quality?.(quality);
       }, { signal: this.events.signal });
     }
@@ -264,11 +356,9 @@ export class Hud {
 
   private setCopied(done: boolean): void {
     clearTimeout(this.copiedTimer);
-    const button = this.copy, label = button.querySelector('.label'), icon = button.querySelector('use');
-    const text = done ? COPIED_LABEL : COPY_LABEL;
-    button.title = text;
-    if (label) label.textContent = text;
-    icon?.setAttribute('href', done ? '#check' : '#link');
+    const button = this.copy;
+    button.title = t(done ? 'copiedLink' : 'copyLinkTitle');
+    button.querySelector('use')?.setAttribute('href', done ? '#check' : '#link');
     button.dataset.done = String(done);
     if (done) this.copiedTimer = window.setTimeout(() => this.setCopied(false), 2000);
   }
@@ -286,8 +376,7 @@ export class Hud {
     clearTimeout(this.hintTimer);
     this.hint.hidden = !open;
     this.hintToggle.setAttribute('aria-expanded', String(open));
-    this.hintToggle.title = open ? HINT_LABEL.open : HINT_LABEL.closed;
-    if (!open && remember) rememberHint();
+    if (!open && remember) writeStored(localStore(), HINT_KEY, '1');
   }
 
   private setPanel(open: boolean): void {
@@ -297,16 +386,17 @@ export class Hud {
     this.panelEl.inert = !open;
     // The visible label stays the short 「面板」; state lives in aria-expanded and the tooltip.
     this.toggle.setAttribute('aria-expanded', String(open));
-    this.toggle.title = open ? PANEL_LABEL.open : PANEL_LABEL.closed;
-    if (open && this.tabs.current === 'find') this.places.renderList();
+    this.setPanelTitle();
+    this.paneShown();
   }
+
+  private setPanelTitle(): void { this.toggle.title = t(this.open ? 'panelToggleOpen' : 'panelToggleClosed'); }
 
   private setMode(mode: ViewMode): void {
     const changed = this.camera.mode !== mode;
     this.camera.setMode(mode); this.syncMode(); this.canvas.focus({ preventScroll: true });
     if (changed && mode === 'fly') this.toast(window.matchMedia('(pointer: coarse)').matches
-      ? '拖动环顾四周，按住方向键与上升下降按钮飞行'
-      : '点击地图锁定鼠标，WASD 飞行，Space 上升，Shift 下降，Ctrl 加速，Esc 释放');
+      ? t('flyToastTouch') : t('flyToast'));
   }
 
   private syncMode(): void {
@@ -315,9 +405,15 @@ export class Hud {
     this.mode = m; this.canvas.dataset.mode = m; this.input.reset();
     for (const button of this.modes) button.setAttribute('aria-pressed', String(button.dataset.mode === m));
     byId('flight').hidden = m !== 'fly';
-    const hints = window.matchMedia('(hover: none) and (pointer: coarse)').matches ? TOUCH_HINTS : HINTS;
-    byId('hint-text').textContent = m === 'fly' ? hints.fly : hints.map;
+    this.syncHint();
     if (m !== 'fly' && document.pointerLockElement === this.canvas) document.exitPointerLock();
+  }
+
+  private syncHint(): void {
+    const touch = window.matchMedia('(hover: none) and (pointer: coarse)').matches, fly = this.mode === 'fly';
+    byId('hint-text').textContent = t(fly ? touch ? 'hintFlyTouch' : 'hintFly' : touch ? 'hintTouch' : 'hintText');
+    // No `/` shortcut without the search box.
+    byId('hint-keys').textContent = t('hintKeys').split(' · ').filter(k => this.features.globalSearch || !k.startsWith('/ ')).join(' · ');
   }
 
   get needsUpdate(): boolean { return this.places.needsProjection || this.statsAt === -Infinity; }

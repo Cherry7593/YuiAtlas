@@ -41,7 +41,7 @@ describe('LoadingSplash', () => {
     expect(splash.active).toBe(true);
     splash.setStage('resources');
     expect(stage.textContent).toBe('正在载入方块纹理…');
-    splash.setMessage('网络不稳，正在重试');
+    splash.setMessage(() => '网络不稳，正在重试');
     expect(stage.textContent).toBe('网络不稳，正在重试');
     splash.setStage('terrain');
     expect(stage.textContent).toBe('正在铺开地形…');

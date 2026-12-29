@@ -38,6 +38,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
                    bakeGate: BakedResourceManager.CacheDir = BakedResourceManager.CacheDir(),
                    private val avatarUrl: String = "",
                    private val title: String = "",
+                   private val ui: WebUi = WebUi(),
+                   private val healthSource: HealthSource? = null,
                    private val cancelled: () -> Boolean = { false }) : AtlasApi, AutoCloseable {
     @Volatile private var closed = false
     private val json = com.google.gson.GsonBuilder().serializeNulls().create()
@@ -51,6 +53,9 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     private val shardMetas = ConcurrentHashMap<String, Map<Pair<Int, Int>, ShardMeta>>()
     @Volatile private var online: List<LivePlayer> = emptyList()
     @Volatile private var http: AtlasHttpServer? = null
+    /** Latest immutable report; null until the first sample. Only written by [healthMonitor]'s thread. */
+    @Volatile private var health: ServerHealth? = null
+    @Volatile private var healthMonitor: HealthMonitor? = null
     /** 2D 俯视瓦片：后台低优先级线程生成，缓存落在 `data/overview/<world>/` */
     private val overviewTiles = OverviewService(data.resolve("overview"), warn = warn)
     private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon().name("YuiAtlas-resources").factory())
@@ -69,7 +74,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     }
 
     /** Throws [GenerationCancelledException] when the generation is cancelled between stages; the caller then [close]s. */
-    fun start(bind: String, port: Int, cors: List<String>, token: String, staticDir: Path?, enabled: Boolean) {
+    fun start(bind: String, port: Int, cors: List<String>, token: String, staticDir: Path?, enabled: Boolean,
+              frameAncestors: List<String> = AtlasConfig.DEFAULT_FRAME_ANCESTORS) {
         for (w in worlds.values) {
             checkLive("inspecting world ${w.id}")
             try { inspect(w) } catch (_: NoSuchFileException) {
@@ -82,13 +88,16 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         checkLive("binding HTTP")
         if (enabled) {
             // Assigned before start() so close() always releases a bound port.
-            val server = AtlasHttpServer(bind, port, cors, token, staticDir, this)
+            val server = AtlasHttpServer(bind, port, cors, token, staticDir, this, frameAncestors = frameAncestors)
             http = server
             server.start()
         }
         checkLive("starting the pipeline")
         extensions.attach(onMarkerSets)
         pipeline.start()
+        if (enabled && ui.features.healthMonitor && healthSource != null) {
+            healthMonitor = HealthMonitor(ui.health.sampleIntervalSeconds, healthSource, warn, ::publishHealth).also { it.start() }
+        }
         if (enabled) for (w in worlds.values) (w.store as? ShardedVmapStore)?.let { overviewTiles.warm(w.id, it) }
         packWatch.scheduleWithFixedDelay({
             if (stale()) return@scheduleWithFixedDelay
@@ -166,8 +175,9 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
             pendingSets.remove(world) // closing
         }
     }
+    /** With `web.features.players` off nothing is ever stored, so no route or push can expose a position or count. */
     fun updatePlayers(players: List<LivePlayer>) {
-        if (stale()) return
+        if (stale() || !ui.features.players) return
         val next = players.filter { it.world in worlds }.sortedBy { it.uuid }
         if (next != online) { online = next; emit("players", "players" to next) }
     }
@@ -177,6 +187,16 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         if (id in worlds && weather.put(id, next) != next) emit("world_state", "world" to id, "time" to time,
             "raining" to raining, "thundering" to thundering)
     }
+    /** Runs on the monitor thread, never on a server or request thread. */
+    private fun publishHealth(sample: HealthSample) {
+        if (stale()) return
+        val report = ServerHealth.of(sample, online, worlds.mapValues { it.value.displayName }, ui.health.showRegions,
+            System.currentTimeMillis())
+        health = report
+        emit("server_health", "health" to report)
+    }
+    private fun currentHealth(): ServerHealth? =
+        if (ui.features.healthMonitor) health ?: ServerHealth.pending(online.size) else null
     fun worldStats() = stats.values.sortedBy { it.id }
     override fun baked() = resources.current()
     override fun map(world: String) = worlds[world]?.store
@@ -186,16 +206,29 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     override fun extAsset(namespace: String, path: String) = extensions.web.asset(namespace, path)
     override fun overview() = overviewTiles
     override fun players(): String = json.toJson(online)
+    override fun health(): String? = currentHealth()?.let(json::toJson)
+    private val featuresMeta = ui.features.run {
+        mapOf("globalSearch" to globalSearch, "themeToggle" to themeToggle, "localeToggle" to localeToggle,
+            "altitude" to altitude, "stats" to stats, "coordsCopy" to coordsCopy, "players" to players,
+            "markers" to markers, "healthMonitor" to healthMonitor, "healthShowRegions" to ui.health.showRegions)
+    }
     override fun meta(): String = json.toJson(mapOf("version" to version, "serverName" to serverName,
-        "title" to title, "avatarUrl" to avatarUrl, "resourcesHash" to baked().hash, "worlds" to worldStats(), "onlinePlayers" to online.size,
+        "title" to title, "avatarUrl" to avatarUrl, "locale" to ui.locale, "theme" to ui.theme,
+        "logoUrl" to ui.logoUrl, "accentColor" to ui.accentColor, "healthEnabled" to ui.features.healthMonitor,
+        "features" to featuresMeta, "resourcesHash" to baked().hash, "worlds" to worldStats(), "onlinePlayers" to online.size,
         "timeMs" to System.currentTimeMillis()))
     override fun status(): String = pipeline.progress().let { progress ->
         json.toJson(mapOf("running" to progress.running, "version" to version, "queueSize" to progress.queueSize,
             "pipeline" to progress, "worlds" to worldStats(), "wsCount" to wsCount, "resourcePacks" to resources.packNames))
     }
-    override fun snapshot(): String = json.toJson(mapOf("type" to "snapshot", "version" to version, "players" to online,
-        "worlds" to worlds.keys.associateWith { weather[it] ?: Weather(0, false, false) },
-        "markers" to worlds.keys.associateWith(markerStore::list)))
+    override fun snapshot(): String = json.toJson(buildMap {
+        put("type", "snapshot")
+        put("version", version)
+        put("players", online)
+        put("worlds", worlds.keys.associateWith { weather[it] ?: Weather(0, false, false) })
+        put("markers", worlds.keys.associateWith(markerStore::list))
+        currentHealth()?.let { put("health", it) }
+    })
 
     /**
      * Bounded; every executor is shut down even if an earlier step throws or the wait is interrupted.
@@ -205,12 +238,14 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         closed = true
         ShutdownSteps.run(listOf(
             ShutdownSteps.Step("detach") { extensions.detach(onMarkerSets) },
+            ShutdownSteps.Step("stop health monitor") { healthMonitor?.stop() },
             ShutdownSteps.Step("stop refresh") { packWatch.shutdown() },
             ShutdownSteps.Step("stop scans and captures") { pipeline.beginShutdown() },
             ShutdownSteps.Step("stop overview jobs") { overviewTiles.beginShutdown() },
             ShutdownSteps.Step("HTTP") { try { http?.close() } finally { http = null } },
             ShutdownSteps.Step("pipeline") { pipeline.close() },
             ShutdownSteps.Step("overview") { overviewTiles.close() },
+            ShutdownSteps.Step("health monitor") { healthMonitor?.close() },
             ShutdownSteps.Step("refresh drain") {
                 try {
                     if (!packWatch.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas resources: a refresh is still running at shutdown")

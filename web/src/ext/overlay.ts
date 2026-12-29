@@ -8,8 +8,9 @@ import type { Camera } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import type { Ray } from '../render/pick';
 import { copyText } from '../ui/clipboard';
+import { localized, onLocale, t } from '../ui/i18n';
 import type { LayerStore } from './layers';
-import { anchorOf, inRange, poiInRange, shapeContains, type PoiMarker, type ShapeMarker, type VectorMarker } from './markerSets';
+import { anchorOf, inRange, poiInRange, safeLink, shapeContains, type MapMarker, type PoiMarker, type ShapeMarker, type VectorMarker } from './markerSets';
 import { drawVectors, mayShow } from './vectorLayer';
 import { clipView, type Clip, type ClipView } from './vectorProjection';
 
@@ -18,7 +19,6 @@ const MAX_PINS = 400;
 const DOT_ANCHOR = 7;
 /** Popup clearance: to its point, to the viewport sides, and to the HUD rows along the top and bottom. */
 const POPUP_GAP = 14, POPUP_SIDE = 8, POPUP_BAR = 72;
-const COPY = '复制坐标', COPY_FAILED = '复制失败，请手动复制', NO_GROUND = '未选中地面，请换个位置';
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
   const n = document.createElement(tag); n.className = className; return n;
@@ -26,9 +26,17 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string):
 
 type Pin = { el: HTMLButtonElement; marker: PoiMarker; x: number; y: number; frame: number };
 type Project = (p: Vec3, out?: [number, number]) => [number, number] | null;
-/** The popup's subject: a marker (`key`) or, without one, a picked ground block. */
-type Open = { key: string | null; marker: PoiMarker | ShapeMarker | null; point: Vec3 };
+/**
+ * The popup's subject: a marker (`key`) or, without one, a picked ground block. `byId`: asked for from the search or a
+ * list, so it stays on the marker's anchor and shows even where the marker itself is culled by distance.
+ */
+type Open = { key: string | null; marker: MapMarker | null; point: Vec3; byId: boolean };
 type Toggle = { row: HTMLLabelElement; name: HTMLSpanElement; input: HTMLInputElement };
+
+const sameListed = (a: readonly Marker[], b: readonly Marker[]) => a.length === b.length && a.every((m, i) => {
+  const n = b[i]!;
+  return m.id === n.id && m.label === n.label && m.x === n.x && m.y === n.y && m.z === n.z;
+});
 
 /** Top-left corner of a w×h popup for the point (x, y): above it, else below, always inside the viewport. */
 export function popupCorner(x: number, y: number, w: number, h: number, viewW: number, viewH: number): [number, number] {
@@ -45,12 +53,15 @@ export class ExtOverlay {
   private canvas = node('canvas', 'ext-vectors');
   private ctx = this.canvas.getContext('2d');
   private pinLayer = node('div', 'ext-pins');
+  /** Above the player and marker labels, so they never cover the popup's buttons, but below third-party UI. */
+  private popupLayer = node('div', 'ext-layer');
   private popup = node('div', 'ext-popup glass');
   private popupTitle = node('strong', '');
   private popupDetail = node('p', '');
   /** Axis letters are CSS content, so selecting the values by hand copies just the coordinate. */
   private popupXyz = node('div', 'ext-xyz');
   private axes = ['X', 'Y', 'Z'].map(axis => { const n = node('b', ''); n.dataset.axis = axis; return n; });
+  private popupLink = node('a', 'ext-link');
   private popupSize: [number, number] = [0, 0];
   private toggles: HTMLElement;
   private toggleRows = new Map<string, Toggle>();
@@ -59,6 +70,8 @@ export class ExtOverlay {
   private vectors: VectorMarker[] = [];
   /** Clickable regions: flat outlines, in drawing order. */
   private areas: { key: string; m: ShapeMarker }[] = [];
+  /** Every marker of the visible layers by `<layer key>/<marker id>`. */
+  private markers = new Map<string, MapMarker>();
   private listedPlaces: Marker[] = [];
   private open: Open | null = null;
   /** A ground pick still loading the exact blocks. */
@@ -81,22 +94,26 @@ export class ExtOverlay {
     this.popup.setAttribute('role', 'dialog');
     this.popup.hidden = true;
     const close = node('button', 'close');
-    close.type = 'button'; close.textContent = '×'; close.setAttribute('aria-label', '关闭');
+    close.type = 'button'; close.textContent = '×'; close.setAttribute('aria-label', t('close')); close.dataset.i18nAria = 'close';
     const refocus = () => map.focus({ preventScroll: true });
     close.onclick = () => { this.close(); refocus(); };
-    const copy = node('button', 'ext-copy');
-    copy.type = 'button'; copy.textContent = COPY;
+    const foot = node('div', 'ext-foot'), copy = localized(node('button', 'ext-copy'), 'extPopupCopy');
+    copy.type = 'button';
     copy.onclick = () => { refocus(); void this.copy(); };
+    localized(this.popupLink, 'extPopupLink');
+    this.popupLink.target = '_blank'; this.popupLink.rel = 'noopener noreferrer';
     this.popupXyz.append(this.axes[0]!, ' ', this.axes[1]!, ' ', this.axes[2]!);
-    this.popup.append(this.popupTitle, this.popupDetail, this.popupXyz, copy, close);
-    this.pinLayer.append(this.popup);
+    foot.append(copy, this.popupLink);
+    this.popup.append(this.popupTitle, this.popupDetail, this.popupXyz, foot, close);
+    this.popupLayer.append(this.popup);
     this.layer.append(this.canvas, this.pinLayer);
     map.after(this.layer);
-    (document.getElementById('pins') ?? this.layer).after(this.root);
+    (document.getElementById('pins') ?? this.layer).after(this.popupLayer, this.root);
     this.toggles = document.getElementById('ext-layers')!;
     const { signal } = this.events;
     map.addEventListener('pointerdown', () => this.close(), { signal });
     map.addEventListener('dblclick', () => this.close(), { signal });
+    onLocale(() => { if (this.open) this.measure(); }, signal);
     document.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); }, { signal });
   }
 
@@ -104,7 +121,7 @@ export class ExtOverlay {
   dispose(): void {
     this.events.abort();
     this.close();
-    this.layer.remove();
+    this.layer.remove(); this.popupLayer.remove();
     this.toggles.replaceChildren();
     this.canvas.width = this.canvas.height = 0;
     this.pins.clear();
@@ -131,26 +148,30 @@ export class ExtOverlay {
     const layers = this.store.layers();
     const pois: { key: string; m: PoiMarker }[] = [], vectors: VectorMarker[] = [], listed: Marker[] = [];
     const areas: { key: string; m: ShapeMarker }[] = [];
+    const live = new Map<string, MapMarker>();
     for (const l of layers) {
       if (!l.visible) continue;
       for (const m of l.set.markers) {
         const key = `${l.key}/${m.id}`;
+        live.set(key, m);
         if (m.type === 'poi') pois.push({ key, m }); else vectors.push(m);
         if (m.type === 'shape' && m.maxY === null) areas.push({ key, m });
         if (m.listed) { const [x, y, z] = anchorOf(m); listed.push({ id: `ext:${key}`, label: m.label, x, y, z }); }
       }
     }
-    this.pois = pois; this.vectors = vectors; this.areas = areas; this.listedPlaces = listed;
-    const live = new Map(pois.map(p => [p.key, p.m]));
+    this.pois = pois; this.vectors = vectors; this.areas = areas; this.markers = live;
+    const changed = !sameListed(this.listedPlaces, listed);
+    // The same array while nothing changed: the place index is rebuilt per array (see PlaceIndex).
+    if (changed) this.listedPlaces = listed;
     for (const [key, pin] of this.pins) if (live.get(key) !== pin.marker) { pin.el.remove(); this.pins.delete(key); }
-    const { key, marker, point } = this.open ?? {};
-    if (key && point) {
-      const m = live.get(key) ?? areas.find(a => a.key === key)?.m;
-      if (!m || (m.type === 'shape' && !shapeContains(m, point[0], point[2]))) this.close();
-      else if (m !== marker) this.show(key, m, m.type === 'poi' ? anchorOf(m) : [point[0], m.minY, point[2]]);
+    if (this.open?.key) {
+      const { key, marker, point, byId } = this.open, m = live.get(key);
+      const clicked = !byId && m?.type === 'shape';
+      if (!m || (clicked && !shapeContains(m, point[0], point[2]))) this.close();
+      else if (m !== marker) this.show(key, m, clicked ? [point[0], m.minY, point[2]] : anchorOf(m), byId);
     }
     this.renderToggles();
-    this.listedChanged();
+    if (changed) this.listedChanged();
   }
 
   private renderToggles(): void {
@@ -220,9 +241,8 @@ export class ExtOverlay {
     for (const [key, pin] of this.pins) if (pin.frame !== frame) { pin.el.remove(); this.pins.delete(key); }
     if (this.open) {
       // The popup follows its point: hidden while that is off screen or its marker is culled by distance.
-      const { key, marker, point } = this.open;
-      const culled = marker && (marker.type === 'poi' ? !this.pins.has(key!) : !inRange(marker, eye));
-      const pos = culled ? null : project(point, this.pixel);
+      const { marker, point, byId } = this.open;
+      const pos = marker && !byId && !inRange(marker, eye) ? null : project(point, this.pixel);
       this.popup.hidden = !pos;
       if (pos) {
         const [x, y] = popupCorner(pos[0], pos[1], ...this.popupSize, w, h);
@@ -240,7 +260,7 @@ export class ExtOverlay {
       el.append(img);
     } else el.append(node('i', 'ext-dot'));
     el.onclick = e => { e.stopPropagation(); this.show(key, m, anchorOf(m)); };
-    this.pinLayer.insertBefore(el, this.popup);
+    this.pinLayer.append(el);
     const pin = { el, marker: m, x: NaN, y: NaN, frame: 0 };
     this.pins.set(key, pin);
     return pin;
@@ -258,6 +278,15 @@ export class ExtOverlay {
     }
   }
 
+  /** Opens the popup of a marker by `<layer key>/<marker id>` (the listed id without `ext:`); false when it is gone. */
+  openById(key: string): boolean {
+    if (this.store.version !== this.version) this.rebuild();
+    const m = this.markers.get(key);
+    if (!m) return false;
+    this.show(key, m, anchorOf(m), true);
+    return true;
+  }
+
   /** Opens the block `find` resolves, unless the map was pressed, closed or switched before that. */
   async ground(find: (signal: AbortSignal) => Promise<Vec3 | null>): Promise<void> {
     this.close();
@@ -266,29 +295,41 @@ export class ExtOverlay {
     try { point = await find(signal); }
     catch (err) { if (!signal.aborted) console.warn('YuiAtlas', err); }
     if (signal.aborted) return;
-    if (point) this.show(null, null, point); else this.toast(NO_GROUND);
+    if (point) this.show(null, null, point); else this.toast(t('pickNoGround'));
   }
 
-  private show(key: string | null, marker: PoiMarker | ShapeMarker | null, point: Vec3): void {
+  private show(key: string | null, marker: MapMarker | null, point: Vec3, byId = false): void {
     this.close();
-    this.open = { key, marker, point };
+    this.open = { key, marker, point, byId };
     this.popupTitle.textContent = marker?.label ?? '';
     this.popupTitle.hidden = !marker;
     this.popupDetail.textContent = marker?.detail ?? '';
     this.popupDetail.hidden = !marker?.detail;
-    this.popup.setAttribute('aria-label', marker?.label ?? COPY);
-    this.axes.forEach((n, i) => { n.textContent = i === 1 && marker?.type === 'shape' ? '~' : String(Math.floor(point[i]!)); });
+    this.popup.setAttribute('aria-label', marker?.label ?? t('kindCoord'));
+    if (marker) delete this.popup.dataset.i18nAria; else this.popup.dataset.i18nAria = 'kindCoord';
+    const link = marker && (marker.link ?? safeLink(marker.detail?.match(/https?:\/\/[^\s<>"'，。；）]+/i)?.[0]));
+    this.popupLink.hidden = !link;
+    if (link) this.popupLink.href = link;
+    const flat = marker?.type === 'shape' && marker.maxY === null;
+    this.axes.forEach((n, i) => { n.textContent = i === 1 && flat ? '~' : String(Math.floor(point[i]!)); });
     this.popup.hidden = false;
-    // Measured once per opening; following the camera only writes the transform.
+    this.measure();
+  }
+
+  /** Once per opening or language switch; following the camera only writes the transform. */
+  private measure(): void {
+    const { hidden } = this.popup; // off screen it has no size
+    this.popup.hidden = false;
     this.popupSize = [this.popup.offsetWidth, this.popup.offsetHeight];
+    this.popup.hidden = hidden;
     this.popupDirty = true;
   }
 
   private async copy(): Promise<void> {
     const open = this.open, text = this.axes.map(n => n.textContent).join(' ');
-    try { await copyText(text); this.toast(`已复制坐标 ${text}`); }
+    try { await copyText(text); this.toast(`${t('copiedCoords')} ${text}`); }
     catch {
-      this.toast(COPY_FAILED);
+      this.toast(t('copyFailedManual'));
       if (this.open === open) getSelection()?.selectAllChildren(this.popupXyz);
     }
   }

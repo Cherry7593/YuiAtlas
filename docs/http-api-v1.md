@@ -11,7 +11,8 @@
 - `HEAD` 保留条件请求语义但忽略 `Range` / `If-Range`；正常返回全长 `Content-Length`，不写实体。
 - 请求行最长 8 KiB，否则 `414`。头部合计最长 16 KiB 或超过 100 个，否则 `431`。从首字节到头读完限 10 秒。keep-alive 空闲 15 秒后关闭；单连接最多 1000 个请求。
 - 同时连接上限 256（含 WebSocket）。超出立即 `503`，`Retry-After: 5`，`Connection: close`。写阻塞超过 20 秒的连接会被掐断。
-- 每个成功或错误响应都带：`Date`（IMF-fixdate / GMT）、`Server: YuiAtlas`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Connection: keep-alive` 或 `close`。
+- 每个成功或错误响应都带：`Date`（IMF-fixdate / GMT）、`Server: YuiAtlas`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Content-Security-Policy: frame-ancestors …`、`Connection: keep-alive` 或 `close`。连接数超限时的 `503` 只带 `Content-Security-Policy` 与必要的实体头。
+- `frame-ancestors` 的取值来自 `web.frame-ancestors`，决定哪些站点能用 iframe 嵌入地图，默认 `'self'`（仅地图自身所在的源）。可填 `'self'`、`'none'` 或不带路径的 `http(s)://host[:port]`；含 `'none'`、列表为空或全部无效时输出 `'none'`。改动在 `/yuiatlas reload` 后对新响应生效。
 - JSON 的 `Content-Type` 为 `application/json; charset=utf-8`。错误体固定为 ASCII：
 
 ```json
@@ -32,6 +33,7 @@
 | `GET`/`HEAD` | `/api/v1/meta` | 无 | `no-cache` + 强 ETag | 公开元数据 |
 | `GET`/`HEAD` | `/api/v1/status` | Bearer（token 非空时） | `no-store` | 管线与运维快照 |
 | `GET`/`HEAD` | `/api/v1/players` | 无 | `no-store` | 在线玩家 |
+| `GET`/`HEAD` | `/api/v1/health` | 无 | `no-store` | 服务器性能快照，默认关闭（`404`），见 4.6 |
 | `GET`/`HEAD` | `/api/v1/resources/baked.json` | 无 | 见第 4 节 | 烘焙模型与贴图；可协商 gzip |
 | `GET`/`HEAD` | `/api/v1/resources/atlas/{i}.png?v={resourcesHash}` | 无 | 一年，`immutable` | 无损 PNG 图集页，见 4.4 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/markers` | 无 | `no-cache` + 强 ETag | 该世界标记数组 |
@@ -105,6 +107,23 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
   "serverName": "示例服",
   "title": "TSL 3D 地图",
   "avatarUrl": "https://minotar.net/helm/{uuid}/64",
+  "locale": "auto",
+  "theme": "light",
+  "logoUrl": "",
+  "accentColor": "",
+  "healthEnabled": false,
+  "features": {
+    "globalSearch": true,
+    "themeToggle": true,
+    "localeToggle": true,
+    "altitude": false,
+    "stats": true,
+    "coordsCopy": true,
+    "players": true,
+    "markers": true,
+    "healthMonitor": false,
+    "healthShowRegions": true
+  },
   "resourcesHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "onlinePlayers": 1,
   "timeMs": 1710000000000,
@@ -126,6 +145,14 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 
 - `title`（可选）：`web.title` 配置的网页标题（已去首尾空白、换行替换为空格、最多 64 个 Unicode 码点）。缺失或为空时前端显示默认的 `YuiAtlas 3D 地图`，旧客户端可忽略。
 - `avatarUrl`（可选）：`live.avatar-url` 指定的 HTTP(S) 头像图片模板。浏览器直接加载，替换 `{uuid}`（无连字符 32 位）、`{uuid-dashed}`（带连字符）和 `{name}`（URL 编码的玩家名）。缺失或为空时显示彩色首字母，旧客户端可忽略。
+- `locale`：`auto` | `zh-CN` | `en`，网页默认语言，`auto` 跟随浏览器。
+- `theme`：`light` | `dark` | `system`，网页默认主题。
+- `logoUrl`：HTTP(S) 地址，或以 `./`、`/` 开头的同源路径；空字符串表示未配置。
+- `accentColor`：小写 `#rrggbb`；空字符串表示未配置。
+- `features`：网页模块开关，对应 `web.features.*`。除 `players` 与 `healthMonitor` 外只影响前端展示，服务端路由不变。`healthShowRegions` 是 `web.health.show-regions` 的配置值，仅在 `healthMonitor` 为 `true` 时有意义。
+- `healthEnabled`：与 `features.healthMonitor` 相同。
+- `onlinePlayers`：已公开的玩家数；`features.players` 为 `false` 时恒为 `0`。
+- 以上新增字段在旧服务端缺失，客户端应按示例中的默认值处理。
 - `dimension`：`overworld` | `nether` | `end`。
 - `spawn`：三个 JSON number，世界坐标。
 - `etag`：该世界当前 VMAP 快照的强 ETag **字符串值（含引号）**，与 `map.vmap` 响应头 `ETag` 相同。
@@ -185,6 +212,8 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 ### 4.3 `GET /api/v1/players`
 
 `Cache-Control: no-store`，无 ETag。只含已配置世界中的玩家，按 `uuid` 排序。无人时为 `[]`。
+
+`web.features.players` 为 `false` 时服务端不采集也不公开玩家：本路由恒为 `[]`，`meta.onlinePlayers` 与 `/health` 的所有玩家数恒为 `0`，WebSocket `snapshot.players` 为 `[]` 且不推送 `players`。
 
 ```json
 [
@@ -252,6 +281,58 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 ```
 
 `id` 为标记标识（新标记为 UUID 前 8 位）。坐标为有限双精度。HTTP **不能**增删标记；变更只来自游戏内命令，并通过 `markers_updated` 推送（第 6 节）。单世界最多 10000 条；标签去空白后 1..64 字符且不含 CR/LF。
+
+### 4.6 `GET /api/v1/health`
+
+服务器性能快照。`Cache-Control: no-store`，无 ETag，不鉴权。仅当 `web.features.health-monitor` 为 `true` 时存在，否则 `404`。服务端每 `web.health.sample-interval-seconds` 秒（1..60，默认 5）在后台采样一次，请求只读最近一次的不可变结果，不会触发采样。
+
+```json
+{
+  "folia": true,
+  "regionCount": 12,
+  "onlinePlayers": 10,
+  "totalChunks": 3400,
+  "totalEntities": 5200,
+  "maxThreads": 16,
+  "totalUtil": 0.42,
+  "overallPercent": 2.63,
+  "globalTps": 20.0,
+  "globalMspt": 1.2,
+  "minTps": 19.9,
+  "medianTps": 20.0,
+  "maxTps": 20.0,
+  "minMspt": 0.1,
+  "medianMspt": 1.8,
+  "maxMspt": 12.4,
+  "sampledAtMs": 1700000000000,
+  "regions": [
+    {
+      "world": "world",
+      "worldName": "主世界",
+      "centerX": 0,
+      "centerZ": 0,
+      "minX": -512,
+      "maxX": 511,
+      "minZ": -512,
+      "maxZ": 511,
+      "tps": 20.0,
+      "mspt": 12.4,
+      "utilisation": 0.25,
+      "chunks": 400,
+      "players": 2,
+      "entities": 320
+    }
+  ]
+}
+```
+
+- 所有数值均为有限数，除方块坐标外不为负，无法取得时为 `0`。
+- `sampledAtMs`：采样时刻，epoch 毫秒。`0` 表示尚未完成首次采样，此时 TPS 为占位值 `20`，客户端应显示为等待数据。
+- `folia`：`true` 表示数据来自 Folia 区域统计，TPS、MSPT 与占用为最近 15 秒平均。Paper，或 Folia 内部结构不兼容时为 `false`：只有 `globalTps`、`globalMspt`、`onlinePlayers` 有效，最小/中位/最大值等于全局值，`regionCount`、`totalChunks`、`totalEntities`、`maxThreads`、`totalUtil`、`overallPercent` 为 `0`，`regions` 为 `[]`。此时 `globalTps` 取服务端 `getTPS()` 的第一项，`globalMspt` 取 `getAverageTickTime()`。
+- `totalUtil`：全部区域与全局刻的线程占用之和，`1` 等于占满一个线程。`overallPercent = totalUtil / maxThreads * 100`，`maxThreads` 为 `0` 时取 `0`。
+- 汇总值包含服务器全部世界；`regions` 只列出地图已启用的世界，因此条数可能少于 `regionCount`。`web.health.show-regions` 为 `false` 时 `regions` 为 `[]`，汇总值不变。
+- `regions` 按 `utilisation` 降序。`world` 与 `worldName` 对应 `/meta` 中 `worlds[]` 的 `id` 与 `displayName`。`min*`/`max*` 为含端点的方块坐标外包矩形，包含 Folia 的空缓冲区段；不规则区域的矩形可能互相重叠。`center*` 保证落在该区域内。
+- `onlinePlayers` 与 `regions[].players` 只统计 `/players` 已公开的玩家，不会暴露被 `live.hide-*` 隐藏的人。区域本身通常围绕玩家形成，需要隐藏大致位置时应关闭 `web.health.show-regions`。
 
 ## 5. `GET /api/v1/worlds/{world}/map.vmap`
 
@@ -530,7 +611,7 @@ ETag: "…"
 }
 ```
 
-`worlds` 的键是全部已配置世界。尚未收到动态更新时 `time` 为 `0`，天气为 `false`。`time` 是游戏刻，不是 `meta.timeMs`。
+`worlds` 的键是全部已配置世界。尚未收到动态更新时 `time` 为 `0`，天气为 `false`。`time` 是游戏刻，不是 `meta.timeMs`。性能监控开启时另带 `"health": {…}`，结构同 4.6；关闭时没有此字段。
 
 **players**（名单相对上次推送有变化才发）：
 
@@ -547,6 +628,14 @@ ETag: "…"
 ```
 
 这是动态游戏时间与天气的唯一推送通道。不要轮询 `/status` 取时间。断线期间的中间刻会丢，重连后的 `snapshot.worlds` 为当前值。
+
+**server_health**（性能监控开启时，每次采样后）：
+
+```json
+{"type": "server_health", "health": {"folia": true, "regionCount": 12, "regions": []}}
+```
+
+`health` 是与 4.6 结构相同的完整对象（上例省略了部分字段），整体替换。监控关闭时从不推送。
 
 **map_updated**（发布或 compact 之后）：
 
@@ -588,7 +677,7 @@ ETag: "…"
 {publicUrl}/?world={urlEncode(worldId)}&x={floor(x)}&y={floor(y)}&z={floor(z)}
 ```
 
-`x`/`y`/`z` 为坐标向下取整后的十进制整数，不是超区块坐标。前端只认这四个 query。例：
+`x`/`y`/`z` 为坐标向下取整后的十进制整数，不是超区块坐标。定位只认这四个 query。另可附加 `lang=zh-CN|en` 与 `theme=light|dark` 指定本次打开的语言与主题，优先于访客自己的选择和服务端默认值，其他取值忽略。例：
 
 ```text
 https://map.example.com/?world=world_nether&x=-13&y=64&z=200
@@ -600,7 +689,7 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
-- `/status` 与 `/players` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
+- `/status`、`/players` 与 `/health` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
 - 内置静态资源、`baked.json`、`/index`、`/coords`、`/shards` 与 `/marker-sets` 可协商 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。`/overview` 是已压缩的图片，不做传输压缩。
 - 分片世界里，世界 ETag、分片 ETag 和调色板 ETag 是三个不同的校验器；只有 `/frame`、`/macro` 同时接受分片与世界 ETag，其余路由只认自己那一个。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。
@@ -689,4 +778,4 @@ atlas.putMarkerSet("world", "roads", MarkerSetSpec("roads", "道路", "yuiroad",
 | `on(event, listener): () => void` | 事件：`ready`（参数为桥接对象；晚订阅也会异步收到一次）、`worldChanged`（新世界 id，在相机与数据已切到新世界后发出）、`cameraMove`（同 `getCamera()`，相机变化的帧才发）。监听器里再触发的事件排在当前事件之后，所有监听器看到的顺序一致。返回取消订阅函数；监听器抛错只记日志 |
 | `getOverlayRoot(): HTMLElement` | 铺满地图视口、自身不拦截指针的容器，挂扩展按钮与浮层；其直接子元素可接收点击 |
 
-侧边栏「图层」在存在可开关（`toggleable`）图层时多出对应开关，没有时不显示；开关状态在图层刷新与切换世界后保留。兴趣点点击弹出纯文本详情（`textContent`），折线与多边形画在地图上方的高 DPI 二维画布上，按距离裁切。
+侧边栏「图层」在存在可开关（`toggleable`）图层时多出对应开关，没有时不显示；开关状态在图层刷新与切换世界后保留。兴趣点点击或在顶栏搜索中选中任一 `listed` 标记，会弹出纯文本详情（`textContent`），底部带坐标与复制按钮；点击平面多边形（`maxY` 为空）同样弹出，坐标取点击处，高度未知记为 `~`。右键或长按地形会弹出该方块的坐标。`addClientLayer` 的标记可带可选字段 `link`；没有时取 `detail` 中的第一个网址。仅 `http(s):` 且不含账号信息的地址会显示「打开链接」，其余忽略。折线与多边形画在地图上方的高 DPI 二维画布上，按距离裁切。

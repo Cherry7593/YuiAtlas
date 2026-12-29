@@ -39,7 +39,10 @@ class AtlasHttpServer(
     private val limits: HttpLimits = HttpLimits(),
     private val logger: Logger = Logger.getLogger("YuiAtlas.http"),
     loader: ClassLoader = AtlasHttpServer::class.java.classLoader,
+    frameAncestors: List<String> = AtlasConfig.DEFAULT_FRAME_ANCESTORS,
 ) : AutoCloseable {
+    /** 每个响应都带；空列表等同禁止嵌入 */
+    private val securityPolicy = "frame-ancestors " + frameAncestors.ifEmpty { listOf("'none'") }.joinToString(" ")
     private val corsAny = cors.any { it.trim() == "*" }
     private val corsOrigins = cors.map(::normalizeOrigin).filter { it.isNotEmpty() && it != "*" }.toSet()
     private val corsEnabled = corsAny || corsOrigins.isNotEmpty()
@@ -238,6 +241,7 @@ class AtlasHttpServer(
             socket.soTimeout = 1_000
             val body = HttpStatus.errorBody(503)
             val head = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n" +
+                "Content-Security-Policy: $securityPolicy\r\n" +
                 "Content-Length: ${body.size}\r\nRetry-After: 5\r\nConnection: close\r\n\r\n"
             socket.getOutputStream().apply { write(head.toByteArray(ISO_8859_1) + body); flush() }
         } catch (_: IOException) {
@@ -266,7 +270,7 @@ class AtlasHttpServer(
                 if (!conn.input.awaitByte(idle) || state.get() != RUNNING) break
                 // 从收到请求首字节起计入活动请求：关闭时只断开空闲连接，忙的等有界 drain
                 conn.busy = true
-                val ex = HttpExchange(conn, activeRequests, running)
+                val ex = HttpExchange(conn, activeRequests, running, securityPolicy)
                 try {
                     val deadline = System.nanoTime() + limits.headerTimeoutMillis * 1_000_000
                     val req = try {
@@ -370,6 +374,10 @@ class AtlasHttpServer(
                 }
             }
             path == listOf("players") -> ex.sendJson(api.players(), CACHE_NONE, etag = false)
+            path == listOf("health") -> {
+                val body = api.health() ?: return ex.sendError(404)
+                ex.sendJson(body, CACHE_NONE, etag = false)
+            }
             path == listOf("resources", "baked.json") -> serveBaked(ex)
             path.size == 3 && path[0] == "resources" && path[1] == "atlas" -> serveAtlas(ex, path[2])
             path.size >= 3 && path[0] == "worlds" && path[1].isNotEmpty() -> worlds.serve(ex, path[1], path.subList(2, path.size))
@@ -516,6 +524,7 @@ class AtlasHttpServer(
                 .set("Upgrade", "websocket")
                 .set("Connection", "Upgrade")
                 .set("Sec-WebSocket-Accept", WebSocketCodec.acceptKey(key!!))
+                .set("Content-Security-Policy", securityPolicy)
             ex.committed = true
             ex.conn.output.write(handshake.encode())
             ex.conn.output.flush()

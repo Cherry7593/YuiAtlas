@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { applyTitle, DEFAULT_TITLE, resolveTitle, type TitleTarget } from '../src/ui/hud';
+import { setLocale } from '../src/ui/i18n';
 
 function fakeDoc() {
   const brand = { textContent: DEFAULT_TITLE as string | null };
@@ -21,22 +22,22 @@ describe('web.title', () => {
   });
 
   it('trims and collapses whitespace', () => {
-    expect(resolveTitle('  TSL 3D 地图 ')).toBe('TSL 3D 地图');
-    expect(resolveTitle('TSL\n3D  地图')).toBe('TSL 3D 地图');
+    expect(resolveTitle('  Example 3D Map ')).toBe('Example 3D Map');
+    expect(resolveTitle('Example\n3D  Map')).toBe('Example 3D Map');
   });
 
   it('updates tab title, brand heading, splash title and main aria-label', () => {
     const { doc, brand, splash, attrs } = fakeDoc();
-    expect(applyTitle(doc, ' TSL 3D 地图 ')).toBe('TSL 3D 地图');
-    expect(doc.title).toBe('TSL 3D 地图');
-    expect(brand.textContent).toBe('TSL 3D 地图');
-    expect(splash.textContent).toBe('TSL 3D 地图');
-    expect(attrs.get('aria-label')).toBe('TSL 3D 地图');
+    expect(applyTitle(doc, ' Example 3D Map ')).toBe('Example 3D Map');
+    expect(doc.title).toBe('Example 3D Map');
+    expect(brand.textContent).toBe('Example 3D Map');
+    expect(splash.textContent).toBe('Example 3D Map');
+    expect(attrs.get('aria-label')).toBe('Example 3D Map');
   });
 
   it('falls back to the default when the server sends an empty title', () => {
     const { doc, brand, splash, attrs } = fakeDoc();
-    applyTitle(doc, 'TSL 3D 地图');
+    applyTitle(doc, 'Example 3D Map');
     applyTitle(doc, '');
     expect(doc.title).toBe(DEFAULT_TITLE);
     expect(brand.textContent).toBe(DEFAULT_TITLE);
@@ -46,11 +47,20 @@ describe('web.title', () => {
 
   it('follows successive meta refreshes: custom, changed, then cleared', () => {
     const { doc, brand } = fakeDoc();
-    for (const [sent, shown] of [['TSL 3D 地图', 'TSL 3D 地图'], ['TSL 测服', 'TSL 测服'], ['', DEFAULT_TITLE]] as const) {
+    for (const [sent, shown] of [['Example 3D Map', 'Example 3D Map'], ['Survival Server', 'Survival Server'], ['', DEFAULT_TITLE]] as const) {
       applyTitle(doc, sent);
       expect(doc.title).toBe(shown);
       expect(brand.textContent).toBe(shown);
     }
+  });
+
+  it('uses the language of the page for the default title only', () => {
+    try {
+      setLocale('en', null);
+      expect(resolveTitle('')).toBe('YuiAtlas 3D Map');
+      expect(resolveTitle('示例地图')).toBe('示例地图');
+    } finally { setLocale('zh-CN', null); }
+    expect(resolveTitle('')).toBe(DEFAULT_TITLE);
   });
 
   it('tolerates pages missing optional nodes', () => {

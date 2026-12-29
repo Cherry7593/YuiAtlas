@@ -11,6 +11,8 @@ interface LiveHandlers {
   markers?: (world: string, m: Marker[]) => void;
   /** Extension marker sets of this world changed: refetch `/marker-sets`. */
   markerSets?: (world: string) => void;
+  /** Raw server health report, only while monitoring is on; the receiver validates it. */
+  health?: (report: unknown) => void;
   /** `shards`/`paletteEtag` are present only for sharded servers; legacy events omit them. */
   mapUpdated?: (world: string, etag: string, generation: number, superChunks: [number, number][], shards?: ShardMeta[], paletteEtag?: string) => void;
   /** After a gap, omitted map_updated events cannot be replayed: reopen active maps with 'reset'. */
@@ -47,6 +49,8 @@ function valid(msg: unknown): msg is LiveMessage {
     case 'world_state': return text(msg.world) && worldState(msg);
     case 'markers_updated': return text(msg.world) && markers(msg.markers);
     case 'marker_sets_updated': return text(msg.world);
+    // Display only: a malformed report is ignored by its receiver and never costs the connection.
+    case 'server_health': return true;
     case 'map_updated': return text(msg.world) && strongTag(msg.etag) &&
       typeof msg.generation === 'number' && Number.isSafeInteger(msg.generation) && msg.generation >= 0 &&
       Array.isArray(msg.superChunks) && msg.superChunks.every((p: unknown) => Array.isArray(p) && p.length === 2 && p.every(int32)) &&
@@ -55,7 +59,7 @@ function valid(msg: unknown): msg is LiveMessage {
   }
 }
 
-const known = new Set(['snapshot', 'players', 'world_state', 'markers_updated', 'map_updated', 'marker_sets_updated']);
+const known = new Set(['snapshot', 'players', 'world_state', 'markers_updated', 'map_updated', 'marker_sets_updated', 'server_health']);
 
 export class LiveSocket {
   status: LiveStatus = 'closed';
@@ -183,6 +187,7 @@ export class LiveSocket {
         this.handlers.players?.(this.players);
         for (const [k, v] of this.worlds) this.handlers.worldState?.(k, v);
         for (const [k, v] of this.markers) this.handlers.markers?.(k, v);
+        if (msg.health !== undefined) this.handlers.health?.(msg.health);
         break;
       }
       case 'players':
@@ -201,6 +206,9 @@ export class LiveSocket {
         break;
       case 'marker_sets_updated':
         this.handlers.markerSets?.(msg.world);
+        break;
+      case 'server_health':
+        this.handlers.health?.(msg.health);
         break;
       case 'map_updated':
         this.handlers.mapUpdated?.(msg.world, msg.etag, msg.generation, msg.superChunks, msg.shards, msg.paletteEtag);

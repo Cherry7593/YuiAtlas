@@ -16,12 +16,34 @@ export interface WorldMeta {
   updatedAt: number;
 }
 
+/** Optional page modules, always complete after `resolveFeatures` (docs §4.1). */
+export interface WebFeatures {
+  globalSearch: boolean;
+  themeToggle: boolean;
+  localeToggle: boolean;
+  altitude: boolean;
+  stats: boolean;
+  coordsCopy: boolean;
+  players: boolean;
+  markers: boolean;
+  healthMonitor: boolean;
+  healthShowRegions: boolean;
+}
+
 export interface Meta {
   version: string;
   serverName: string;
-  /** Configured page title (`web.title`); empty or missing means the default `YuiAtlas 3D 地图`. */
+  /** Configured page title (`web.title`); empty or missing means the localized default. */
   title?: string;
   avatarUrl?: string;
+  /** `auto` | `zh-CN` | `en`. This and the fields below are missing on older servers. */
+  locale?: string;
+  /** `light` | `dark` | `system`. */
+  theme?: string;
+  logoUrl?: string;
+  accentColor?: string;
+  healthEnabled?: boolean;
+  features?: Partial<WebFeatures>;
   resourcesHash: string;
   onlinePlayers: number;
   timeMs: number;
@@ -62,12 +84,13 @@ export interface ShardMeta {
 }
 
 export type LiveMessage =
-  | { type: 'snapshot'; version: string; players: Player[]; worlds: Record<string, WorldState>; markers: Record<string, Marker[]> }
+  | { type: 'snapshot'; version: string; players: Player[]; worlds: Record<string, WorldState>; markers: Record<string, Marker[]>; health?: unknown }
   | { type: 'players'; players: Player[] }
   | ({ type: 'world_state'; world: string } & WorldState)
   | { type: 'map_updated'; world: string; etag: string; generation: number; superChunks: [number, number][]; shards?: ShardMeta[]; paletteEtag?: string }
   | { type: 'markers_updated'; world: string; markers: Marker[] }
-  | { type: 'marker_sets_updated'; world: string };
+  | { type: 'marker_sets_updated'; world: string }
+  | { type: 'server_health'; health: unknown };
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -111,6 +134,11 @@ export class Api {
 
   players(): Promise<Player[]> {
     return getJson<Player[]>(this.fetchFn, apiUrl(this.base, 'api/v1/players'));
+  }
+
+  /** Raw server health report (validated by `ui/health`). 404 while monitoring is off. */
+  health(signal?: AbortSignal): Promise<unknown> {
+    return getJson<unknown>(this.fetchFn, apiUrl(this.base, 'api/v1/health'), { cache: 'no-store', signal });
   }
 
   /** The query is a cache hint; only the response ETag identifies the returned body. */

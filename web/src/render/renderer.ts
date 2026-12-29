@@ -1,3 +1,4 @@
+import { t } from '../ui/i18n';
 import type { MeshResult } from '../mesh/vertex';
 import type { BakedJson, CompiledResources } from '../resources/baked';
 import { detectGpuRenderer, shouldUseAntialias, type Quality } from './adaptive';
@@ -85,7 +86,7 @@ export const MACRO_POLYGON_OFFSET: readonly [factor: number, units: number] = [2
 
 export function createRenderer(canvas: HTMLCanvasElement): Renderer {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: shouldUseAntialias(), powerPreference: 'default' });
-  if (!gl) throw new Error('此浏览器未启用 WebGL2');
+  if (!gl) throw new Error(t('errorNoWebgl'));
   return initRenderer(canvas, gl);
 }
 

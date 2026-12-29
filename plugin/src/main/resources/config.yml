@@ -17,6 +17,44 @@ web:
   static-override-dir: ''
   # 网页地图左上角与浏览器标签页显示的标题，留空默认显示 YuiAtlas 3D 地图
   title: ''
+  # 网页默认语言：auto 跟随浏览器，也可填 zh-CN、en
+  locale: auto
+  # 网页默认主题：light 浅色、dark 深色、system 跟随系统
+  theme: light
+  # 网页标志图片，支持 http(s) 地址，或以 ./、/ 开头的站内路径；留空使用默认标志
+  logo-url: ''
+  # 网页强调色，格式为 '#RRGGBB'，必须加引号；留空使用默认配色
+  accent-color: ''
+  # 允许用 iframe 嵌入地图的网站："'self'" 表示仅限地图自身所在的源，"'none'" 或 [] 表示禁止嵌入
+  # 嵌入到其他网站时填写对方的源，不带路径，例如 ["'self'", 'https://www.example.com']
+  frame-ancestors: ["'self'"]
+  # 网页功能模块开关
+  features:
+    # 全局搜索
+    global-search: true
+    # 主题切换按钮
+    theme-toggle: true
+    # 语言切换按钮
+    locale-toggle: true
+    # 镜头高度显示
+    altitude: false
+    # 渲染统计信息
+    stats: true
+    # 点击坐标复制
+    coords-copy: true
+    # 在线玩家；关闭后服务端不再对外提供任何玩家位置与人数
+    # Folia 的活跃区域总在玩家附近，需要隐藏大致位置时请同时关闭 health.show-regions
+    players: true
+    # 地图标记
+    markers: true
+    # 服务器性能监控，默认关闭；开启后任何能访问地图的人都能看到 TPS、负载与活跃区域分布
+    health-monitor: false
+  # 性能监控设置，仅在 health-monitor 开启时生效
+  health:
+    # 采样间隔，单位秒，范围 1~60
+    sample-interval-seconds: 5
+    # Folia 服务端是否公开每个活跃区域的范围与负载
+    show-regions: true
 
 render:
   # 后台渲染线程数

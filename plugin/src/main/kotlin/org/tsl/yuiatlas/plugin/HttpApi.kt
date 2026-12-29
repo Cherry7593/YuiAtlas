@@ -7,6 +7,9 @@ interface AtlasApi {
     fun meta(): String
     fun status(): String
     fun players(): String
+
+    /** Latest published server health (JSON object); null disables `/api/v1/health` (404). Must not sample. */
+    fun health(): String? = null
     fun snapshot(): String
     fun markers(world: String): String?
     fun map(world: String): WorldMapStore?

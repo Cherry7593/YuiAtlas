@@ -46,9 +46,16 @@ class AtlasConfigTest {
         val root = yaml(Files.readString(Paths.get("src/main/resources/config.yml")))
         assertEquals(setOf("web", "render", "resources", "live", "worlds"), root.getKeys(false))
         assertEquals(
-            setOf("enabled", "bind", "port", "public-url", "cors-origins", "api-token", "static-override-dir", "title"),
+            setOf("enabled", "bind", "port", "public-url", "cors-origins", "api-token", "static-override-dir", "title",
+                "locale", "theme", "logo-url", "accent-color", "frame-ancestors", "features", "health"),
             root.getConfigurationSection("web")!!.getKeys(false),
         )
+        assertEquals(
+            setOf("global-search", "theme-toggle", "locale-toggle", "altitude", "stats", "coords-copy", "players", "markers",
+                "health-monitor"),
+            root.getConfigurationSection("web.features")!!.getKeys(false),
+        )
+        assertEquals(setOf("sample-interval-seconds", "show-regions"), root.getConfigurationSection("web.health")!!.getKeys(false))
         assertEquals(
             setOf("worker-threads", "flush-interval-seconds", "compact-dead-ratio", "initial-scan-on-start"),
             root.getConfigurationSection("render")!!.getKeys(false),
@@ -100,6 +107,98 @@ class AtlasConfigTest {
         val (ok, none) = parse("web:\n  title: '$exact'")
         assertEquals(exact, ok.web.title)
         assertTrue(none.isEmpty())
+    }
+
+    @Test
+    fun `web UI settings accept documented values`() {
+        val (cfg, warnings) = parse(
+            """
+            web:
+              locale: ZH_cn
+              theme: Dark
+              logo-url: ./assets/logo.svg
+              accent-color: '#FF8800'
+              features:
+                global-search: false
+                altitude: on
+                players: false
+                health-monitor: true
+              health:
+                sample-interval-seconds: 60
+                show-regions: false
+            """,
+        )
+        assertEquals(emptyList(), warnings)
+        assertEquals(
+            WebUi("zh-CN", "dark", "./assets/logo.svg", "#ff8800",
+                WebFeatures(globalSearch = false, altitude = true, players = false, healthMonitor = true), HealthSettings(60, false)),
+            cfg.web.ui,
+        )
+        assertEquals("en", parse("web:\n  locale: EN").first.web.ui.locale)
+        assertEquals("system", parse("web:\n  theme: system").first.web.ui.theme)
+    }
+
+    @Test
+    fun `invalid web UI settings warn and use defaults`() {
+        val (cfg, warnings) = parse(
+            """
+            web:
+              locale: fr
+              theme: neon
+              accent-color: red
+              logo-url: ftp://host/a.png
+              features:
+                players: maybe
+              health:
+                sample-interval-seconds: 0
+                show-regions: perhaps
+            """,
+        )
+        assertEquals(WebUi(), cfg.web.ui)
+        for (key in listOf("web.locale", "web.theme", "web.accent-color", "web.logo-url", "web.features.players",
+            "web.health.sample-interval-seconds", "web.health.show-regions")) {
+            assertEquals(1, warnings.count { key in it }, "$key in $warnings")
+        }
+        val (scalar, scalarWarnings) = parse("web:\n  features: 3\n  health: [ ]")
+        assertEquals(WebUi(), scalar.web.ui)
+        assertEquals(2, scalarWarnings.size, scalarWarnings.toString())
+    }
+
+    @Test
+    fun `logo url only allows http and same-origin paths`() {
+        for (url in listOf("https://cdn.example.com/a.png?v=1", "http://localhost:8080/a.svg", "/logo.png", "./logo.png", "/")) {
+            val (cfg, warnings) = parse("web:\n  logo-url: '$url'")
+            assertEquals(url, cfg.web.ui.logoUrl)
+            assertTrue(warnings.isEmpty(), url)
+        }
+        for (url in listOf("//evil.example/a.png", "/\\evil.example/a.png", "javascript:alert(1)", "data:image/png;base64,AA", "logo.png",
+            "../logo.png", "https://", "https://bad host/a.png", "/a b.png", "https://:8080/a.png", "https://example.org:99999/a.png")) {
+            val (cfg, warnings) = parse("web:\n  logo-url: '$url'")
+            assertEquals("", cfg.web.ui.logoUrl, url)
+            assertTrue(warnings.single().contains("web.logo-url"), url)
+        }
+        assertEquals("", parse("web:\n  logo-url: \"/a\\nb.png\"").first.web.ui.logoUrl)
+        for (color in listOf("#fff", "#12345g", "ff8800", "#ff880011")) {
+            assertEquals("", parse("web:\n  accent-color: '$color'").first.web.ui.accentColor, color)
+        }
+    }
+
+    @Test
+    fun `frame ancestors are validated and fail closed`() {
+        fun frames(yaml: String) = parse("web:\n  frame-ancestors: $yaml").let { (cfg, warnings) -> cfg.web.frameAncestors to warnings.size }
+        assertEquals(listOf("'self'"), parse("").first.web.frameAncestors)
+        assertEquals(listOf("'self'", "https://www.example.com", "http://localhost:3000") to 0,
+            frames("""["'self'", HTTPS://www.Example.com, "http://localhost:3000"]"""))
+        assertEquals(listOf("'self'") to 0, frames("['self']"), "YAML drops the quotes of a plain 'self'")
+        assertEquals(listOf("'none'") to 0, frames("""["'self'", "'none'", "https://a.example"]"""))
+        assertEquals(listOf("'none'") to 0, frames("[]"))
+        assertEquals(listOf("'self'") to 1, frames("12"))
+        for (bad in listOf("*", "https:", "https://*.example.com", "https://a.example/path", "https://a.example/", "https://a.example?q",
+            "https://a.example#f", "https://a.example;script-src *", "https://a b", "data:", "https://a.example:0", "https://a.example:70000",
+            "https://user@a.example", "https://a.example\\nX: y", "https://" + "a.".repeat(50_000) + "a")) {
+            assertEquals(listOf("'self'") to 1, frames("[\"'self'\", \"$bad\"]"), bad)
+            assertEquals(listOf("'none'") to 1, frames("[\"$bad\"]"), "$bad fails closed")
+        }
     }
 
     @Test

@@ -3,6 +3,8 @@ import { LayerStore } from '../src/ext/layers';
 import { ExtOverlay } from '../src/ext/overlay';
 import { Camera } from '../src/render/camera';
 import { Hud } from '../src/ui/hud';
+import { setLocale } from '../src/ui/i18n';
+import { DEFAULT_FEATURES } from '../src/ui/settings';
 import { markerSync } from '../src/ext/markerSync';
 import { MapUpdates } from '../src/net/mapUpdates';
 import { initRenderer } from '../src/render/renderer';
@@ -12,14 +14,16 @@ function stubHudPage() {
   class Element extends EventTarget {
     dataset: Record<string, string> = {};
     hidden = true;
+    style: Record<string, string> = {};
     textContent = '';
     focus = vi.fn();
-    append() {}
     after() {}
     setAttribute() {}
     replaceChildren() {}
     remove = vi.fn();
     closest() { return null; }
+    append(..._nodes: unknown[]) {}
+    removeAttribute() {}
     querySelector() { return null; }
     querySelectorAll() { return []; }
     getContext() { return null; }
@@ -90,6 +94,102 @@ it('stops HUD callbacks and clears transient feedback without unmounting page ex
     vi.unstubAllGlobals();
     vi.useRealTimers();
   }
+});
+
+it('applies module switches, asks for health once and follows language and connection changes', async () => {
+  const get = stubHudPage();
+  try {
+    let online = true;
+    vi.stubGlobal('navigator', { get onLine() { return online; } });
+    const report = { folia: true, sampledAtMs: 1, globalTps: 20, globalMspt: 1, minTps: 16, medianMspt: 30, regions: [] };
+    const fetch = vi.fn(async () => report), layer = vi.fn(), copyFn = vi.fn();
+    const hud = new Hud(new Camera(), { copy: copyFn, world: vi.fn(), spawn: vi.fn(), health: { fetch, layer, go: vi.fn() } });
+    hud.configure({ ...DEFAULT_FEATURES, globalSearch: false, themeToggle: false, players: false, stats: false, coordsCopy: false });
+    expect(['global-search', 'theme-toggle', 'lang-toggle', 'show-players-row', 'show-markers-row', 'stats', 'players-tab', 'markers-tab', 'health-pill'].map(id => get(id).hidden))
+      .toEqual([true, true, false, true, false, true, true, false, true]);
+    expect((get('copy-coords') as unknown as { disabled: boolean }).disabled).toBe(true);
+    expect(get('coord-badge').dataset.altitude).toBe('false');
+    get('health-pill').dispatchEvent(new Event('click'));
+    expect(fetch).not.toHaveBeenCalled(); // monitoring is off
+
+    hud.configure({ ...DEFAULT_FEATURES, healthMonitor: true, altitude: true });
+    expect(get('global-search').hidden).toBe(false);
+    expect(get('health-pill').hidden).toBe(false);
+    expect(get('health-pill').dataset.level).toBe('waiting');
+    expect(get('health-note').textContent).toBe('等待性能数据…');
+    const open = () => get('health-pill').dispatchEvent(new Event('click'));
+    open(); open();
+    await new Promise(r => setTimeout(r, 0));
+    open();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(get('health-pill').dataset.level).toBe('warn');
+    expect(get('health-title').textContent).toBe('Folia 性能');
+    expect(get('health-regions').hidden).toBe(false);
+    hud.healthReport({ ...report, folia: false });
+    expect(get('health-regions').hidden).toBe(true);
+    expect(get('health-note').textContent).toBe('非 Folia 模式，仅显示全局性能');
+    expect(layer).not.toHaveBeenCalled();
+
+    hud.status('connecting'); expect(get('sync').textContent).toBe('连接中…');
+    hud.status('open'); hud.status('closed'); expect(get('sync').textContent).toBe('重连中…');
+    setLocale('en', null);
+    expect(get('sync').textContent).toBe('Reconnecting…');
+    expect(get('health-note').textContent).toBe('Non-Folia server: showing global metrics only');
+    expect(document.title).toBe('YuiAtlas 3D Map');
+    online = false;
+    window.dispatchEvent(new Event('offline'));
+    expect(get('sync').textContent).toBe('Offline');
+    hud.dispose();
+  } finally {
+    setLocale('zh-CN', null);
+    vi.unstubAllGlobals();
+  }
+});
+
+it('does not repeat a failed health request until monitoring is switched on again', async () => {
+  const get = stubHudPage(), warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const fetch = vi.fn(async () => { throw new Error('down'); });
+    const hud = new Hud(new Camera(), { copy: vi.fn(), world: vi.fn(), spawn: vi.fn(), health: { fetch, layer: vi.fn(), go: vi.fn() } });
+    const open = async () => { get('health-pill').dispatchEvent(new Event('click')); await new Promise(r => setTimeout(r, 0)); };
+    hud.configure({ ...DEFAULT_FEATURES, healthMonitor: true });
+    await open(); await open();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    hud.configure(DEFAULT_FEATURES);
+    hud.configure({ ...DEFAULT_FEATURES, healthMonitor: true });
+    await open();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    hud.dispose();
+  } finally { warn.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+it('opens listed extension markers of any type by id, links included, and forgets removed ones', () => {
+  stubHudPage();
+  try {
+    const store = new LayerStore('https://example.org/'), listed = vi.fn();
+    store.setWorld('world');
+    const poi = { type: 'poi', id: 'p', label: 'Station', x: 1.5, y: 64, z: -2.5, detail: 'See https://wiki.example/p.' };
+    const zone = { type: 'shape', id: 'z', label: 'Zone', polygon: [[0, 0], [10, 0], [10, 10]], minY: 60, lineColor: '#fff', fillColor: '#fff', link: 'javascript:alert(1)' };
+    store.addClient('ext', { label: 'Ext', toggleable: false, markers: [poi, zone] });
+    const overlay = new ExtOverlay(store, listed);
+    expect(overlay.openById('client:ext/p')).toBe(true);
+    expect(overlay.openById('client:ext/z')).toBe(true);
+    expect(overlay.listed().map(m => m.id)).toEqual(['ext:client:ext/p', 'ext:client:ext/z']);
+    const before = overlay.listed();
+    store.addClient('other', { label: 'Other', toggleable: false, markers: [{ ...poi, listed: false }] });
+    expect(overlay.openById('client:other/p')).toBe(true);
+    expect(overlay.listed()).toBe(before); // unchanged places keep the index
+    expect(listed).toHaveBeenCalledTimes(1);
+    // A marker visible from close by only still shows its details when it was asked for.
+    store.addClient('near', { label: 'Near', toggleable: false, markers: [{ ...poi, id: 'n', listed: false, maxDistance: 5 }] });
+    const popup = (overlay as unknown as { popup: { hidden: boolean } }).popup;
+    expect(overlay.openById('client:near/n')).toBe(true);
+    overlay.update(new Camera(), () => null, () => [10, 10], 100, 100);
+    expect(popup.hidden).toBe(false);
+    store.removeClient('ext');
+    expect(overlay.openById('client:ext/p')).toBe(false);
+    overlay.dispose();
+  } finally { vi.unstubAllGlobals(); }
 });
 
 describe('per-world publications', () => {

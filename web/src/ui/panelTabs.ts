@@ -1,11 +1,13 @@
 /** Panel categories, in tab order. */
-export const PANES = ['find', 'layers', 'display'] as const;
+export const PANES = ['find', 'layers', 'health', 'display'] as const;
 export type Pane = typeof PANES[number];
 
 /** Minimal tab surface (a `<button role="tab" data-pane>`), so tests run without a browser. */
 export interface TabNode {
   dataset: { pane?: string };
   tabIndex: number;
+  /** A switched-off module: neither shown nor reachable with the arrow keys. */
+  hidden?: boolean | string;
   setAttribute(name: string, value: string): void;
   focus(options?: { preventScroll?: boolean }): void;
   onclick: ((this: never, ev: never) => unknown) | null;
@@ -19,7 +21,7 @@ interface Key { key: string; preventDefault(): void }
 function isPane(v: string | undefined): v is Pane { return (PANES as readonly string[]).includes(v ?? ''); }
 
 /**
- * WAI-ARIA tabs for the side panel (查找 / 图层 / 显示): exactly one pane is visible, its tab carries
+ * WAI-ARIA tabs for the side panel (查找 / 图层 / 监控 / 显示): exactly one pane is visible, its tab carries
  * `aria-selected=true` and is the only one in the tab order; ←/→/Home/End move between tabs.
  */
 export class PanelTabs {
@@ -51,6 +53,15 @@ export class PanelTabs {
     if (changed) this.onChange?.(pane);
   }
 
+  /** Shows or hides one tab; hiding the current one moves on to the first tab left. */
+  setHidden(pane: Pane, hidden: boolean): void {
+    const tab = this.tabs.find(t => t.pane === pane);
+    if (!tab || !!tab.node.hidden === hidden) return;
+    tab.node.hidden = hidden;
+    const next = hidden && pane === this.active ? this.tabs.find(t => !t.node.hidden) : undefined;
+    if (next) this.select(next.pane);
+  }
+
   private apply(): void {
     for (const { pane, node } of this.tabs) {
       const on = pane === this.active;
@@ -61,7 +72,7 @@ export class PanelTabs {
   }
 
   private key(e: Key): void {
-    const order = this.tabs.map(t => t.pane);
+    const order = this.tabs.filter(t => !t.node.hidden).map(t => t.pane);
     const at = order.indexOf(this.active);
     if (at < 0 || !order.length) return;
     const next = e.key === 'ArrowRight' ? order[(at + 1) % order.length]
