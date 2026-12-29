@@ -42,6 +42,11 @@ export function buildDeepLink(base: string, world: string, x: number, y: number,
   return `${base}?${p.toString()}`;
 }
 
+/** Adds viewer overrides (`lang`, `theme`) that came with the page URL, so rewriting the address bar keeps them. */
+export function withOverrides(url: string, overrides: readonly { param: string; override: string | null }[]): string {
+  return url + overrides.map(o => o.override === null ? '' : `&${o.param}=${encodeURIComponent(o.override)}`).join('');
+}
+
 /** Page base for links: current URL without query or hash. */
 export function pageBase(loc: { origin: string; pathname: string }): string {
   return `${loc.origin}${loc.pathname}`;

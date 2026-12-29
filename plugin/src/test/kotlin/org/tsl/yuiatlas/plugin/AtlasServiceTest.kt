@@ -412,14 +412,19 @@ internal class LiveEar : WebSocket.Listener {
         return null
     }
 
-    fun awaitType(type: String, seconds: Long = 8): String {
+    fun awaitType(type: String, seconds: Long = 8): String = collectUntil(type, seconds).last()
+
+    /** Every message received up to and including the first one of [type]. */
+    fun collectUntil(type: String, seconds: Long = 8): List<String> {
+        val seen = ArrayList<String>()
         val deadline = System.nanoTime() + seconds * 1_000_000_000L
         while (System.nanoTime() < deadline) {
             val waitMs = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1)
             val msg = messages.poll(waitMs, TimeUnit.MILLISECONDS) ?: continue
+            seen += msg
             val parsed = runCatching { JsonParser.parseString(msg).asJsonObject }.getOrNull()
             val got = parsed?.get("type")?.takeIf { it.isJsonPrimitive }?.asString
-            if (got == type) return msg
+            if (got == type) return seen
         }
         error("timed out waiting for type=$type")
     }

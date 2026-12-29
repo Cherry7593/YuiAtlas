@@ -6,7 +6,7 @@
 import { apiUrl } from '../net/api';
 import type { Vec3 } from '../render/math';
 
-interface Base { id: string; label: string; detail: string | null; minDistance: number; maxDistance: number; listed: boolean }
+interface Base { id: string; label: string; detail: string | null; minDistance: number; maxDistance: number; listed: boolean; link: string | null }
 export interface PoiMarker extends Base { type: 'poi'; x: number; y: number; z: number; iconUrl: string | null; iconAnchorX: number; iconAnchorY: number }
 /** `box` is the world bounding box [minX, minY, minZ, maxX, maxY, maxZ] used for distance culling. */
 export interface LineMarker extends Base { type: 'line'; points: Vec3[]; color: string; alpha: number; lineWidth: number; depthTest: boolean; box: number[] }
@@ -14,7 +14,7 @@ export interface ShapeMarker extends Base {
   type: 'shape'; polygon: [number, number][]; minY: number; maxY: number | null;
   lineColor: string; fillColor: string; fillAlpha: number; lineWidth: number; depthTest: boolean; box: number[];
 }
-type MapMarker = PoiMarker | LineMarker | ShapeMarker;
+export type MapMarker = PoiMarker | LineMarker | ShapeMarker;
 export type VectorMarker = LineMarker | ShapeMarker;
 
 export interface MarkerSet {
@@ -58,6 +58,15 @@ export function safeIconUrl(url: unknown, base: string): string | null {
   return EXT_PATH.test(url) ? apiUrl(base, url) : null;
 }
 
+/** Page address for the popup's link button: plain `http(s):` only, everything else (`javascript:` …) is null. */
+export function safeLink(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048 || !/^https?:\/\/[^\s\\/?#][^\s\\]*$/i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+
 function bbox(points: readonly (readonly number[])[]): number[] {
   const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   for (const p of points) for (let i = 0; i < 3; i++) { b[i] = Math.min(b[i]!, p[i]!); b[i + 3] = Math.max(b[i + 3]!, p[i]!); }
@@ -71,7 +80,7 @@ export function parseMarker(raw: unknown, base: string): MapMarker | null {
   if (detail !== null && !text(detail, MAX_DETAIL, true)) return null;
   const minDistance = raw.minDistance ?? 0, maxDistance = raw.maxDistance ?? Infinity;
   if (!num(minDistance) || minDistance < 0 || typeof maxDistance !== 'number' || Number.isNaN(maxDistance) || maxDistance < minDistance) return null;
-  const base0 = { id: raw.id, label: raw.label, detail, minDistance, maxDistance, listed: raw.listed !== false };
+  const base0 = { id: raw.id, label: raw.label, detail, minDistance, maxDistance, listed: raw.listed !== false, link: safeLink(raw.link) };
   switch (raw.type) {
     case 'poi': {
       const { x, y, z } = raw;

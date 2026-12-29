@@ -5,26 +5,28 @@
  * (guarded by test/hudStyle.test.ts).
  *
  * Layout (tactical map): the four corners are anchors and the centre stays clear for the world.
- *   top-left  identity + world picker        top-centre  reserved for YuiRoad search (.yuiroad-search--atlas)
- *   top-right three tools + 查找/图层/显示 tabbed drawer below them
- *   bottom-left telemetry strip (compass, X/Y/Z, camera height, FPS)
+ *   top-left  identity + world picker, then the search box (it wraps below the brand when space is short)
+ *   top-right health pill + panel button, the tabbed drawer with its action bar below them
+ *   bottom-left telemetry strip (compass, X/Y/Z, optional camera height, FPS)
  *   bottom-centre view-mode dock with the `?` shortcut card above it
- *   bottom-right zoom; TSLdatapack's 群系与结构 button sits 60px to its left (.tsld-explorer--atlas)
+ *   bottom-right zoom
+ * Extensions may mount bars anywhere in `.ext-overlay`; ui/extClearance.ts measures them and sets
+ * `--corner-max` and `--ext-top`, so nothing here depends on a particular extension.
  *
  * Scope rule: every element-level rule (button, select, input, svg, h1, h2, p, :focus-visible …) is
  * confined to YuiAtlas' own containers through `:where(…)`. Third-party UI injected into
- * `.ext-overlay` (YuiRoad, TSLdatapack …) is never touched; it themes itself from the BlueMap
+ * `.ext-overlay` is never touched; it themes itself from the BlueMap
  * `--theme-*` variables declared on :root below.
  */
 :root {
   color-scheme: light;
-  /* BlueMap-compatible theme contract read by extension UI (YuiRoad, TSLdatapack). */
+  /* BlueMap-compatible theme contract read by extension UI. Both themes must define it. */
   --theme-bg: #f6f7f9;
   --theme-bg-light: #e4e7ec;
   --theme-fg: #14171a;
   --theme-fg-light: #5c646e;
   /* Surfaces */
-  /* Extension aliases. Keep the light background / dark text pairing independent of control states. */
+  /* Extension aliases. Keep the background / text pairing independent of control states. */
   --atlas-bg: var(--theme-bg);
   --atlas-bg-light: var(--theme-bg-light);
   --atlas-fg: var(--theme-fg);
@@ -33,7 +35,7 @@
 
   --bg: #eef0f3;
   --surface: rgb(246 247 249 / 0.96);
-  --glass: var(--surface); /* legacy alias read by YuiRoad/TSLdatapack --atlas stylesheets */
+  --glass: var(--surface); /* legacy alias read by extension stylesheets */
   --solid: #ffffff;
   --well: #eaedf1;
   --well-strong: #dde1e7;
@@ -55,6 +57,8 @@
   --accent-ink: #8a6a00; /* 5.0:1 on white, 4.7:1 on --theme-bg */
   --accent-soft: rgb(255 230 0 / 0.16);
   --accent-ring: rgb(255 230 0 / 0.55);
+  --accent-on-block: var(--accent); /* accent used as text or icon on --block */
+  --on-accent: #15181c; /* text on an accent fill */
   /* Semantic */
   --ok: #12a168;
   --ok-ink: #0b7a4e;
@@ -67,6 +71,11 @@
   --shadow: 0 1px 0 rgb(21 24 28 / 0.07), 0 6px 16px -8px rgb(21 24 28 / 0.32);
   --shadow-panel: 0 1px 0 rgb(21 24 28 / 0.08), 0 14px 32px -12px rgb(21 24 28 / 0.38);
   --shadow-hard: rgb(21 24 28 / 0.16);
+  --rim: #5f6873; /* switch and pin outlines */
+  /* Backdrops */
+  --map-bg: linear-gradient(180deg, #5d97e2 0%, #9dc4ee 52%, #c5ddf5 100%);
+  --splash-top: #e7eaee; --splash-mid: #f1f3f5;
+  --grid: rgb(21 24 28 / 0.045); --grid-dot: rgb(21 24 28 / 0.22);
   /* Type & motion */
   --font: MiSans, 'HarmonyOS Sans SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
   --mono: ui-monospace, 'SF Mono', SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace;
@@ -79,15 +88,55 @@
   --top: max(16px, env(safe-area-inset-top)); --bottom: max(16px, env(safe-area-inset-bottom));
   --bar: 48px; /* height of the top-left brand and the top-right tool bar */
   --dock-h: 48px; /* bottom-centre view-mode dock */
-  --dock-w: 440px; /* its widest footprint at this breakpoint; the telemetry strip stops short of it */
+  --dock-w: 390px; /* its widest footprint at this breakpoint; the telemetry strip stops short of it */
   --tele-h: 48px; /* bottom-left telemetry strip */
   --pad-h: 100px; /* touch flight pad (two 44px rows) */
-  --reserve: 112px; /* bottom-right zoom + 群系与结构 button: drawers end above them */
-  --ext-top: 0px; /* extra top clearance when YuiRoad search drops under the top row (≤820px) */
+  --reserve: 112px; /* bottom-right zoom: drawers end above it */
+  --tools-w: 100px; /* top-right tool bar; the top-left group stops short of it */
+  --ext-top: 0px; /* extra top clearance below an extension bar under the top row (set by ui/extClearance.ts) */
   --gap: 8px;
   font: 14px/1.5 var(--font);
   background: var(--bg); color: var(--ink);
 }
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --theme-bg: #16191d;
+  --theme-bg-light: #272d34;
+  --theme-fg: #eef1f4;
+  --theme-fg-light: #a9b2bd;
+  --bg: #101215;
+  --surface: rgb(27 31 36 / 0.96);
+  --solid: #23282e;
+  --well: #14171b;
+  --well-strong: #2b3138;
+  --block: #343b44;
+  --block-hover: #414a55;
+  --hover: rgb(255 255 255 / 0.07);
+  --active: rgb(255 255 255 / 0.13);
+  --ink: #eef1f4;
+  --muted: #a9b2bd;
+  --faint: #8a94a0;
+  --line: #343b44;
+  --line-control: #6b7682;
+  --line-strong: #dfe4ea;
+  --accent-ink: #ffe600;
+  --ok: #2fc98a;
+  --ok-ink: #4ad69c;
+  --warn: #f0a422;
+  --warn-ink: #f5b94d;
+  --warn-soft: rgb(240 164 34 / 0.18);
+  --err: #f0594a;
+  --err-ink: #ff8a7d;
+  --shadow: 0 1px 0 rgb(0 0 0 / 0.3), 0 6px 16px -8px rgb(0 0 0 / 0.7);
+  --shadow-panel: 0 1px 0 rgb(0 0 0 / 0.3), 0 14px 32px -12px rgb(0 0 0 / 0.75);
+  --shadow-hard: rgb(0 0 0 / 0.4);
+  --rim: #7c8794;
+  --map-bg: linear-gradient(180deg, #0d1420 0%, #16202e 52%, #1f2c3d 100%);
+  --splash-top: #0c0e10; --splash-mid: #121519;
+  --grid: rgb(255 255 255 / 0.035); --grid-dot: rgb(255 255 255 / 0.16);
+}
+/* The health pill widens the tool bar. */
+:root:has(#health-pill:not([hidden])) { --tools-w: 240px; }
 body, main { margin: 0; position: fixed; inset: 0; overflow: hidden; }
 body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 [hidden] { display: none !important; }
@@ -108,7 +157,7 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 :where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(svg) { height: 19px; width: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: butt; stroke-linejoin: miter; stroke-miterlimit: 2; flex: none; }
 :where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .splash, #pins, .ext-layer) :where(kbd) { display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 3px; border: 1px solid var(--line-control); border-radius: 1px; background: var(--solid); color: var(--ink); font: 600 10px/1 var(--mono); }
 /* Pressed / expanded / selected: charcoal block, white label, yellow 2px baseline. */
-:where(.controls, .dock, .panel) :where(button[aria-pressed=true], button[aria-expanded=true], button[aria-selected=true]) { background-color: var(--block); color: var(--on-block); box-shadow: inset 0 -2px 0 var(--accent); }
+:where(.controls, .dock, .panel) :where(button[aria-pressed=true], button[aria-expanded=true], button[aria-selected=true]) { background-color: var(--block); color: var(--on-block); box-shadow: inset 0 -2px 0 var(--accent-on-block); }
 @media (hover: hover) {
   :where(.corner, .controls, .dock, .coord-badge, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button:not(:disabled):hover) { background-color: var(--hover); }
   :where(.controls, .dock, .panel) :where(button[aria-pressed=true]:not(:disabled):hover, button[aria-expanded=true]:not(:disabled):hover, button[aria-selected=true]:not(:disabled):hover) { background-color: var(--block-hover); }
@@ -121,7 +170,7 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 }
 
 #map, #pins { position: absolute; inset: 0; width: 100%; height: 100%; }
-#map { display: block; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: grab; background: linear-gradient(180deg, #5d97e2 0%, #9dc4ee 52%, #c5ddf5 100%); }
+#map { display: block; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: grab; background: var(--map-bg); }
 #map:active { cursor: grabbing; }
 #map:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #map[data-mode=fly] { cursor: crosshair; }
@@ -144,7 +193,6 @@ body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 .coord-badge::before { background: linear-gradient(225deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box, var(--surface) border-box; }
 .dock::before, .dock::after { clip-path: polygon(var(--cut) 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%, 0 var(--cut)); }
 .dock::before { background:
-    linear-gradient(var(--accent), var(--accent)) top center / 32px 3px no-repeat border-box,
     linear-gradient(135deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box,
     linear-gradient(225deg, var(--line-control) 0 calc(var(--cut) * .7071 + 1px), transparent 0) border-box,
     var(--surface) border-box; }

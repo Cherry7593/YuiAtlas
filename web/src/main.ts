@@ -15,22 +15,20 @@ import { OVERVIEW_PLANE_Y, OverviewLayer } from './stream/overviewLayer';
 import { MeshWorkerPool } from './worker/pool';
 import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, takeSavedPose } from './ui/contextRecovery';
 import { copyText } from './ui/clipboard';
-import { buildDeepLink, pageBase, parseDeepLink } from './ui/deeplink';
+import { buildDeepLink, pageBase, parseDeepLink, withOverrides } from './ui/deeplink';
+import { watchClearance } from './ui/extClearance';
+import { HEALTH_LAYER } from './ui/health';
 import { Hud, savedQuality } from './ui/hud';
+import { locale, onLocale, parseLocale, resolveLocale, setLocale, t, type MessageKey } from './ui/i18n';
 import { observeViewport } from './ui/input';
 import { coalesced } from './ui/placeIndex';
+import { Preference, resolveFeatures } from './ui/settings';
 import { LoadingSplash } from './ui/splash';
+import { applyAccent, applyLogo, applyTheme, parseTheme, resolveTheme, safeLogoUrl } from './ui/theme';
 import { createBridge, loadExtensions } from './ext/bridge';
 import { LayerStore } from './ext/layers';
 import { ExtOverlay } from './ext/overlay';
 
-const EMPTY = '该世界暂无地图数据，可在游戏内执行 /yuiatlas render all 开始生成';
-const NO_PACK = '尚未加载原版资源包，当前以纯色方块预览';
-const RETRYING = '网络不稳，正在重试';
-const OFFLINE = '网络已断开，恢复后自动继续';
-const CONTEXT_LOST = '图形设备连接中断，正在恢复';
-const CONTEXT_STUCK = '图形设备没有恢复，请刷新页面';
-const CONTEXT_HALT = '图形设备不稳定，已改用流畅画质，请刷新页面';
 /** How long a lost WebGL context may take to come back before the notice asks for a manual refresh. */
 const CONTEXT_RESTORE_WAIT_MS = 10_000;
 /** Shared "no markers": the 查找 index keeps its marker half while it is handed the same array. */
@@ -38,8 +36,22 @@ const NO_MARKERS: Marker[] = [];
 const DIMENSION_ID: Record<WorldMeta['dimension'], number> = { overworld: 0, nether: 1, end: 2 };
 const base = pageBase(location);
 
+/** Page language and theme: the URL, then the visitor's own choice, then the server default, then the device. */
+const language = new Preference('lang', 'yuiatlas.lang', parseLocale, location.search);
+const theme = new Preference('theme', 'yuiatlas.theme', parseTheme, location.search);
+const darkScheme = window.matchMedia('(prefers-color-scheme: dark)');
+let serverLook: { locale?: string; theme?: string; accentColor?: string } = {};
+function applyLook(): void {
+  const next = resolveTheme(theme.explicit, serverLook.theme, darkScheme.matches);
+  applyTheme(document, next);
+  applyAccent(document.documentElement.style, serverLook.accentColor, next);
+  setLocale(resolveLocale(language.explicit, serverLook.locale, navigator.language));
+}
+
 async function start() {
+  applyLook();
   const splash = LoadingSplash.attach();
+  splash.refresh();
   const api = new Api(new URL('./', base).href, fetch.bind(window));
   const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
   const session = new AbortController();
@@ -83,18 +95,19 @@ async function start() {
   let loadMarkerSets: (() => Promise<void>) | undefined;
   let resourcesHash = '';
   let worlds: WorldMeta[] = [], havePack = false, hash: string | null = null;
-  let stopped = false, frame = 0, message = '';
+  let stopped = false, frame = 0, message: MessageKey | null = null;
   let lastNotice: string | null = null;
   const notices = () => {
     const client = view?.client;
-    const text = [message, client?.state === 'ready' && !client.superChunkCount ? EMPTY : '', !havePack && hash !== null ? NO_PACK : ''].filter(Boolean).join(' · ');
+    const text = [message, client?.state === 'ready' && !client.superChunkCount ? 'noticeEmpty' : null, !havePack && hash !== null ? 'noticeNoPack' : null]
+      .filter((key): key is MessageKey => key !== null).map(key => t(key)).join(' · ');
     // palette/coordinate onChange events repeat often: skip identical text to avoid HUD flicker.
     if (text === lastNotice) return;
     lastNotice = text; hud.notice('map', text);
   };
   const report = (err: unknown) => {
     if (stopped || err instanceof CancelledError || isAbort(err)) return;
-    console.warn('YuiAtlas', err); message = '地图加载失败，请刷新重试'; splash.dismiss(); notices();
+    console.warn('YuiAtlas', err); message = 'noticeLoadFailed'; splash.dismiss(); notices();
   };
   const hud = new Hud(camera, {
     world: id => select(id, false),
@@ -107,6 +120,17 @@ async function start() {
         return hit && stream ? exactSurface(hit, (scX, scZ) => stream.exactMesh(scX, scZ, signal)) : null;
       });
     },
+    openMarker: key => { overlay.openById(key); },
+    toggleTheme: () => { theme.choose(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); applyLook(); },
+    toggleLocale: () => { language.choose(locale() === 'en' ? 'zh-CN' : 'en'); applyLook(); },
+    health: {
+      layer: spec => { if (spec) layers.addClient(HEALTH_LAYER, spec); else layers.removeClient(HEALTH_LAYER); },
+      fetch: () => api.health(session.signal),
+      go: (id, point) => {
+        if (id !== world?.id && worlds.some(w => w.id === id)) select(id, false);
+        if (world?.id === id) camera.flyTo(point);
+      },
+    },
     defaultQuality,
     quality: q => {
       guard.onManualQuality(performance.now());
@@ -114,6 +138,8 @@ async function start() {
       applyQuality(q);
     },
   }, viewport);
+  onLocale(() => { splash.refresh(); lastNotice = null; notices(); }, session.signal);
+  darkScheme.addEventListener('change', () => { applyLook(); hud.syncTheme(); }, { signal: session.signal });
   /** Stream LOD/budget preset and the 2D texture budget of a quality chip (manual or automatic switch). */
   function applyQuality(q: Quality) {
     const preset = streamPreset(q);
@@ -127,6 +153,7 @@ async function start() {
   // Plugin marker sets (server, per world) and page-local client layers; see docs/http-api-v1.md §9.
   const layers = new LayerStore(api.base);
   const overlay = new ExtOverlay(layers, syncLive, text => hud.toast(text));
+  watchClearance(overlay.root, document.querySelector<HTMLElement>('.brand')!, session.signal);
   const ext = createBridge({
     camera, layers,
     world: () => world?.id ?? null,
@@ -137,6 +164,7 @@ async function start() {
   });
   const live = new LiveSocket(api.liveUrl(), {
     status: s => hud.status(s), players: syncLive, markers: syncLive,
+    health: report => hud.healthReport(report),
     markerSets: id => { if (world?.id === id) void loadMarkerSets?.(); },
     snapshot: missed => {
       syncLive();
@@ -170,8 +198,8 @@ async function start() {
     layers.setWorld(world?.id ?? null);
     loadMarkerSets = world ? markerSync(api, layers, world.id, worldAbort.signal) : undefined;
     void loadMarkerSets?.();
-    if (!world) { message = EMPTY; notices(); return; }
-    message = ''; syncLive(); notices();
+    if (!world) { message = 'noticeEmpty'; notices(); return; }
+    message = null; syncLive(); notices();
     const useLink = initial && (!link.world || link.world === world.id);
     const [x, y, z] = world.spawn;
     const linked = useLink && (link.x !== null || link.z !== null);
@@ -185,13 +213,13 @@ async function start() {
     const preset = streamPreset(hud.quality);
     const stream = new WorldStream(client, pool, renderer, (err, retryingChunk) => {
       if (!retryingChunk) return report(err);
-      console.warn('YuiAtlas', err); hud.toast('部分区块加载失败，正在重试');
+      console.warn('YuiAtlas', err); hud.toast(t('toastChunksRetry'));
     }, preset);
     const overview = new OverviewLayer(client, renderer, resourcesHash, { budgetBytes: preset.overviewBudgetBytes, uploads: stream.uploads });
     const updates = new MapUpdates(world.id, client, scheduleMeta, report);
     view = new WorldView(client, stream, overview, updates, camera, () => streamPreset(hud.quality));
     client.onChange(change => {
-      message = ''; notices();
+      message = null; notices();
       updates.changed(change.kind === 'partial');
     });
     client.open().catch(err => { if (view?.client === client) report(err); });
@@ -210,14 +238,14 @@ async function start() {
       signal: session.signal, online,
       onWait: w => {
         console.warn('YuiAtlas', w.error); waiting = true;
-        message = w.offline ? OFFLINE : RETRYING;
-        splash.setMessage(message);
+        const key = message = w.offline ? 'noticeOffline' : 'noticeRetrying';
+        splash.setMessage(() => t(key));
         notices();
       },
     });
     if (waiting) {
       waiting = false;
-      if (message === RETRYING || message === OFFLINE) { message = ''; notices(); }
+      if (message === 'noticeRetrying' || message === 'noticeOffline') { message = null; notices(); }
     }
     return value;
   };
@@ -236,6 +264,10 @@ async function start() {
     // The snapshot and 2D tiles can already stream. Only meshing depends on setResources.
     // Every meta refresh re-applies web.title, so a config reload (or clearing it) reaches open pages.
     hud.setTitle(meta.title ?? '');
+    serverLook = meta;
+    applyLook(); hud.syncTheme();
+    applyLogo(document, safeLogoUrl(meta.logoUrl, base));
+    hud.configure(resolveFeatures(meta));
     if (initial) {
       hud.setAvatarUrl(meta.avatarUrl ?? '');
       worlds = meta.worlds;
@@ -316,9 +348,9 @@ async function start() {
     e.preventDefault();
     const next = noteContextLoss(contextStore, Date.now(), world ? { world: world.id, ...camera.capture() } : null);
     stop();
-    hud.notice('error', next === 'reload' ? CONTEXT_LOST : CONTEXT_HALT);
+    hud.notice('error', t(next === 'reload' ? 'noticeContextLost' : 'noticeContextHalt'));
     if (next !== 'reload') return;
-    const timeout = window.setTimeout(() => hud.notice('error', CONTEXT_STUCK), CONTEXT_RESTORE_WAIT_MS);
+    const timeout = window.setTimeout(() => hud.notice('error', t('noticeContextStuck')), CONTEXT_RESTORE_WAIT_MS);
     page.signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
     canvas.addEventListener('webglcontextrestored', () => {
       clearTimeout(timeout);
@@ -437,7 +469,7 @@ async function start() {
     }
     if (world && now - lastLink > 750) {
       lastLink = now;
-      const url = buildDeepLink(base, world.id, ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()));
+      const url = withOverrides(buildDeepLink(base, world.id, ...(camera.mode === 'fly' ? camera.flyPos : camera.focus())), [language, theme]);
       if (url !== location.href) history.replaceState(null, '', url);
     }
     frame = requestAnimationFrame(tick);
@@ -459,5 +491,5 @@ start().catch(err => {
   const splash = document.querySelector<HTMLElement>('#splash');
   if (splash) splash.hidden = true;
   const notice = document.querySelector<HTMLElement>('#notice')!;
-  notice.hidden = false; notice.textContent = `无法打开地图：${err instanceof Error ? err.message : String(err)}`;
+  notice.hidden = false; notice.textContent = t('openFailed', { message: err instanceof Error ? err.message : String(err) });
 });

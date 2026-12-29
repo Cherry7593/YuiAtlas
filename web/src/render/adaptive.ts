@@ -1,3 +1,4 @@
+import { t } from '../ui/i18n';
 export type Quality = 'ultra' | 'fancy' | 'fast';
 
 export interface DeviceEnv {
@@ -142,8 +143,8 @@ export class PerformanceGuard {
           renderScale: this.renderScale,
           quality: next,
           toast: next === 'fast'
-            ? '检测到设备较吃力，已自动切换流畅模式（面板可随时切回）'
-            : '检测到帧率偏低，已自动切换光影模式（面板可随时切回）',
+            ? t('toastGuardFast')
+            : t('toastGuardFancy'),
         };
       }
       if (this.renderScale > GUARD_SCALE_FLOOR + 0.01) {

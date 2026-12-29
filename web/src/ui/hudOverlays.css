@@ -1,6 +1,6 @@
 /* ── Map pins ──────────────────────────────────────────────────────────── */
 #pins { pointer-events: none; overflow: hidden; }
-.pin { position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 6px; width: max-content; max-width: min(170px, 42vw); padding: 3px 8px 3px 6px; border: 1px solid #3a4048; border-radius: var(--r); background: var(--surface); color: var(--ink); box-shadow: inset 3px 0 0 var(--accent), 2px 2px 0 var(--shadow-hard); font: 600 12px/1.45 var(--font); pointer-events: auto; cursor: pointer; }
+.pin { position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 6px; width: max-content; max-width: min(170px, 42vw); padding: 3px 8px 3px 6px; border: 1px solid var(--rim); border-radius: var(--r); background: var(--surface); color: var(--ink); box-shadow: inset 3px 0 0 var(--accent), 2px 2px 0 var(--shadow-hard); font: 600 12px/1.45 var(--font); pointer-events: auto; cursor: pointer; }
 .pin-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pin.player { gap: 8px; }
 .pin .avatar { width: 20px; height: 20px; font-size: 11px; }
@@ -8,7 +8,7 @@
 /* Yellow heading arrow with a charcoal rim: two stacked triangles, no filter. */
 .pin .dir::before, .pin .dir::after { content: ''; position: absolute; left: 50%; border-style: solid; border-color: transparent; border-top-width: 0; }
 .pin .dir::before { top: -1px; margin-left: -5px; border-width: 0 5px 8px; border-bottom-color: var(--block); }
-.pin .dir::after { top: 1.5px; margin-left: -3px; border-width: 0 3px 4.8px; border-bottom-color: var(--accent); }
+.pin .dir::after { top: 1.5px; margin-left: -3px; border-width: 0 3px 4.8px; border-bottom-color: var(--accent-on-block); }
 .pin.marker { padding-left: 8px; box-shadow: inset 3px 0 0 var(--warn), 2px 2px 0 var(--shadow-hard); }
 .pin.marker::before { content: '◆'; color: var(--warn); font-size: 9px; }
 
@@ -27,18 +27,21 @@
 .ext-xyz b { font-weight: inherit; white-space: nowrap; }
 .ext-xyz b + b { margin-left: 6px; }
 .ext-xyz b::before { content: attr(data-axis); margin-right: 5px; color: var(--muted); }
-.ext-layer .ext-copy { margin-top: 6px; background: var(--block); color: var(--on-block); font-weight: 600; }
+.ext-foot { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px -24px 0 0; }
+.ext-layer :where(.ext-copy, .ext-link) { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px; border: 1px solid var(--line-control); border-radius: var(--r); color: var(--ink); font-size: 12.5px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.ext-layer .ext-copy { border-color: var(--block); background: var(--block); color: var(--on-block); }
 .ext-layer .ext-copy:not(:disabled):hover, .ext-layer .ext-copy:not(:disabled):active { background: var(--block-hover); }
+@media (hover: hover) { .ext-link:hover { border-color: var(--line-strong); } }
 .ext-layer .close { position: absolute; top: 2px; right: 2px; min-height: 30px; min-width: 30px; }
 
 /* ── Startup splash overlay ────────────────────────────────────────────── */
 .splash { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; padding: 24px; opacity: 1; transition: opacity 320ms var(--ease);
   /* 24px engineering grid with tick dots at the crossings: pure CSS, zero requests. */
   background:
-    radial-gradient(circle at 0.5px 0.5px, rgb(21 24 28 / 0.22) 1px, transparent 1.5px) -0.5px -0.5px / 24px 24px,
-    linear-gradient(rgb(21 24 28 / 0.045) 1px, transparent 1px) 0 0 / 24px 24px,
-    linear-gradient(90deg, rgb(21 24 28 / 0.045) 1px, transparent 1px) 0 0 / 24px 24px,
-    linear-gradient(180deg, #e7eaee 0%, #f1f3f5 60%, var(--bg) 100%); }
+    radial-gradient(circle at 0.5px 0.5px, var(--grid-dot) 1px, transparent 1.5px) -0.5px -0.5px / 24px 24px,
+    linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(180deg, var(--splash-top) 0%, var(--splash-mid) 60%, var(--bg) 100%); }
 .splash[data-state=ready] { opacity: 0; pointer-events: none; }
 .splash-card { position: relative; display: flex; flex-direction: column; align-items: center; gap: 10px; min-width: min(280px, 82vw); max-width: min(420px, 100%); padding: 26px 30px 22px; text-align: center; transition: transform 280ms var(--ease), opacity 240ms var(--ease); --cut: 14px; }
 .splash-card::before { background:
@@ -47,7 +50,7 @@
     var(--surface) border-box; }
 .splash[data-state=ready] .splash-card { transform: translateY(-6px) scale(.97); opacity: 0; }
 .splash-mark { display: grid; place-items: center; width: 52px; height: 52px; background: var(--block); box-shadow: inset 0 -3px 0 var(--accent); }
-.splash-mark svg { width: 28px; height: 28px; color: var(--accent); stroke-width: 1.5; stroke-linejoin: round; }
+.splash-mark svg { width: 28px; height: 28px; color: var(--accent-on-block); stroke-width: 1.5; stroke-linejoin: round; }
 .splash-title { max-width: 100%; font-size: 15px; font-weight: 700; letter-spacing: .01em; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .splash-stage { font-size: 12.5px; color: var(--muted); min-height: 1.5em; }
 .splash-bar { position: relative; width: 180px; height: 4px; margin-top: 4px; background: var(--block); overflow: hidden; }
@@ -83,4 +86,4 @@ noscript { position: absolute; background: var(--surface); color: var(--ink); bo
 .flight-pad button:nth-child(2) { grid-column: 1; }
 .altitude { right: var(--right); bottom: calc(var(--bottom) + 104px); display: grid; gap: 2px; }
 #flight button { background: var(--well); color: var(--ink); font-weight: 600; }
-#flight button:active { background: var(--block); color: var(--accent); }
+#flight button:active { background: var(--block); color: var(--accent-on-block); }

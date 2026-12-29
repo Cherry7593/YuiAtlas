@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { contrast, PALETTE } from '../src/ui/theme';
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 // Expand in actual cascade order so splitting the stylesheet cannot bypass any guard.
@@ -49,9 +50,42 @@ describe('hud.css guard rails', () => {
     expect(html).not.toMatch(/backdrop-filter/i);
   });
 
-  it('ships the single light theme', () => {
-    expect(css).toMatch(/color-scheme:\s*light/);
+  it('starts light and ships a complete dark theme', () => {
+    expect(block(':root')).toMatch(/color-scheme:\s*light/);
+    expect(block(':root[data-theme=dark]')).toMatch(/color-scheme:\s*dark/);
+    expect(html).toContain('data-theme="light"');
     expect(html).toContain('<meta name="theme-color" content="#f6f7f9">');
+    // The dark theme only overrides variables that exist, and covers every one the light theme gives a plain colour.
+    const names = (rule: string) => [...rule.matchAll(/(--[\w-]+):/g)].map(m => m[1]!);
+    const light = names(block(':root')), dark = names(block(':root[data-theme=dark]'));
+    for (const name of dark) expect(light, name).toContain(name);
+    for (const name of ['--theme-bg', '--theme-bg-light', '--theme-fg', '--theme-fg-light', '--bg', '--surface', '--solid', '--well', '--well-strong', '--block', '--ink',
+      '--muted', '--faint', '--line', '--line-control', '--line-strong', '--accent-ink', '--ok-ink', '--warn-ink', '--err-ink', '--map-bg']) expect(dark, name).toContain(name);
+  });
+
+  it('keeps text readable in both themes, extension variables included', () => {
+    for (const [theme, rule] of [['light', block(':root')], ['dark', `${block(':root')}${block(':root[data-theme=dark]')}`]] as const) {
+      const value = (name: string) => [...rule.matchAll(new RegExp(`\\n\\s*${name}: ([^;]+);`, 'g'))].at(-1)![1]!;
+      const { surface, block: fill, chrome } = PALETTE[theme];
+      const [r, g, b] = surface.match(/\w\w/g)!.map(h => Number.parseInt(h, 16));
+      expect(value('--surface')).toBe(`rgb(${r} ${g} ${b} / 0.96)`); // theme.ts checks accents against the same colours
+      expect(value('--block')).toBe(fill);
+      expect(value('--theme-bg')).toBe(chrome);
+      for (const bg of ['--theme-bg', '--theme-bg-light']) for (const fg of ['--theme-fg', '--theme-fg-light']) {
+        expect(contrast(value(fg), value(bg)), `${theme} ${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+      }
+      for (const name of ['--ink', '--muted', '--ok-ink', '--warn-ink', '--err-ink', '--accent-ink']) {
+        expect(contrast(value(name), surface), `${theme} ${name}`).toBeGreaterThanOrEqual(4.5);
+        expect(contrast(value(name), value('--well')), `${theme} ${name} on well`).toBeGreaterThanOrEqual(4.2);
+      }
+      expect(contrast(value('--on-block'), fill)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(value('--accent'), fill)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(value('--on-accent'), value('--accent'))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('names no particular extension', () => {
+    expect(css + html).not.toMatch(/yuiroad|tsld|TSL/i);
   });
 
   it('declares the BlueMap theme variables extension UI reads, as a high-contrast light pair', () => {
@@ -129,7 +163,7 @@ describe('hud.css guard rails', () => {
     expect(button).not.toContain('class="compass"');
   });
 
-  it('keeps the drawer between the top-right tools and the bottom-right zoom / 群系与结构 buttons', () => {
+  it('keeps the drawer between the top-right tools and the bottom-right zoom', () => {
     const panel = block('.panel');
     expect(panel).toMatch(/top: calc\(var\(--top\) \+ var\(--bar\) \+ var\(--gap\) \+ var\(--ext-top\)\)/);
     expect(panel).toMatch(/max-height: calc\([^;]*- var\(--reserve\)\)/);
@@ -139,10 +173,9 @@ describe('hud.css guard rails', () => {
     expect(block('.pane')).toMatch(/overflow-y: auto/);
   });
 
-  it('caps the brand ≥20px short of the YuiRoad search box (centred above 1400px, left + 286px / 276px below)', () => {
-    expect(block('.corner')).toMatch(/max-width: min\(560px, calc\(50vw - min\(12rem, 50vw - 32rem\) - var\(--left\) - 20px\)\)/);
-    expect(css).toMatch(/@media \(max-width: 1400px\) \{\s*\.corner \{ max-width: 264px; \}/);
-    expect(css).toMatch(/@media \(max-width: 1020px\) \{ \.corner \{ max-width: 254px; \} \}/);
+  it('keeps brand and search short of the tools and of any measured extension bar, wrapping when tight', () => {
+    expect(block('.corner')).toMatch(/flex-wrap: wrap/);
+    expect(block('.corner')).toMatch(/[^-]width: min\(var\(--corner-max, 760px\), calc\(100% - [^;]*var\(--tools-w\)/);
   });
 
   it('keeps reduced-motion and forced-colors support', () => {

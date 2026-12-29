@@ -24,10 +24,11 @@ function fakeTab(pane: string): FakeTab {
 }
 
 function rig(initial?: Pane) {
-  const tabs = { find: fakeTab('find'), layers: fakeTab('layers'), display: fakeTab('display') };
-  const panes: Record<Pane, PaneNode> = { find: { hidden: false }, layers: { hidden: false }, display: { hidden: false } };
+  const tabs = { find: fakeTab('find'), layers: fakeTab('layers'), health: fakeTab('health'), display: fakeTab('display') };
+  tabs.health.hidden = true; // off by default, like the page
+  const panes: Record<Pane, PaneNode> = { find: { hidden: false }, layers: { hidden: false }, health: { hidden: false }, display: { hidden: false } };
   const changes: Pane[] = [];
-  const ctl = new PanelTabs([tabs.find, tabs.layers, tabs.display], panes, p => changes.push(p), initial);
+  const ctl = new PanelTabs([tabs.find, tabs.layers, tabs.health, tabs.display], panes, p => changes.push(p), initial);
   /** Asserts exactly `pane` is shown and selected. */
   const shows = (pane: Pane) => {
     expect(ctl.current).toBe(pane);
@@ -40,7 +41,7 @@ function rig(initial?: Pane) {
   return { tabs, panes, changes, ctl, shows };
 }
 
-describe('panel category tabs (查找 / 图层 / 显示)', () => {
+describe('panel category tabs (查找 / 图层 / 监控 / 显示)', () => {
   it('opens on 查找 with the other panes hidden', () => {
     const { shows, changes } = rig();
     shows('find');
@@ -67,9 +68,21 @@ describe('panel category tabs (查找 / 图层 / 显示)', () => {
     expect(tabs.display.press('a')).toBe(false); shows('display'); // other keys pass through
   });
 
+  it('adds an enabled module to the key order and leaves its pane when it is switched off', () => {
+    const { tabs, ctl, shows, changes } = rig();
+    ctl.setHidden('health', false);
+    tabs.find.press('ArrowRight'); tabs.layers.press('ArrowRight'); shows('health');
+    ctl.setHidden('health', true); shows('find');
+    expect(tabs.health.hidden).toBe(true);
+    ctl.setHidden('find', true); shows('layers');
+    tabs.layers.press('ArrowLeft'); shows('display');
+    ctl.setHidden('find', false); shows('display');
+    expect(changes).toEqual(['layers', 'health', 'find', 'layers', 'display']);
+  });
+
   it('honours an initial pane and ignores tabs without a known data-pane', () => {
     const stray = fakeTab('bogus');
-    const panes: Record<Pane, PaneNode> = { find: { hidden: false }, layers: { hidden: false }, display: { hidden: false } };
+    const panes: Record<Pane, PaneNode> = { find: { hidden: false }, layers: { hidden: false }, health: { hidden: false }, display: { hidden: false } };
     const ctl = new PanelTabs([fakeTab('find'), stray, fakeTab('layers'), fakeTab('display')], panes, undefined, 'display');
     expect(ctl.current).toBe('display');
     expect(panes.display.hidden).toBe(false);
@@ -109,6 +122,9 @@ describe('panel markup', () => {
     expect(section('pane-find')).not.toMatch(/^<section[^>]*hidden/);
     expect(section('pane-layers')).toMatch(/^<section[^>]*hidden>/);
     expect(section('pane-display')).toMatch(/^<section[^>]*hidden>/);
+    // Monitoring is opt-in: no trace of it until the server says so.
+    expect(section('pane-health')).toMatch(/^<section[^>]*hidden>/);
+    for (const id of ['tab-health', 'health-pill']) expect(section(id)).toMatch(/^<button[^>]*hidden>/);
     expect(section('tab-find')).toContain('id="find-count"');
   });
 
@@ -121,22 +137,26 @@ describe('panel markup', () => {
     for (const t of ['""', '"0"', '"6000"', '"12000"', '"18000"']) expect(display).toContain(`data-time=${t}`);
   });
 
-  it('moves view modes to the bottom dock and leaves three tools top-right', () => {
+  it('moves view modes to the bottom dock and keeps only the health pill and the panel button top-right', () => {
     const controls = html.match(/<nav class="controls[\s\S]*?<\/nav>/)![0];
-    expect([...controls.matchAll(/<button id="([\w-]+)"/g)].map(m => m[1])).toEqual(['copy', 'spawn', 'panel-toggle']);
+    expect([...controls.matchAll(/<button id="([\w-]+)"/g)].map(m => m[1])).toEqual(['health-pill', 'panel-toggle']);
     expect(controls).not.toContain('data-mode');
     const dock = html.match(/<nav class="dock[\s\S]*?<\/nav>/)![0];
     expect([...dock.matchAll(/data-mode="(\w+)"/g)].map(m => m[1])).toEqual(['orbit', 'top', 'fly']);
-    expect(dock).toContain('id="hint-toggle"');
-    expect(dock).toContain('aria-controls="hint"');
+    const actions = html.match(/<div class="panel-actions"[\s\S]*?<\/div>/)![0];
+    expect(section('panel')).toContain(actions);
+    expect([...actions.matchAll(/<button id="([\w-]+)"/g)].map(m => m[1])).toEqual(['spawn', 'copy', 'theme-toggle', 'lang-toggle', 'hint-toggle']);
+    expect(section('hint-toggle')).toContain('aria-controls="hint"');
     // Shortcut card is folded until asked for; hud.ts still drives these ids.
     expect(html).toMatch(/<div id="hint" class="hint glass" role="note" hidden>/);
     for (const id of ['hint-text', 'hint-close']) expect(section('hint')).toContain(`id="${id}"`);
   });
 
-  it('keeps the brand alone top-left and the telemetry strip outside it', () => {
-    const corner = html.match(/<div class="corner">[\s\S]*?<\/header>\s*<\/div>/)![0];
+  it('keeps brand and search top-left and the telemetry strip outside it', () => {
+    const corner = html.match(/<div class="corner">[\s\S]*?<\/header>/)![0];
     expect(corner).toContain('id="world"');
+    expect(corner).toContain('href="#chevron-down"');
+    expect(html).toMatch(/<\/header>\s*<div id="global-search"/);
     expect(corner).not.toContain('coord-badge');
     for (const id of ['needle', 'coords', 'coord-x', 'coord-y', 'coord-z', 'coord-h', 'stats']) expect(html).toContain(`id="${id}"`);
   });

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <link rel="preload" as="fetch" href="./api/v1/meta" crossorigin="anonymous">
@@ -8,6 +8,14 @@
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <script>
+    /* Paints the visitor's own theme before the bundle arrives; src/ui/theme.ts takes over from there. */
+    (function () {
+      var theme = new URLSearchParams(location.search).get('theme');
+      try { if (theme !== 'light' && theme !== 'dark') theme = localStorage.getItem('yuiatlas.theme'); } catch (e) { /* blocked storage */ }
+      if (theme === 'dark') { document.documentElement.dataset.theme = 'dark'; document.documentElement.classList.add('dark'); }
+    })();
+  </script>
   <title>YuiAtlas 3D 地图</title>
   <link rel="stylesheet" href="/src/ui/hud.css">
   <script type="module" src="/src/main.ts"></script>
@@ -23,10 +31,17 @@
     <symbol id="panel-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
     <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5"/></symbol>
     <symbol id="tune" viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><path d="M13 4.5h4v5h-4zM7 14.5h4v5H7z"/></symbol>
+    <symbol id="chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v3m0 13v3M2.5 12h3m13 0h3M5.3 5.3l2.1 2.1m9.2 9.2 2.1 2.1m0-13.4-2.1 2.1m-9.2 9.2-2.1 2.1"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c5 5 5 12 0 17-5-5-5-12 0-17z"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.5 9.7a2.5 2.5 0 1 1 3.6 2.2c-.8.4-1.1.9-1.1 1.8M12 16v1.2"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2.5 12.5h4.5l3-7.5 4 14 3-6.5h4.5"/></symbol>
     <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
   </defs></svg>
   <main aria-label="YuiAtlas 3D 地图">
-    <canvas id="map" tabindex="0" aria-label="三维地图，左键拖动平移，右键拖动旋转，滚轮缩放，双击聚焦，方向键或 WASD 移动，数字键 1 至 3 切换模式">你的浏览器无法显示三维地图</canvas>
+    <canvas id="map" tabindex="0" data-i18n-aria="canvasLabel" data-i18n="canvasFallback" aria-label="三维地图，左键拖动平移，右键拖动旋转，滚轮缩放，双击聚焦，方向键或 WASD 移动，数字键 1 至 3 切换模式">你的浏览器无法显示三维地图</canvas>
     <div id="pins" aria-hidden="true"></div>
     <div id="splash" class="splash" role="status" aria-live="polite" data-state="loading">
       <div class="splash-card">
@@ -41,98 +56,125 @@
       <header class="brand glass">
         <span class="brand-mark" aria-hidden="true"><svg><use href="#cube"/></svg></span>
         <div><h1>YuiAtlas 3D 地图</h1><p id="sync" role="status" data-state="connecting">连接中…</p></div>
-        <label class="world" title="当前世界"><span class="sr-only">当前世界</span><select id="world" disabled><option>加载中…</option></select></label>
+        <label class="world" data-i18n-title="worldLabel" title="当前世界"><span class="sr-only" data-i18n="worldLabel">当前世界</span><select id="world" disabled><option data-i18n="worldLoading">加载中…</option></select><svg class="chevron" aria-hidden="true"><use href="#chevron-down"/></svg></label>
       </header>
+      <div id="global-search" class="gs glass" role="search">
+        <svg aria-hidden="true"><use href="#search"/></svg>
+        <input id="global-search-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="global-search-list" aria-keyshortcuts="/" data-i18n-aria="globalSearchPlaceholder" aria-label="搜索玩家、地标或坐标" data-i18n-placeholder="globalSearchPlaceholder" placeholder="搜索玩家、地标或坐标" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+        <kbd aria-hidden="true">/</kbd>
+        <button id="global-search-clear" type="button" data-i18n-title="globalSearchClear" title="清空" data-i18n-aria="globalSearchClear" aria-label="清空" hidden><svg aria-hidden="true"><use href="#x"/></svg></button>
+        <div id="global-search-results" class="gs-results" hidden>
+          <ul id="global-search-list" role="listbox" data-i18n-aria="globalSearchPlaceholder" aria-label="搜索玩家、地标或坐标"></ul>
+          <p id="global-search-empty" class="empty" role="status" data-i18n="globalSearchEmpty" hidden>没有匹配结果</p>
+        </div>
+      </div>
     </div>
 
-    <nav class="controls glass" aria-label="地图工具">
-      <button id="copy" title="复制坐标链接"><svg aria-hidden="true"><use href="#link"/></svg><span class="label sr-only">复制坐标链接</span></button>
-      <button id="spawn" title="回到出生点" disabled><svg aria-hidden="true"><use href="#locate"/></svg><span class="label sr-only">回到出生点</span></button>
-      <span class="divider" aria-hidden="true"></span>
-      <button id="panel-toggle" aria-controls="panel" aria-expanded="false" title="展开面板"><svg aria-hidden="true"><use href="#panel-icon"/></svg><span class="label">面板</span></button>
+    <nav class="controls glass" data-i18n-aria="toolsLabel" aria-label="地图工具">
+      <button id="health-pill" class="health-pill" type="button" aria-controls="panel" data-level="waiting" hidden><i aria-hidden="true"></i><span><b id="health-pill-tps">—</b><span class="unit"> TPS</span></span><span class="mspt"><b id="health-pill-mspt">—</b> ms</span></button>
+      <button id="panel-toggle" aria-controls="panel" aria-expanded="false" title="展开面板"><svg aria-hidden="true"><use href="#panel-icon"/></svg><span class="label" data-i18n="panelLabel">面板</span></button>
     </nav>
 
-    <aside id="panel" class="panel glass" aria-label="地图面板" data-open="false" inert>
-      <div class="panel-tabs" role="tablist" aria-label="面板分类">
-        <button id="tab-find" role="tab" data-pane="find" aria-selected="true" aria-controls="pane-find"><svg aria-hidden="true"><use href="#search"/></svg><span>查找</span><b id="find-count" title="在线玩家 0 人" data-zero="true">0</b></button>
-        <button id="tab-layers" role="tab" data-pane="layers" aria-selected="false" aria-controls="pane-layers" tabindex="-1"><svg aria-hidden="true"><use href="#layers"/></svg><span>图层</span></button>
-        <button id="tab-display" role="tab" data-pane="display" aria-selected="false" aria-controls="pane-display" tabindex="-1"><svg aria-hidden="true"><use href="#tune"/></svg><span>显示</span></button>
+    <aside id="panel" class="panel glass" data-i18n-aria="panelAria" aria-label="地图面板" data-open="false" inert>
+      <div class="panel-tabs" role="tablist" data-i18n-aria="panelTabsAria" aria-label="面板分类">
+        <button id="tab-find" role="tab" data-pane="find" aria-selected="true" aria-controls="pane-find"><svg aria-hidden="true"><use href="#search"/></svg><span data-i18n="tabFind">查找</span><b id="find-count" title="在线玩家 0 人" data-zero="true">0</b></button>
+        <button id="tab-layers" role="tab" data-pane="layers" aria-selected="false" aria-controls="pane-layers" tabindex="-1"><svg aria-hidden="true"><use href="#layers"/></svg><span data-i18n="tabLayers">图层</span></button>
+        <button id="tab-health" role="tab" data-pane="health" aria-selected="false" aria-controls="pane-health" tabindex="-1" hidden><svg aria-hidden="true"><use href="#pulse"/></svg><span data-i18n="tabHealth">监控</span></button>
+        <button id="tab-display" role="tab" data-pane="display" aria-selected="false" aria-controls="pane-display" tabindex="-1"><svg aria-hidden="true"><use href="#tune"/></svg><span data-i18n="tabDisplay">显示</span></button>
       </div>
       <section id="pane-find" class="pane places" role="tabpanel" aria-labelledby="tab-find">
-        <div class="tabs" role="group" aria-label="查找类别"><button id="players-tab" aria-pressed="true">在线玩家 <b id="players-count">0</b></button><button id="markers-tab" aria-pressed="false">地标 <b id="markers-count">0</b></button></div>
-        <label class="search"><svg aria-hidden="true"><use href="#search"/></svg><span class="sr-only">搜索玩家或地标</span><input id="places-search" type="search" placeholder="搜索玩家或地标" autocomplete="off" spellcheck="false" enterkeyhint="search"></label>
+        <div class="tabs" role="group" data-i18n-aria="findKindsAria" aria-label="查找类别"><button id="players-tab" aria-pressed="true"><span data-i18n="playersTab">在线玩家</span> <b id="players-count">0</b></button><button id="markers-tab" aria-pressed="false"><span data-i18n="markersTab">地标</span> <b id="markers-count">0</b></button></div>
+        <label class="search"><svg aria-hidden="true"><use href="#search"/></svg><span class="sr-only" data-i18n="placesSearchPlaceholder">搜索玩家或地标</span><input id="places-search" type="search" data-i18n-placeholder="placesSearchPlaceholder" placeholder="搜索玩家或地标" autocomplete="off" spellcheck="false" enterkeyhint="search"></label>
         <div id="places-list" class="list"></div>
       </section>
       <section id="pane-layers" class="pane" role="tabpanel" aria-labelledby="tab-layers" hidden>
         <div class="block" role="group" aria-labelledby="layers-title">
-          <h2 id="layers-title">地图图层</h2>
-          <label class="switch"><span>太阳阴影</span><input id="shadows" type="checkbox" role="switch" checked></label>
-          <label class="switch"><span>在线玩家</span><input id="show-players" type="checkbox" role="switch" checked></label>
-          <label class="switch"><span>地标</span><input id="show-markers" type="checkbox" role="switch" checked></label>
+          <h2 id="layers-title" data-i18n="layersTitle">地图图层</h2>
+          <label class="switch"><span data-i18n="layerShadows">太阳阴影</span><input id="shadows" type="checkbox" role="switch" checked></label>
+          <label id="show-players-row" class="switch"><span data-i18n="layerPlayers">在线玩家</span><input id="show-players" type="checkbox" role="switch" checked></label>
+          <label id="show-markers-row" class="switch"><span data-i18n="layerMarkers">地标</span><input id="show-markers" type="checkbox" role="switch" checked></label>
         </div>
         <div class="block" role="group" aria-labelledby="ext-layers-title">
-          <h2 id="ext-layers-title">扩展图层</h2>
+          <h2 id="ext-layers-title" data-i18n="extLayersTitle">扩展图层</h2>
           <div id="ext-layers" class="ext-layers" role="group" aria-labelledby="ext-layers-title" hidden></div>
+        </div>
+      </section>
+      <section id="pane-health" class="pane" role="tabpanel" aria-labelledby="tab-health" hidden>
+        <div class="block" role="group" aria-labelledby="health-title">
+          <h2 id="health-title">服务器性能</h2>
+          <dl id="health-figures" class="figures" hidden></dl>
+          <p id="health-note" class="empty">等待性能数据…</p>
+        </div>
+        <div id="health-regions" class="block" role="group" aria-labelledby="health-regions-title" hidden>
+          <h2 id="health-regions-title" data-i18n="healthRegionsTitle">活跃区域</h2>
+          <label class="switch"><span data-i18n="healthShowRegions">地图显示活跃区域</span><input id="health-show-regions" type="checkbox" role="switch"></label>
+          <div id="health-list" class="region-list"></div>
+          <p id="health-empty" class="empty" data-i18n="healthRegionsEmpty" hidden>当前暂无活跃区域</p>
         </div>
       </section>
       <section id="pane-display" class="pane" role="tabpanel" aria-labelledby="tab-display" hidden>
         <div class="block" role="group" aria-labelledby="quality-title">
-          <h2 id="quality-title">画质</h2>
+          <h2 id="quality-title" data-i18n="qualityTitle">画质</h2>
           <div class="chips" role="group" aria-labelledby="quality-title">
-            <button data-quality="ultra" aria-pressed="false">极清</button>
-            <button data-quality="fancy" aria-pressed="true">光影</button>
-            <button data-quality="fast" aria-pressed="false">流畅</button>
+            <button data-quality="ultra" aria-pressed="false" data-i18n="qualityUltra">极清</button>
+            <button data-quality="fancy" aria-pressed="true" data-i18n="qualityFancy">光影</button>
+            <button data-quality="fast" aria-pressed="false" data-i18n="qualityFast">流畅</button>
           </div>
-          <label class="switch" title="拖动时限制 60 帧以进一步省电"><span>节能锁帧</span><input id="power-save" type="checkbox" role="switch"></label>
+          <label class="switch" data-i18n-title="powerSaveTitle" title="拖动时限制 60 帧以进一步省电"><span data-i18n="powerSave">节能锁帧</span><input id="power-save" type="checkbox" role="switch"></label>
         </div>
         <div class="block" role="group" aria-labelledby="time-title">
-          <h2 id="time-title">时间</h2>
+          <h2 id="time-title" data-i18n="timeTitle">时间</h2>
           <div class="chips" role="group" aria-labelledby="time-title">
-            <button data-time="" aria-pressed="true">跟随服务器</button>
-            <button data-time="0" aria-pressed="false">清晨</button>
-            <button data-time="6000" aria-pressed="false">正午</button>
-            <button data-time="12000" aria-pressed="false">黄昏</button>
-            <button data-time="18000" aria-pressed="false">夜晚</button>
+            <button data-time="" aria-pressed="true" data-i18n="timeFollow">跟随服务器</button>
+            <button data-time="0" aria-pressed="false" data-i18n="timeDawn">清晨</button>
+            <button data-time="6000" aria-pressed="false" data-i18n="timeNoon">正午</button>
+            <button data-time="12000" aria-pressed="false" data-i18n="timeDusk">黄昏</button>
+            <button data-time="18000" aria-pressed="false" data-i18n="timeNight">夜晚</button>
           </div>
           <div class="slider" data-following="true">
-            <label for="time">手动时间</label><output id="time-out" for="time">跟随服务器</output>
+            <label for="time" data-i18n="timeManual">手动时间</label><output id="time-out" for="time">跟随服务器</output>
             <input id="time" type="range" min="0" max="23750" step="250" value="6000">
           </div>
         </div>
       </section>
+      <div class="panel-actions" role="group" data-i18n-aria="panelActionsAria" aria-label="快捷操作">
+        <button id="spawn" type="button" data-i18n-title="spawnTitle" title="回到出生点" disabled><svg aria-hidden="true"><use href="#locate"/></svg><span class="label" data-i18n="spawn">出生点</span></button>
+        <button id="copy" type="button" title="复制坐标链接"><svg aria-hidden="true"><use href="#link"/></svg><span class="label" data-i18n="copyLink">复制链接</span></button>
+        <button id="theme-toggle" type="button" title="切换深色主题"><svg aria-hidden="true"><use href="#moon"/></svg><span class="label">深色</span></button>
+        <button id="lang-toggle" type="button" data-i18n-title="langToggleTitle" title="Switch to English"><svg aria-hidden="true"><use href="#globe"/></svg><span class="label" data-i18n="langButton">EN</span></button>
+        <button id="hint-toggle" type="button" aria-controls="hint" aria-expanded="false" aria-keyshortcuts="?" data-i18n-title="help" title="操作说明"><svg aria-hidden="true"><use href="#help"/></svg><span class="label" data-i18n="help">操作说明</span></button>
+      </div>
     </aside>
 
     <div id="notice" class="notice glass" role="status" hidden></div>
     <div id="toast" class="toast glass" role="status" hidden></div>
 
-    <div class="zoom glass" role="group" aria-label="缩放"><button id="zoom-in" aria-label="放大" title="放大">+</button><button id="zoom-out" aria-label="缩小" title="缩小">−</button></div>
+    <div class="zoom glass" role="group" data-i18n-aria="zoomLabel" aria-label="缩放"><button id="zoom-in" data-i18n-aria="zoomIn" data-i18n-title="zoomIn" aria-label="放大" title="放大">+</button><button id="zoom-out" data-i18n-aria="zoomOut" data-i18n-title="zoomOut" aria-label="缩小" title="缩小">−</button></div>
 
-    <div class="coord-badge glass" role="group" aria-label="当前坐标">
-      <button id="compass" class="compass" type="button" title="回正北向" aria-label="回正北向"><span aria-hidden="true">N</span><i id="needle" aria-hidden="true"></i></button>
-      <button id="copy-coords" class="readout" type="button" title="点一下复制坐标" aria-label="点一下复制坐标" aria-describedby="coords stats">
-        <span id="coords"><span><i>X</i><b id="coord-x">—</b></span><span><i>Y</i><b id="coord-y">—</b></span><span><i>Z</i><b id="coord-z">—</b></span><span class="alt"><i>镜头高</i><b id="coord-h">—</b></span></span>
+    <div id="coord-badge" class="coord-badge glass" role="group" data-altitude="false" data-i18n-aria="coordsLabel" aria-label="当前坐标">
+      <button id="compass" class="compass" type="button" data-i18n-title="compassReset" data-i18n-aria="compassReset" title="回正北向" aria-label="回正北向"><span aria-hidden="true">N</span><i id="needle" aria-hidden="true"></i></button>
+      <button id="copy-coords" class="readout" type="button" data-i18n-title="copyCoordsTitle" data-i18n-aria="copyCoordsTitle" title="点一下复制坐标" aria-label="点一下复制坐标" aria-describedby="coords stats">
+        <span id="coords"><span><i>X</i><b id="coord-x">—</b></span><span><i>Y</i><b id="coord-y">—</b></span><span><i>Z</i><b id="coord-z">—</b></span><span class="alt"><i data-i18n="altitudeLabel">高</i><b id="coord-h">—</b></span></span>
         <span id="stats">— FPS · — 大块</span>
       </button>
     </div>
 
-    <nav class="dock glass" aria-label="视图模式">
-      <div class="seg" role="group" aria-label="视图模式">
-        <button data-mode="orbit" aria-pressed="true" title="3D 透视（1）"><svg aria-hidden="true"><use href="#cube"/></svg><span class="label">3D 透视</span><kbd aria-hidden="true">1</kbd></button>
-        <button data-mode="top" aria-pressed="false" title="2D 俯视（2）"><svg aria-hidden="true"><use href="#top"/></svg><span class="label">2D 俯视</span><kbd aria-hidden="true">2</kbd></button>
-        <button data-mode="fly" aria-pressed="false" title="自由飞行（3）"><svg aria-hidden="true"><use href="#fly"/></svg><span class="label">自由飞行</span><kbd aria-hidden="true">3</kbd></button>
+    <nav class="dock glass" data-i18n-aria="modesLabel" aria-label="视图模式">
+      <div class="seg" role="group" data-i18n-aria="modesLabel" aria-label="视图模式">
+        <button data-mode="orbit" aria-pressed="true" data-i18n-title="modeOrbit" title="3D 透视" aria-keyshortcuts="1"><svg aria-hidden="true"><use href="#cube"/></svg><span class="label" data-i18n="modeOrbit">3D 透视</span><kbd aria-hidden="true">1</kbd></button>
+        <button data-mode="top" aria-pressed="false" data-i18n-title="modeTop" title="2D 俯视" aria-keyshortcuts="2"><svg aria-hidden="true"><use href="#top"/></svg><span class="label" data-i18n="modeTop">2D 俯视</span><kbd aria-hidden="true">2</kbd></button>
+        <button data-mode="fly" aria-pressed="false" data-i18n-title="modeFly" title="自由飞行" aria-keyshortcuts="3"><svg aria-hidden="true"><use href="#fly"/></svg><span class="label" data-i18n="modeFly">自由飞行</span><kbd aria-hidden="true">3</kbd></button>
       </div>
-      <span class="divider" aria-hidden="true"></span>
-      <button id="hint-toggle" class="help" aria-controls="hint" aria-expanded="false" title="操作说明（?）"><span aria-hidden="true">?</span><span class="sr-only">操作说明</span></button>
     </nav>
 
     <div id="hint" class="hint glass" role="note" hidden>
       <p id="hint-text">左键平移 · 右键旋转 · 滚轮拉近 · 双击聚焦</p>
-      <p class="hint-keys"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切换视图 · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动 · <kbd>+</kbd><kbd>−</kbd> 缩放 · <kbd>?</kbd> 说明</p>
-      <button id="hint-close" class="close" aria-label="收起操作说明" title="收起">×</button>
+      <p id="hint-keys" class="hint-keys">1/2/3 切换视图 · / 搜索 · WASD 移动 · ? 说明</p>
+      <button id="hint-close" class="close" type="button" data-i18n-aria="helpClose" data-i18n-title="helpClose" aria-label="收起" title="收起">×</button>
     </div>
 
-    <div id="flight" aria-label="飞行控制" hidden><div class="flight-pad glass"><button data-key="KeyW" aria-label="前进">↑</button><button data-key="KeyA" aria-label="向左">←</button><button data-key="KeyS" aria-label="后退">↓</button><button data-key="KeyD" aria-label="向右">→</button></div><div class="altitude glass"><button data-key="Space">上升</button><button data-key="ShiftLeft">下降</button></div></div>
-    <noscript>请启用 JavaScript 以查看三维地图</noscript>
+    <div id="flight" data-i18n-aria="flightLabel" aria-label="飞行控制" hidden><div class="flight-pad glass"><button data-key="KeyW" data-i18n-aria="flightForward" aria-label="前进">↑</button><button data-key="KeyA" data-i18n-aria="flightLeft" aria-label="向左">←</button><button data-key="KeyS" data-i18n-aria="flightBack" aria-label="后退">↓</button><button data-key="KeyD" data-i18n-aria="flightRight" aria-label="向右">→</button></div><div class="altitude glass"><button data-key="Space" data-i18n="flightUp">上升</button><button data-key="ShiftLeft" data-i18n="flightDown">下降</button></div></div>
+    <noscript>请启用 JavaScript 以查看三维地图 · Please enable JavaScript to view the 3D map</noscript>
   </main>
 </body>
 </html>

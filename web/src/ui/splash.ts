@@ -1,9 +1,11 @@
+import { t, type MessageKey } from './i18n';
+
 type SplashStage = 'connect' | 'resources' | 'terrain';
 
-const STAGE_TEXT: Record<SplashStage, string> = {
-  connect: '正在连接世界…',
-  resources: '正在载入方块纹理…',
-  terrain: '正在铺开地形…',
+const STAGE_TEXT: Record<SplashStage, MessageKey> = {
+  connect: 'splashConnecting',
+  resources: 'splashResources',
+  terrain: 'splashTerrain',
 };
 
 const FADE_FALLBACK_MS = 450;
@@ -21,6 +23,7 @@ export class LoadingSplash {
   private readonly root: HTMLElement | null;
   private readonly stageEl: HTMLElement | null;
   private done = false;
+  private message: () => string = () => t('splashConnecting');
   private hideTimer: ReturnType<typeof setTimeout> | undefined;
   private onEnd: ((e: Event) => void) | null = null;
 
@@ -38,11 +41,18 @@ export class LoadingSplash {
   get active(): boolean { return !this.done; }
 
   setStage(stage: SplashStage): void {
-    this.setMessage(STAGE_TEXT[stage]);
+    this.setMessage(() => t(STAGE_TEXT[stage]));
   }
 
-  setMessage(text: string): void {
+  setMessage(message: () => string): void {
+    this.message = message;
+    this.refresh();
+  }
+
+  /** Writes the current stage again (after a language switch). */
+  refresh(): void {
     if (this.done || !this.stageEl) return;
+    const text = this.message();
     if (this.stageEl.textContent !== text) this.stageEl.textContent = text;
   }
 

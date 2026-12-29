@@ -268,6 +268,10 @@ class PaperRuntimeHost(
                 serverName = plugin.server.name,
                 avatarUrl = config.live.avatarUrl,
                 title = config.web.title,
+                ui = config.web.ui,
+                healthSource = if (config.web.enabled && config.web.ui.features.healthMonitor) {
+                    PaperHealthSource(plugin, worlds.idByUuid, config.web.ui.health.showRegions, warn)
+                } else null,
                 worlds = worlds.worlds,
                 threads = config.render.workerThreads,
                 flushSeconds = config.render.flushIntervalSeconds,
@@ -281,7 +285,8 @@ class PaperRuntimeHost(
                 cancelled = token::isCancelled,
             )
             val web = config.web
-            runtime.start(web.bind, web.port, web.corsOrigins, web.apiToken, web.staticOverrideDir, web.enabled)
+            runtime.start(web.bind, web.port, web.corsOrigins, web.apiToken, web.staticOverrideDir, web.enabled,
+                web.frameAncestors)
             token.check("publishing")
             return ActiveAtlas(gen, runtime, config, worlds, adapter)
         } catch (t: Throwable) {

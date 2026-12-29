@@ -14,6 +14,7 @@ internal class HttpExchange(
     val conn: HttpConnection,
     private val requests: AtomicInteger,
     private val running: () -> Boolean,
+    private val securityPolicy: String,
 ) : AutoCloseable {
     lateinit var req: HttpRequest
     var keepAlive = false
@@ -163,6 +164,7 @@ internal class HttpExchange(
         head.set("Server", "YuiAtlas")
         head.set("X-Content-Type-Options", "nosniff")
         head.set("Referrer-Policy", "no-referrer")
+        head.set("Content-Security-Policy", securityPolicy)
         corsOrigin?.let {
             head.set("Access-Control-Allow-Origin", it)
             head.set("Access-Control-Expose-Headers", EXPOSE)

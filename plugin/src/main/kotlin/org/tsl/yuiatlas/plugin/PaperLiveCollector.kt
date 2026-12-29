@@ -76,7 +76,8 @@ class PaperLiveCollector(
         val worldStates = active.worlds.uuidById.mapNotNull { (id, uuid) ->
             server.getWorld(uuid)?.let { LiveWorldState(id, it.time, it.hasStorm(), it.isThundering) }
         }
-        val online = server.onlinePlayers.toList()
+        // web.features.players=false: positions are not even collected.
+        val online = if (active.config.web.ui.features.players) server.onlinePlayers.toList() else emptyList()
         val staleAfter = TimeUnit.MILLISECONDS.toNanos(maxOf(MIN_STALE_MS, live.playerUpdateIntervalMs * 4))
         val begun = rounds.begin(active.generation, worldStates, online.map { it.uniqueId }, System.nanoTime(), staleAfter)
         begun.expired?.let(::publishAsync)

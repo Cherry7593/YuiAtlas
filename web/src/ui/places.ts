@@ -1,11 +1,13 @@
 import type { Marker, Player } from '../net/api';
 import type { Vec3 } from '../render/math';
+import { searchPlaces } from './globalSearch';
+import { t, type MessageKey } from './i18n';
 import { PlaceIndex, type Place, type PlaceKind as Kind } from './placeIndex';
 
 type Pin = { el: HTMLSpanElement; name: HTMLSpanElement; dir: HTMLElement | null; x: number; y: number; heading: number };
 const PAGE = 50, MAX_PINS = 120, DEG = Math.PI / 180;
-const EMPTY: Record<Kind, string> = { player: '当前暂无在线玩家', marker: '当前世界还没有地标' };
-const NO_MATCH: Record<Kind, string> = { player: '没有找到匹配的玩家', marker: '没有找到匹配的地标' };
+const EMPTY: Record<Kind, MessageKey> = { player: 'playersEmpty', marker: 'markersEmpty' };
+const NO_MATCH: Record<Kind, MessageKey> = { player: 'playersNoMatch', marker: 'markersNoMatch' };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ''): HTMLElementTagNameMap[K] {
   const n = document.createElement(tag); n.className = className; if (text) n.textContent = text; return n;
@@ -73,12 +75,15 @@ export class Places {
   private markerVersion = -1;
   private nearby: Place[] = [];
   private rows = new Map<string, HTMLButtonElement>();
-  private more = el('button', 'more', '显示更多');
+  private more = el('button', 'more', t('showMore'));
   private empty = el('p', 'empty');
   private showPlayers = document.getElementById('show-players') as HTMLInputElement;
   private showMarkers = document.getElementById('show-markers') as HTMLInputElement;
 
-  constructor(private go: (p: Vec3) => void, signal?: AbortSignal) {
+  /** Modules the server switched off are neither listed, searched nor pinned. */
+  private kinds: Record<Kind, boolean> = { player: true, marker: true };
+
+  constructor(private go: (place: Place) => void, signal?: AbortSignal) {
     this.more.onclick = () => { this.limit += PAGE; this.renderList(); };
     this.players.onclick = () => this.select('player'); this.markers.onclick = () => this.select('marker');
     this.showPlayers.onchange = this.showMarkers.onchange = () => { this.dirty = true; };
@@ -87,7 +92,7 @@ export class Places {
     }, { signal });
     this.search.addEventListener('keydown', e => {
       // Enter jumps to the first match, the fastest path from "type a name" to "look at it".
-      if (e.key === 'Enter') { const first = this.filtered()[0]; if (first) { e.preventDefault(); this.go(first.point); } }
+      if (e.key === 'Enter') { const first = this.filtered()[0]; if (first) { e.preventDefault(); this.go(first); } }
     }, { signal });
   }
 
@@ -102,6 +107,31 @@ export class Places {
     this.rows.clear();
   }
 
+  configure(kinds: Record<Kind, boolean>): void {
+    if (kinds.player === this.kinds.player && kinds.marker === this.kinds.marker) return;
+    this.kinds = kinds; this.dirty = true;
+    this.players.hidden = !kinds.player; this.markers.hidden = !kinds.marker;
+    document.getElementById('find-count')!.hidden = !kinds.player;
+    if (!kinds[this.tab]) this.select(kinds.player ? 'player' : 'marker');
+  }
+
+  /** Matches of the global search box, from the same index as the list. */
+  find(query: string): Place[] { return searchPlaces(this.index, query, this.kinds); }
+
+  /** Script-written texts after a language switch. */
+  refreshText(): void {
+    this.more.textContent = t('showMore');
+    this.badge(this.index.groups.player.length);
+    this.renderList();
+  }
+
+  private badge(online: number): void {
+    const badge = document.getElementById('find-count');
+    if (!badge) return;
+    setText(badge, String(online));
+    badge.dataset.zero = String(!online); badge.title = t('onlineCount', { n: online });
+  }
+
   private get open(): boolean { return this.panel.dataset.open !== 'false' && !this.pane.hidden; }
 
   /**
@@ -114,8 +144,7 @@ export class Places {
     const online = String(this.index.groups.player.length);
     setText(document.getElementById('players-count')!, online);
     // 查找 tab badge: who is online is readable before the pane is even opened.
-    const badge = document.getElementById('find-count');
-    if (badge && badge.textContent !== online) { badge.textContent = online; badge.dataset.zero = String(online === '0'); badge.title = `在线玩家 ${online} 人`; }
+    this.badge(this.index.groups.player.length);
     setText(document.getElementById('markers-count')!, String(this.index.groups.marker.length));
     // The marker list shows nothing a player update can change.
     if (this.open && (rebuilt || this.tab === 'player')) this.renderList();
@@ -170,7 +199,7 @@ export class Places {
         const text = el('span', 'name'); text.append(el('span', 'label'), el('small', 'xyz'));
         row.append(p.kind === 'player' ? this.avatar(p) : el('i', 'avatar marker', '◆'), text);
         const key = p.key;
-        row.onclick = () => { const place = this.index.get(key); if (place) this.go(place.point); };
+        row.onclick = () => { const place = this.index.get(key); if (place) this.go(place); };
         this.rows.set(key, row);
       }
       if (p.kind === 'player') setText(row.firstElementChild!.firstElementChild!, initial(p.name));
@@ -180,7 +209,7 @@ export class Places {
       if (this.list.children[i] !== row) this.list.insertBefore(row, this.list.children[i] ?? null);
     }
     if (!places.length) {
-      setText(this.empty, this.query && this.index.groups[this.tab].length ? NO_MATCH[this.tab] : EMPTY[this.tab]);
+      setText(this.empty, this.query && this.index.groups[this.tab].length ? t(NO_MATCH[this.tab]) : t(EMPTY[this.tab]));
       if (!this.empty.isConnected) this.list.append(this.empty);
     }
     if (places.length > page.length) { if (!this.more.isConnected) this.list.append(this.more); } else this.more.remove();
@@ -194,7 +223,7 @@ export class Places {
     }
     node.append(name); this.layer.append(node);
     const key = p.key;
-    node.onclick = () => { const place = this.index.get(key); if (place) this.go(place.point); };
+    node.onclick = () => { const place = this.index.get(key); if (place) this.go(place); };
     return { el: node, name, dir, x: NaN, y: NaN, heading: NaN };
   }
 
@@ -209,8 +238,8 @@ export class Places {
         this.markerVersion = this.index.markerVersion;
         this.centerX = center[0]; this.centerZ = center[2];
       }
-      const pool = this.showPlayers.checked ? players.slice() : [];
-      if (this.showMarkers.checked) pool.push(...this.nearby);
+      const pool = this.kinds.player && this.showPlayers.checked ? players.slice() : [];
+      if (this.kinds.marker && this.showMarkers.checked) pool.push(...this.nearby);
       this.candidates = nearestPins(pool, center);
       this.dirty = false;
       const keys = new Set(this.candidates.map(p => p.key));
