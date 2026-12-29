@@ -414,6 +414,31 @@ mod tests {
     }
 
     #[test]
+    fn longest_keys_and_deepest_nesting_match_the_parser() {
+        let long = "k".repeat(65535);
+        let doc = encode(&T::comp(vec![
+            ("pad", T::Bytes(vec![0; BUFFER - 70_000])), // the key straddles the first buffer end
+            (&long, T::Byte(1)),
+            ("Status", T::str("full")),
+        ]));
+        let kept = encode(&T::comp(vec![("Status", T::str("full"))]));
+        assert_eq!(prune(&doc).unwrap(), kept);
+        let nested = |levels: usize| {
+            let mut v = vec![COMPOUND, 0, 0];
+            for _ in 1..levels {
+                v.extend_from_slice(&[COMPOUND, 0, 1, b'n']);
+            }
+            v.extend(std::iter::repeat_n(END, levels));
+            v
+        };
+        for levels in [512, 513] {
+            let doc = nested(levels);
+            assert_eq!(prune(&doc).is_ok(), levels == 512);
+            assert_eq!(super::super::nbt::root(&doc).is_ok(), levels == 512);
+        }
+    }
+
+    #[test]
     fn retained_and_streamed_bytes_are_bounded_separately() {
         let doc = encode(&T::comp(mixed("a")));
         let kept = encode(&T::comp(map("a"))).len();

@@ -27,6 +27,7 @@ class MapPipelineBackoffTest {
     private val captures = AtomicInteger()
     private val warnings = CopyOnWriteArrayList<String>()
     private val region: Path get() = root.resolve("world").resolve("region")
+    private var maxPerFlush = 512
     private var onCapture: (Int, Int) -> ChunkData? = { _, _ -> null }
 
     private val world by lazy {
@@ -37,7 +38,7 @@ class MapPipelineBackoffTest {
         MapPipeline(mapOf(world.id to world), 2, 3600, 0.0, { _, x, z ->
             captures.incrementAndGet()
             CompletableFuture.completedFuture(onCapture(x, z))
-        }, { _, _ -> }, { warnings += it }, retryClock = now::get)
+        }, { _, _ -> }, { warnings += it }, maxPerFlush = maxPerFlush, retryClock = now::get)
     }
 
     @AfterTest fun close() = p.close()
@@ -84,7 +85,9 @@ class MapPipelineBackoffTest {
         now.addAndGet(60 * minute)
         assertTrue(attempted())
         assertEquals(0, p.queueSize)
-        assertTrue(TestRegions.blocks(assertNotNull(world.store.readSuperChunk(0, 0))).all { it.state == GOLD })
+        val blocks = TestRegions.blocks(assertNotNull(world.store.readSuperChunk(0, 0)))
+        assertEquals(setOf(0, 1), blocks.map { it.x shr 4 }.toSet(), "the repaired chunk is rendered too")
+        assertTrue(blocks.all { it.state == GOLD })
         now.addAndGet(600 * minute)
         assertTrue(!attempted(), "nothing is left to retry")
 
@@ -139,6 +142,36 @@ class MapPipelineBackoffTest {
         assertEquals(1, p.queueSize)
         now.addAndGet(minute)
         assertTrue(attempted())
+    }
+
+    @Test fun `a mark during the failing attempt is counted once when the flush budget is used up`() {
+        maxPerFlush = 1
+        writeBroken()
+        p.dirty("world", 0, 0)
+        attempted()
+        onCapture = { x, z -> if (x == 0 && z == 0) p.dirty("world", 0, 0); null }
+        assertTrue(attempted())
+        onCapture = { _, _ -> null }
+        assertEquals(1, p.queueSize)
+        assertEquals(1, p.progress().worlds.single().pendingDirty)
+        writeFixed()
+        now.addAndGet(minute)
+        assertTrue(attempted())
+        assertEquals(0, p.queueSize)
+        assertTrue(!attempted())
+    }
+
+    @Test fun `a flush that outlives close cannot bring cooldown state back`() {
+        val b = LiveRetryBackoff(now::get)
+        val key = DirtySuperChunkQueue.Key("world", 0, 0)
+        b.failed(key, "x"); b.failed(key, "x")
+        assertEquals(1, b.size)
+        b.close()
+        repeat(3) { assertNull(b.failed(key, "x")) }
+        assertEquals(0, b.size)
+        assertTrue(!b.mark(key))
+        now.addAndGet(600 * minute)
+        assertTrue(b.takeDue().isEmpty())
     }
 
     @Test fun `close reports parked superchunks and drops the cooldown state`() {

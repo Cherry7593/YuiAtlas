@@ -27,6 +27,7 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
 
     private val parked = ConcurrentHashMap<DirtySuperChunkQueue.Key, Parked>()
     private val streaks = ConcurrentHashMap<DirtySuperChunkQueue.Key, Streak>()
+    private var closed = false
 
     val size: Int get() = parked.size
     fun sizeOf(world: String): Int = if (parked.isEmpty()) 0 else parked.keys.count { it.world == world }
@@ -45,9 +46,12 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
         return parked.entries.filter { it.value.due(now) }.map { it.key }.onEach { parked.remove(it) }
     }
 
-    /** Records a failed attempt and parks [key] unless it may retry on the next flush. */
-    fun failed(key: DirtySuperChunkQueue.Key, reason: String): Decision {
-        val now = clock()
+    /** Records a failed attempt and parks [key] unless it may retry on the next flush; `null` once closed. */
+    fun failed(key: DirtySuperChunkQueue.Key, reason: String): Decision? = record(key, reason, clock())
+
+    @Synchronized
+    private fun record(key: DirtySuperChunkQueue.Key, reason: String, now: Long): Decision? {
+        if (closed) return null
         val streak = streaks[key]
         val failures = (streak?.failures ?: 0) + 1
         val delay = DELAYS[minOf(failures, DELAYS.size) - 1]
@@ -62,7 +66,10 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
         streaks.remove(key)
     }
 
-    fun clear() {
+    /** Drops all state for good: a flush that outlives the bounded shutdown wait cannot add any again. */
+    @Synchronized
+    fun close() {
+        closed = true
         parked.clear()
         streaks.clear()
     }

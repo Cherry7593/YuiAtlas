@@ -38,6 +38,16 @@ internal class ChunkNbtFilter(private val options: RegionReadOptions) {
         input = source
         pos = 0; end = 0; streamed = 0; size = 0
         filtering = mapFieldsOnly
+        try {
+            copyDocument()
+            return NbtReader(out, length = size, limits = options.nbtLimits)
+        } finally { // also after a failure: a rejected chunk must not pin its buffer for the rest of the region
+            input = InputStream.nullInputStream()
+            if (out.size > REUSED_OUTPUT) out = ByteArray(0)
+        }
+    }
+
+    private fun copyDocument() {
         need(1)
         val type = buf[pos].toInt() and 0xFF
         advance(1, true)
@@ -47,9 +57,6 @@ internal class ChunkNbtFilter(private val options: RegionReadOptions) {
             compound(1, true, Scope.ROOT)
         }
         do { pos = 0; end = 0 } while (refill())
-        val data = out
-        if (data.size > REUSED_OUTPUT) out = ByteArray(0)
-        return NbtReader(data, length = size, limits = options.nbtLimits)
     }
 
     /** Stream offset of [pos] (for messages). */
@@ -110,7 +117,7 @@ internal class ChunkNbtFilter(private val options: RegionReadOptions) {
     /** Same rules as [NbtReader] strings; decoding is only needed for the rare non-ASCII ones. */
     private fun validateUtf(at: Int, length: Int) {
         for (i in at until at + length) if (buf[i] < 0) {
-            decodeModifiedUtf8(buf, at, length)
+            decodeModifiedUtf8(buf, at, length, offset + (at - pos))
             return
         }
     }
@@ -174,7 +181,7 @@ internal class ChunkNbtFilter(private val options: RegionReadOptions) {
             var level = false
             if (filtering && scope != Scope.INNER) {
                 // Decoded like the parser does, so an overlong key can never be parsed but dropped here.
-                val key = decodeModifiedUtf8(buf, pos + 3, length)
+                val key = decodeModifiedUtf8(buf, pos + 3, length, offset + 3)
                 level = scope == Scope.ROOT && key == ChunkNbtParser.LEVEL
                 keepEntry = level || key in ChunkNbtParser.MAP_FIELDS
             } else {

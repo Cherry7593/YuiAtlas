@@ -194,7 +194,7 @@ class MapPipeline(
             Thread.currentThread().interrupt()
         } finally {
             workers.shutdown()
-            backoff.clear()
+            backoff.close()
         }
     }
 
@@ -245,7 +245,7 @@ class MapPipeline(
                 // A new event during capture may be newer than the snapshot. Keep it for the next flush
                 // without rendering the same key twice or letting a hot key monopolise the drain.
                 val keys = drained.filter { key ->
-                    // Marked between the drain and the failure of its last attempt: queued and parked at once.
+                    // A mark that raced with parking (see coolDownLive) left the key queued and parked at once.
                     if (backoff.mark(key)) false
                     else if (attempted.add(key)) true else {
                         deferred += key
@@ -390,10 +390,11 @@ class MapPipeline(
     /** The input was there but could not be read or rendered, which tends to repeat: back off. */
     private fun coolDownLive(key: DirtySuperChunkQueue.Key, e: Exception, deferred: MutableList<DirtySuperChunkQueue.Key>) {
         if (closing.get()) return deferLive(key, e, deferred)
-        states.getValue(key.world).liveFailures.incrementAndGet()
         val reason = pipelineRootMessage(e)
-        val decision = backoff.failed(key, reason)
+        val decision = backoff.failed(key, reason) ?: return deferLive(key, e, deferred)
+        states.getValue(key.world).liveFailures.incrementAndGet()
         if (decision.delayMillis == 0L) deferred += key
+        else if (queue.remove(key)) backoff.mark(key) // marked again during the attempt: wait in one place only
         if (!decision.warn) return
         val retry = if (decision.delayMillis == 0L) "retrying next flush"
         else "failure ${decision.failures} in a row, retrying in ${decision.delayMillis / 60_000} min"

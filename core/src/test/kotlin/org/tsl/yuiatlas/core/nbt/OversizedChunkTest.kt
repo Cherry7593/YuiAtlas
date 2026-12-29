@@ -117,7 +117,8 @@ class OversizedChunkTest {
             val expected = if (biomeCells[i] == 0) "minecraft:the_end" else "minecraft:end_highlands"
             assertEquals(expected, chunk.biome((i and 3) * 4, 48 + (i shr 4) * 4, ((i shr 2) and 3) * 4))
         }
-        assertEquals(light[0].toInt() and 15, chunk.blockLight(0, 48, 0))
+        assertEquals(1, chunk.blockLight(2, 48, 4), "low nibble of byte 0x21")
+        assertEquals(2, chunk.blockLight(3, 48, 4), "high nibble of byte 0x21")
     }
 
     @Test
@@ -218,6 +219,29 @@ class OversizedChunkTest {
             }
             assertEquals(NbtCompound(map()), reused.read(trickle, mapFieldsOnly = true).readRootCompound())
         }
+    }
+
+    @Test
+    fun `longest keys and deepest nesting match the parser and errors carry document offsets`() {
+        val status = NbtCompound.of("Status" to NbtString("full"))
+        val pad = "pad" to NbtByteArray(ByteArray(128 * 1024 - 70_000)) // the key straddles the first buffer end
+        val doc = NbtCompound(linkedMapOf(pad, "k".repeat(65535) to NbtByte(1)) + status)
+        assertEquals(status, filter(NbtWriter.encode(doc)).readRootCompound())
+        for (levels in listOf(512, 513)) {
+            val nested = byteArrayOf(10, 0, 0) +
+                ByteArray((levels - 1) * 4) { byteArrayOf(10, 0, 1, 'n'.code.toByte())[it % 4] } + ByteArray(levels)
+            assertEquals(levels == 512, runCatching { filter(nested) }.isSuccess)
+            assertEquals(levels == 512, runCatching { NbtReader.decode(nested) }.isSuccess)
+        }
+        val bad = bytesWithBadString(200_000)
+        val expected = assertFailsWith<NbtException> { NbtReader.decode(bad) }.message
+        assertEquals(expected, assertFailsWith<NbtException> { filter(bad) }.message)
+    }
+
+    /** `{p: byte[pad], s: "<FF>"}`: the malformed byte lies beyond the first buffer. */
+    private fun bytesWithBadString(pad: Int): ByteArray {
+        val head = NbtWriter.encode(NbtCompound.of("p" to NbtByteArray(ByteArray(pad))))
+        return head.copyOf(head.size - 1) + byteArrayOf(8, 0, 1, 's'.code.toByte(), 0, 1, -1, 0)
     }
 
     @Test

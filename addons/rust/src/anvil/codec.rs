@@ -3,7 +3,7 @@
 //! Codecs: 1 GZip (Java `GZIPInputStream` semantics: concatenated members, malformed trailing data
 //! ignored), 2 Zlib, 3 none, 4 LZ4 block stream (`net.jpountz.lz4.LZ4BlockInputStream` 1.15 rules,
 //! including the 28-bit masked XXHash32 block checksum). 127 (custom) and unknown ids are errors.
-//! Decoders never hold more than one block; callers bound the output (see [`super::prune`]).
+//! Decoders never hold more than one block (and its compressed form); callers bound the output (see [`super::prune`]).
 
 use std::io::{self, BufRead, ErrorKind, Read};
 
@@ -139,17 +139,21 @@ impl<R: Read> Lz4Blocks<R> {
             }
             return Ok(false);
         }
-        self.packed.clear();
+        // Raw blocks go straight into `block`, replacing the consumed one.
+        let target = if method == LZ4_RAW {
+            &mut self.block
+        } else {
+            &mut self.packed
+        };
+        target.clear();
         self.src
             .by_ref()
             .take(compressed as u64)
-            .read_to_end(&mut self.packed)?;
-        if self.packed.len() as i64 != compressed {
+            .read_to_end(target)?;
+        if target.len() as i64 != compressed {
             return Err(lz4_truncated());
         }
-        if method == LZ4_RAW {
-            std::mem::swap(&mut self.packed, &mut self.block);
-        } else {
+        if method == LZ4_LZ4 {
             self.block.resize(original as usize, 0);
             let n = lz4_flex::block::decompress_into(&self.packed, &mut self.block)
                 .map_err(lz4_corrupt)?;
