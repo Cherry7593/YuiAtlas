@@ -23,12 +23,21 @@ class StringPool {
  * Palette entries may be `{Name, Properties}`, `{id, properties}`, `{"": "minecraft:x"}` or a bare string.
  */
 object ChunkNbtParser {
+    /** 1.13–1.17 wrapper compound around the chunk body. */
+    internal const val LEVEL = "Level"
+
+    /**
+     * Every chunk body field [parse] reads, at the root and inside [LEVEL]; `RegionReader` drops all others while
+     * decompressing. A field read by [parse] must be listed here, and in `MAP_FIELDS` of the Rust scanner.
+     */
+    internal val MAP_FIELDS = setOf("DataVersion", "xPos", "zPos", "Status", "sections", "Sections")
+
     private val FULL_STATUSES = setOf("full", "minecraft:full", "postprocessed", "fullchunk")
 
     fun isFullStatus(status: String?): Boolean = status == null || status.lowercase() in FULL_STATUSES
 
     fun parse(root: NbtCompound, fallbackX: Int, fallbackZ: Int, pool: StringPool = StringPool()): ChunkData {
-        val level = root.compound("Level")
+        val level = root.compound(LEVEL)
         val body = level ?: root
         val dataVersion = root.int("DataVersion") ?: body.int("DataVersion") ?: 0
         val x = body.int("xPos") ?: fallbackX

@@ -14,6 +14,8 @@ Stages mutate ``<world_dir>/region`` in place (so incremental scans see the *sam
     v4     corrupt one chunk of r.8.0.mca (a damaged .mca must never overwrite a complete earlier render)
     bulk1  create the "bulk" world (3 small regions in separate shards, used for interrupt/kill tests)
     bulk2  rewrite every bulk region with a one-block change per region
+    hall   create the "hall" world: chunks whose block entities alone exceed 64 MiB decompressed
+    hall0  the same world without block entities (must render identically)
     list   print the stages and expected shard layout as JSON (no files written)
 
 The main world deliberately covers:
@@ -294,6 +296,7 @@ class Chunk:
         self.cx, self.cz = cx, cz
         self.fmt, self.biome_fmt, self.legacy, self.comp, self.status = fmt, biome_fmt, legacy, comp, status
         self.nbt_pos = nbt_pos
+        self.block_entities = None
         self.dv = dv or (3955 if not legacy else (2586 if legacy == "1.16" else 2230))
         self.sections = {sy: Section(sy) for sy in range(min_sy, max_sy + 1)}
         self.min_sy = min_sy
@@ -349,13 +352,16 @@ class Chunk:
     def root(self):
         secs = [self.sections[sy].to_nbt(self.fmt, self.biome_fmt, self.legacy) for sy in sorted(self.sections)]
         px, pz = self.nbt_pos if self.nbt_pos else (self.cx, self.cz)
+        extra = {}
+        if self.block_entities is not None:
+            extra["TileEntities" if self.legacy else "block_entities"] = NList(10, self.block_entities)
         if self.legacy:
             return {
                 "DataVersion": Int(self.dv),
-                "Level": {"xPos": Int(px), "zPos": Int(pz), "Status": Str("full" if self.status.endswith("full") else self.status),
+                "Level": {**extra, "xPos": Int(px), "zPos": Int(pz), "Status": Str("full" if self.status.endswith("full") else self.status),
                           "Sections": NList(10, secs)},
             }
-        return {"DataVersion": Int(self.dv), "xPos": Int(px), "zPos": Int(pz), "yPos": Int(self.min_sy),
+        return {**extra, "DataVersion": Int(self.dv), "xPos": Int(px), "zPos": Int(pz), "yPos": Int(self.min_sy),
                 "Status": Str(self.status), "sections": NList(10, secs)}
 
 
@@ -421,6 +427,8 @@ def compress(comp, raw):
         return 4, lz4_block_stream(raw)
     if comp == "external":
         return 2 | 0x80, zlib.compress(raw, 6)
+    if comp == "external_none":
+        return 3 | 0x80, raw
     raise ValueError(comp)
 
 
@@ -434,7 +442,7 @@ def write_region(region_dir, rx, rz, chunks):
         lx, lz = ch.cx - rx * 32, ch.cz - rz * 32
         assert 0 <= lx < 32 and 0 <= lz < 32, (rx, rz, ch.cx, ch.cz)
         code, payload = compress(ch.comp, encode_root(ch.root()))
-        if ch.comp == "external":
+        if code & 0x80:
             (region_dir / f"c.{ch.cx}.{ch.cz}.mcc").write_bytes(payload)
             payload = b""
         rec = struct.pack(">iB", len(payload) + 1, code) + payload
@@ -641,6 +649,27 @@ def _shared_stone(sy):
 
 
 # --------------------------------------------------------------------------------------------
+# Storage hall: block entities far above the 64 MiB in-memory limit, next to ordinary chunks
+# --------------------------------------------------------------------------------------------
+
+
+def hall_region(with_boxes):
+    chunks = [
+        chunk_fmt(0, 0, "name_props", DECOR_A),
+        legacy_chunk(1, 0, "1.16", "gzip"),
+        chunk_fmt(2, 0, "id_props", ["minecraft:shulker_box[facing=up]"], biome="minecraft:desert"),
+        chunk_fmt(3, 0, "string", ["minecraft:spruce_planks"]),
+    ]
+    chunks[2].comp = "external_none"
+    if with_boxes:
+        items = ByteArray(bytes(i // 512 for i in range(64 * 1024)))
+        boxes = [{"id": Str("minecraft:shulker_box"), "Items": items}] * (70 * 16)  # 70 MiB
+        for c in chunks[:3]:
+            c.block_entities = boxes
+    return chunks
+
+
+# --------------------------------------------------------------------------------------------
 
 
 def corrupt_chunk(path, lx, lz):
@@ -670,6 +699,8 @@ def stage(world, name):
         for rx, rz in BULK_REGIONS:
             p = write_region(region, rx, rz, bulk_region(rx, rz, name == "bulk2"))
             bump_mtime(p, 1 if name == "bulk2" else 0)
+    elif name in ("hall", "hall0"):
+        write_region(region, 0, 0, hall_region(name == "hall"))
     else:
         raise SystemExit(f"unknown stage {name}")
 

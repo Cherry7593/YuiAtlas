@@ -28,7 +28,7 @@ cargo clippy --locked --all-targets -- -D warnings
 tests/interop/run_interop.sh --strict-delete --isolate-build   # 另需仓库的 Gradle wrapper、JDK 25
 ```
 
-`tests/fixtures/gen_world.py` 生成含负坐标、跨区和跨分片边界、不同 Anvil 压缩格式的合成存档。互操作脚本在临时目录扫描并通过 Gradle 运行 Kotlin `RegionReader` / `SurfaceExtractor` 作为独立参照，再用 `ShardedVmapStore` 和每个分片的 `VmapReader` 实读 Rust 输出。比对 LOD0 的位置、状态、光照、64 项群系和四级高度网格，检查埋藏状态与调色板前缀，并逐帧对照 Kotlin 重编码后的**未压缩字节**。压缩级别、合法的调色板扩展历史、发布时间不要求整文件哈希相同。
+`tests/fixtures/gen_world.py` 生成含负坐标、跨区和跨分片边界、不同 Anvil 压缩格式的合成存档；`hall` 阶段另生成方块实体解压后超过 64 MiB 的区块（读盘时只保留地图字段，保留量上限 64 MiB，单区块解压总量上限 1 GiB，两端一致）。互操作脚本在临时目录扫描并通过 Gradle 运行 Kotlin `RegionReader` / `SurfaceExtractor` 作为独立参照，再用 `ShardedVmapStore` 和每个分片的 `VmapReader` 实读 Rust 输出。比对 LOD0 的位置、状态、光照、64 项群系和四级高度网格，检查埋藏状态与调色板前缀，并逐帧对照 Kotlin 重编码后的**未压缩字节**。压缩级别、合法的调色板扩展历史、发布时间不要求整文件哈希相同。
 
 验收还覆盖未更改时零重写、邻区修改和删除、坏输入不破坏旧数据、强制终止后恢复、损坏帧拒绝。成功时临时目录自动清理，失败时保留诊断报告。以上是合成存档正确性验收，不是多 TB 实盘吞吐基准。
 

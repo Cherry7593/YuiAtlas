@@ -230,6 +230,25 @@ fn assert_store_eq(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>)
 }
 
 #[test]
+fn huge_block_entities_render_like_an_empty_hall() {
+    let (cli, tmp) = setup();
+    let mut stores = Vec::new();
+    for stage in ["hall", "hall0"] {
+        let (world, out) = (
+            tmp.path().join(stage),
+            tmp.path().join(format!("{stage}-out")),
+        );
+        generate(&world, stage);
+        let o = cli.scan(&world, &out, false);
+        ok(&o, stage);
+        assert_eq!(counters(&o), (1, 0));
+        ok(&cli.verify(&out), "verify");
+        stores.push(store(&out));
+    }
+    assert_store_eq(&stores[0], &stores[1]);
+}
+
+#[test]
 fn output_does_not_depend_on_threads_or_budget() {
     let (cli, tmp) = setup();
     let world = tmp.path().join("world");

@@ -42,7 +42,8 @@ internal fun pipelineRootMessage(t: Throwable): String {
  * chunk (corrupt entry, truncated region; slot corrections do not count) is not written, and a scan skips
  * unreadable regions and withholds superchunks touching unreadable chunks (see [WorldRegionScanner]).
  * Keys whose live render or store write failed are re-queued only after the current flush, so each flush
- * tries a key at most once and the next flush retries it.
+ * tries a key at most once and the next flush retries it. A render that keeps failing (unreadable input) then
+ * cools down for increasingly long periods instead, see [LiveRetryBackoff].
  *
  * Memory: live flushes capture and render only [liveBatch] superchunks at a time, accumulating the rendered
  * results for one write per world; a scan keeps at most two regions in flight and accumulates finished regions
@@ -84,6 +85,8 @@ class MapPipeline(
     private val scanBatchMillis: Long = 12_000,
     /** Minimum interval between automatic live compactions per world (manual / end-of-scan bypasses). */
     compactCooldownMillis: Long = 5 * 60_000L,
+    /** Monotonic milliseconds, for the retry cooldown of failing live renders (tests). */
+    retryClock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : AutoCloseable {
     init {
         require(threads >= 1) { "threads must be >= 1" }
@@ -98,6 +101,7 @@ class MapPipeline(
     private val stores = PipelineStores(closing, compactRatio, compactCooldownMillis, warn, ::notifyUpdated)
     private val states = worlds.mapValues { WorldState(it.value) }
     private val queue = DirtySuperChunkQueue()
+    private val backoff = LiveRetryBackoff(retryClock)
     private val workers: ExecutorService = Executors.newFixedThreadPool(threads, daemon("YuiAtlas-map-worker"))
     private val maintenance: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(daemon("YuiAtlas-map-flush"))
     private val scanners: ExecutorService = Executors.newCachedThreadPool(daemon("YuiAtlas-map-scan"))
@@ -105,7 +109,8 @@ class MapPipeline(
     private val pendingCaptures = ConcurrentHashMap.newKeySet<CompletableFuture<ChunkData?>>()
     @Volatile private var ticker: ScheduledFuture<*>? = null
 
-    val queueSize: Int get() = queue.size
+    /** Superchunks waiting for a live render, including those cooling down after repeated failures. */
+    val queueSize: Int get() = queue.size + backoff.size
 
     /** Starts the periodic flush. Idempotent. */
     fun start() {
@@ -118,7 +123,8 @@ class MapPipeline(
 
     /** Marks superchunk ([scX], [scZ]) of [world] for a live re-render. Cheap and callable from any thread. */
     fun dirty(world: String, scX: Int, scZ: Int) {
-        if (!closing.get() && world in states) queue.add(world, scX, scZ)
+        if (closing.get() || world !in states) return
+        if (!backoff.mark(DirtySuperChunkQueue.Key(world, scX, scZ))) queue.add(world, scX, scZ)
     }
 
     /**
@@ -150,7 +156,7 @@ class MapPipeline(
     }
 
     fun progress(): PipelineProgress =
-        PipelineProgress(started.get() && !closing.get(), queue.size, states.values.map { it.snapshot() })
+        PipelineProgress(started.get() && !closing.get(), queueSize, states.values.map { it.snapshot() })
 
     /** Stop producers before HTTP grace so no new captures or scans start while connections drain. */
     @Synchronized
@@ -179,7 +185,7 @@ class MapPipeline(
             stores.awaitIdle()
             if (!maintenance.awaitTermination(15, TimeUnit.SECONDS)) warn("YuiAtlas map: a flush/compaction is still running at shutdown; not interrupting it")
             if (!scanners.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: a scan is still running at shutdown; it stops after its current region")
-            val left = queue.size
+            val left = queueSize
             if (left > 0) warn("YuiAtlas map: $left dirty superchunks were not rendered before shutdown; the next scan will repair them")
             workers.shutdown()
             if (!workers.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: worker threads are still finishing; not interrupting them")
@@ -188,6 +194,7 @@ class MapPipeline(
             Thread.currentThread().interrupt()
         } finally {
             workers.shutdown()
+            backoff.clear()
         }
     }
 
@@ -219,7 +226,8 @@ class MapPipeline(
 
     /**
      * Failed keys are collected in `deferred` and re-queued only when this flush ends, so a failing key is
-     * tried at most once per flush (the next flush retries it, close() reports it).
+     * tried at most once per flush (the next flush retries it, close() reports it). Keys cooling down after
+     * repeated render failures are parked in [backoff] and rejoin the queue here once their wait is over.
      */
     private fun flush(captureTimeout: Long) {
         val deferred = ArrayList<DirtySuperChunkQueue.Key>()
@@ -227,6 +235,7 @@ class MapPipeline(
         val byWorld = LinkedHashMap<String, MutableList<SuperChunkData>>()
         val now = System.currentTimeMillis()
         for (s in states.values) s.recentLive.values.removeIf { now - it > liveProtectMillis }
+        queue.addAll(backoff.takeDue())
         try {
             var processed = 0
             while (processed < maxPerFlush && !closing.get()) {
@@ -236,7 +245,9 @@ class MapPipeline(
                 // A new event during capture may be newer than the snapshot. Keep it for the next flush
                 // without rendering the same key twice or letting a hot key monopolise the drain.
                 val keys = drained.filter { key ->
-                    if (attempted.add(key)) true else {
+                    // Marked between the drain and the failure of its last attempt: queued and parked at once.
+                    if (backoff.mark(key)) false
+                    else if (attempted.add(key)) true else {
                         deferred += key
                         false
                     }
@@ -343,8 +354,9 @@ class MapPipeline(
         for ((key, job) in jobs) {
             try {
                 job.join()?.let { byWorld.getValue(key.world).add(it) }
+                backoff.succeeded(key)
             } catch (e: Exception) {
-                deferLive(key, e, deferred)
+                coolDownLive(key, e, deferred)
             }
         }
     }
@@ -367,11 +379,26 @@ class MapPipeline(
         }
     }
 
+    /** A failed capture is transient (busy or unloading region): always retried by the next flush. */
     private fun deferLive(key: DirtySuperChunkQueue.Key, e: Exception, deferred: MutableList<DirtySuperChunkQueue.Key>) {
         states.getValue(key.world).liveFailures.incrementAndGet()
         deferred += key
         if (!closing.get()) warn("YuiAtlas map: live render of ${key.world} superchunk (${key.scX},${key.scZ}) " +
             "skipped (previous render kept, retrying next flush): ${pipelineRootMessage(e)}")
+    }
+
+    /** The input was there but could not be read or rendered, which tends to repeat: back off. */
+    private fun coolDownLive(key: DirtySuperChunkQueue.Key, e: Exception, deferred: MutableList<DirtySuperChunkQueue.Key>) {
+        if (closing.get()) return deferLive(key, e, deferred)
+        states.getValue(key.world).liveFailures.incrementAndGet()
+        val reason = pipelineRootMessage(e)
+        val decision = backoff.failed(key, reason)
+        if (decision.delayMillis == 0L) deferred += key
+        if (!decision.warn) return
+        val retry = if (decision.delayMillis == 0L) "retrying next flush"
+        else "failure ${decision.failures} in a row, retrying in ${decision.delayMillis / 60_000} min"
+        warn("YuiAtlas map: live render of ${key.world} superchunk (${key.scX},${key.scZ}) " +
+            "skipped (previous render kept, $retry): $reason")
     }
 
     /** Timeout / cancellation only affects our dependent copy, never a provider-owned future. */
@@ -592,7 +619,7 @@ class MapPipeline(
                 chunkErrors = chunkErrors.get(),
                 scanStartedAtMs = scanStartedAt,
                 scanFinishedAtMs = scanFinishedAt,
-                pendingDirty = queue.sizeOf(world.id),
+                pendingDirty = queue.sizeOf(world.id) + backoff.sizeOf(world.id),
                 liveSuperChunks = liveUpdated.get(),
                 liveFailures = liveFailures.get(),
                 lastFlushAtMs = lastFlushAt,
@@ -605,7 +632,7 @@ class MapPipeline(
         }
     }
 
-    /** A live render hit chunks that exist on disk but cannot be read; the key is retried next flush. */
+    /** A live render hit chunks that exist on disk but cannot be read; retried with a growing cooldown. */
     private class UnreadableInputException(message: String) : java.io.IOException(message)
 
     private companion object {

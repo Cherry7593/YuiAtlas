@@ -280,6 +280,15 @@ def main():
     expect_ok(cli.verify(work / "out-fresh"), "s5 verify")
     steps.append(dict(name="s5-fresh-v3", mode="exact", world="v3", rust_out=str(work / "out-fresh"), palette="equal"))
 
+    info("h0: chunks with more than 64 MiB of block entities")
+    hall = work / "hall"
+    gen(hall, "hall")
+    worlds["hall"] = str(hall)
+    p = cli.scan(hall, work / "hall-out")
+    expect_ok(p, "h0 scan")
+    expect_ok(cli.verify(work / "hall-out"), "h0 verify")
+    steps.append(dict(name="h0-hall", mode="exact", world="hall", rust_out=str(work / "hall-out"), palette="equal"))
+
     # ---------------------------------------------------------------- verify must reject damage
     info("verify negative controls")
     for label, target in (("shard frame", "s.0.0.vmap"), ("palette frame", "palette.vpal")):

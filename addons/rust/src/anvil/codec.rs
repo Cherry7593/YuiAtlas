@@ -1,12 +1,13 @@
-//! Anvil chunk payload decompression with a hard output bound (mirrors `RegionReader.decompress`).
+//! Streaming Anvil chunk payload decoders (mirrors `RegionReader.decode`).
 //!
 //! Codecs: 1 GZip (Java `GZIPInputStream` semantics: concatenated members, malformed trailing data
 //! ignored), 2 Zlib, 3 none, 4 LZ4 block stream (`net.jpountz.lz4.LZ4BlockInputStream` 1.15 rules,
 //! including the 28-bit masked XXHash32 block checksum). 127 (custom) and unknown ids are errors.
+//! Decoders never hold more than one block; callers bound the output (see [`super::prune`]).
 
-use std::io::Read;
+use std::io::{self, BufRead, ErrorKind, Read};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 pub const GZIP: u8 = 1;
 pub const ZLIB: u8 = 2;
@@ -14,63 +15,52 @@ pub const NONE: u8 = 3;
 pub const LZ4: u8 = 4;
 pub const CUSTOM: u8 = 127;
 
-/// `RegionReadOptions.maxDecompressedBytes` default (zip-bomb guard).
+/// `RegionReadOptions.maxDecompressedBytes` default: map data kept in memory per chunk.
 pub const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
+/// `RegionReadOptions.maxStreamedBytes` default: total decompressed bytes per chunk (zip-bomb guard).
+pub const MAX_STREAMED: u64 = 1024 * 1024 * 1024;
 
-pub fn decompress(codec: u8, payload: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
-    match codec {
-        NONE => {
-            if payload.len() > limit {
-                bail!("chunk too large ({} bytes)", payload.len());
-            }
-            Ok(payload)
-        }
-        GZIP => gzip(&payload, limit),
-        ZLIB => {
-            let mut out = Vec::new();
-            read_bounded(
-                flate2::bufread::ZlibDecoder::new(&payload[..]),
-                &mut out,
-                limit,
-            )?;
-            Ok(out)
-        }
-        LZ4 => lz4_block_stream(&payload, limit),
+/// Opens a decoder over the compressed payload `src`.
+pub fn open<'a>(codec: u8, src: impl BufRead + 'a) -> Result<Box<dyn Read + 'a>> {
+    Ok(match codec {
+        NONE => Box::new(src),
+        GZIP => Box::new(GzipMembers {
+            dec: Some(flate2::bufread::GzDecoder::new(src)),
+        }),
+        ZLIB => Box::new(flate2::bufread::ZlibDecoder::new(src)),
+        LZ4 => Box::new(Lz4Blocks {
+            src,
+            packed: Vec::new(),
+            block: Vec::new(),
+            pos: 0,
+            done: false,
+        }),
         CUSTOM => bail!("custom (127) compression is not supported"),
         other => bail!("unknown compression type {other}"),
-    }
+    })
 }
 
-/// Appends everything from `r` to `out`, failing once the total exceeds `limit`.
-fn read_bounded(r: impl Read, out: &mut Vec<u8>, limit: usize) -> Result<()> {
-    let room = limit.saturating_sub(out.len()) as u64;
-    r.take(room + 1)
-        .read_to_end(out)
-        .context("decompression failed")?;
-    if out.len() > limit {
-        bail!("decompressed chunk exceeds {limit} bytes");
-    }
-    Ok(())
+/// Concatenated gzip members; `None` once the last one ended.
+struct GzipMembers<R> {
+    dec: Option<flate2::bufread::GzDecoder<R>>,
 }
 
-fn gzip(payload: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = payload;
-    let mut first = true;
-    loop {
-        let mut dec = flate2::bufread::GzDecoder::new(rest);
-        // GZIPInputStream.readTrailer: a malformed header after a member is treated as end of stream.
-        if !first && dec.header().is_none() {
-            break;
+impl<R: BufRead> Read for GzipMembers<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(dec) = &mut self.dec {
+            let n = dec.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let mut rest = self.dec.take().expect("current member").into_inner();
+            if !rest.fill_buf()?.is_empty() {
+                // GZIPInputStream.readTrailer: a malformed header after a member is treated as end of stream.
+                let next = flate2::bufread::GzDecoder::new(rest);
+                self.dec = next.header().is_some().then_some(next);
+            }
         }
-        read_bounded(&mut dec, &mut out, limit)?;
-        rest = dec.into_inner();
-        first = false;
-        if rest.is_empty() {
-            break;
-        }
+        Ok(0)
     }
-    Ok(out)
 }
 
 const LZ4_MAGIC: &[u8; 8] = b"LZ4Block";
@@ -90,23 +80,42 @@ fn lz4_max_compressed(n: i64) -> i64 {
     n + n / 255 + 16
 }
 
-fn lz4_block_stream(payload: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut p = 0usize;
-    loop {
-        if payload.len() - p < LZ4_HEADER {
-            bail!("LZ4 stream ended prematurely");
-        }
-        let h = &payload[p..p + LZ4_HEADER];
-        p += LZ4_HEADER;
+fn lz4_corrupt(what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
+        format!("LZ4 stream is corrupted ({what})"),
+    )
+}
+
+fn lz4_truncated() -> io::Error {
+    io::Error::new(ErrorKind::UnexpectedEof, "LZ4 stream ended prematurely")
+}
+
+/// Holds one decoded block, at most `1 << 25` bytes by the format's level field.
+struct Lz4Blocks<R> {
+    src: R,
+    packed: Vec<u8>,
+    block: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl<R: Read> Lz4Blocks<R> {
+    /// Decodes the next block; `false` at the end mark (bytes after it are ignored).
+    fn next_block(&mut self) -> io::Result<bool> {
+        let mut h = [0u8; LZ4_HEADER];
+        self.src.read_exact(&mut h).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => lz4_truncated(),
+            _ => e,
+        })?;
         if &h[..8] != LZ4_MAGIC {
-            bail!("LZ4 stream is corrupted (bad magic)");
+            return Err(lz4_corrupt("bad magic"));
         }
         let token = h[8];
         let method = token & 0xF0;
         let level = LZ4_LEVEL_BASE + (token & 0x0F) as u32;
         if method != LZ4_RAW && method != LZ4_LZ4 {
-            bail!("LZ4 stream is corrupted (method 0x{method:x})");
+            return Err(lz4_corrupt(format_args!("method 0x{method:x}")));
         }
         let compressed = le_i32(&h[9..13]) as i64;
         let original = le_i32(&h[13..17]) as i64;
@@ -120,38 +129,60 @@ fn lz4_block_stream(payload: &[u8], limit: usize) -> Result<Vec<u8>> {
                 && (compressed >= original || compressed > lz4_max_compressed(original)))
             || (method == LZ4_LZ4 && original > compressed * 255)
         {
-            bail!("LZ4 stream is corrupted (block lengths {compressed}/{original})");
+            return Err(lz4_corrupt(format_args!(
+                "block lengths {compressed}/{original}"
+            )));
         }
         if original == 0 {
             if check != 0 {
-                bail!("LZ4 stream is corrupted (non-zero end-mark checksum)");
+                return Err(lz4_corrupt("non-zero end-mark checksum"));
             }
-            return Ok(out); // end mark; trailing bytes are ignored
+            return Ok(false);
         }
-        let (original, compressed) = (original as usize, compressed as usize);
-        if original > limit - out.len() {
-            bail!("decompressed chunk exceeds {limit} bytes");
+        self.packed.clear();
+        self.src
+            .by_ref()
+            .take(compressed as u64)
+            .read_to_end(&mut self.packed)?;
+        if self.packed.len() as i64 != compressed {
+            return Err(lz4_truncated());
         }
-        if payload.len() - p < compressed {
-            bail!("LZ4 stream ended prematurely");
-        }
-        let src = &payload[p..p + compressed];
-        p += compressed;
-        let start = out.len();
         if method == LZ4_RAW {
-            out.extend_from_slice(src);
+            std::mem::swap(&mut self.packed, &mut self.block);
         } else {
-            out.resize(start + original, 0);
-            let n = lz4_flex::block::decompress_into(src, &mut out[start..])
-                .map_err(|e| anyhow::anyhow!("LZ4 stream is corrupted: {e}"))?;
-            if n != original {
-                bail!("LZ4 stream is corrupted (block decoded to {n} of {original} bytes)");
+            self.block.resize(original as usize, 0);
+            let n = lz4_flex::block::decompress_into(&self.packed, &mut self.block)
+                .map_err(lz4_corrupt)?;
+            if n as i64 != original {
+                return Err(lz4_corrupt(format_args!(
+                    "block decoded to {n} of {original} bytes"
+                )));
             }
         }
-        let hash = xxhash_rust::xxh32::xxh32(&out[start..], LZ4_SEED) & 0x0FFF_FFFF;
+        let hash = xxhash_rust::xxh32::xxh32(&self.block, LZ4_SEED) & 0x0FFF_FFFF;
         if hash as i32 != check {
-            bail!("LZ4 stream is corrupted (checksum mismatch)");
+            return Err(lz4_corrupt("checksum mismatch"));
         }
+        Ok(true)
+    }
+}
+
+impl<R: Read> Read for Lz4Blocks<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.done {
+            return Ok(0);
+        }
+        if self.pos == self.block.len() {
+            if !self.next_block()? {
+                self.done = true;
+                return Ok(0);
+            }
+            self.pos = 0;
+        }
+        let n = buf.len().min(self.block.len() - self.pos);
+        buf[..n].copy_from_slice(&self.block[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
     }
 }
 
@@ -159,8 +190,22 @@ fn lz4_block_stream(payload: &[u8], limit: usize) -> Result<Vec<u8>> {
 pub(crate) mod tests {
     use super::*;
     use crate::anvil::testutil::{hex, lz4_java_stream};
+    use anyhow::Context;
     use flate2::Compression;
     use std::io::Write;
+
+    /// Collects a whole decoded stream, failing once it exceeds `limit`.
+    fn decompress(codec: u8, payload: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        open(codec, &payload[..])?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut out)
+            .context("decompression failed")?;
+        if out.len() > limit {
+            bail!("decompressed chunk exceeds {limit} bytes");
+        }
+        Ok(out)
+    }
 
     /// Bytes produced by `java.util.zip` and `net.jpountz.lz4.LZ4BlockOutputStream(out, 1024)` (lz4-java
     /// 1.15.0) for the same 2278-byte chunk NBT (Java `DataOutputStream`): DataVersion 4440, Status

@@ -115,18 +115,6 @@ class NbtReader(
         if (depth > limits.maxDepth) throw NbtException("NBT nesting deeper than ${limits.maxDepth}")
     }
 
-    private fun minPayloadSize(type: Int): Int = when (type) {
-        NbtType.BYTE -> 1
-        NbtType.SHORT -> 2
-        NbtType.INT, NbtType.FLOAT -> 4
-        NbtType.LONG, NbtType.DOUBLE -> 8
-        NbtType.BYTE_ARRAY, NbtType.INT_ARRAY, NbtType.LONG_ARRAY -> 4
-        NbtType.STRING -> 2
-        NbtType.LIST -> 5
-        NbtType.COMPOUND -> 1
-        else -> throw NbtException("unknown list element type $type")
-    }
-
     private fun arrayLength(elementSize: Int, what: String): Int {
         val n = s32()
         if (n < 0) throw NbtException("negative $what length $n at $pos")
@@ -175,46 +163,59 @@ class NbtReader(
         val len = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
         pos += 2
         need(len)
-        val stop = pos + len
-        // Tag names, resource ids and most properties are plain ASCII, also valid modified UTF-8.
-        var asciiEnd = pos
-        while (asciiEnd < stop && buf[asciiEnd] >= 0) asciiEnd++
-        if (asciiEnd == stop) {
-            val value = String(buf, pos, len, Charsets.ISO_8859_1)
-            pos = stop
-            return value
-        }
-        val sb = StringBuilder(len)
-        var i = pos
-        while (i < stop) {
-            val a = buf[i].toInt() and 0xFF
-            when {
-                a < 0x80 -> {
-                    sb.append(a.toChar()); i += 1
-                }
-                a shr 5 == 0b110 -> {
-                    if (i + 1 >= stop) throw NbtException("truncated modified UTF-8 at $i")
-                    val b = buf[i + 1].toInt() and 0xFF
-                    if (b and 0xC0 != 0x80) throw NbtException("malformed modified UTF-8 at $i")
-                    sb.append((((a and 0x1F) shl 6) or (b and 0x3F)).toChar()); i += 2
-                }
-                a shr 4 == 0b1110 -> {
-                    if (i + 2 >= stop) throw NbtException("truncated modified UTF-8 at $i")
-                    val b = buf[i + 1].toInt() and 0xFF
-                    val c = buf[i + 2].toInt() and 0xFF
-                    if (b and 0xC0 != 0x80 || c and 0xC0 != 0x80) throw NbtException("malformed modified UTF-8 at $i")
-                    sb.append((((a and 0x0F) shl 12) or ((b and 0x3F) shl 6) or (c and 0x3F)).toChar()); i += 3
-                }
-                else -> throw NbtException("malformed modified UTF-8 lead byte 0x${a.toString(16)} at $i")
-            }
-        }
-        pos = stop
-        return sb.toString()
+        return decodeModifiedUtf8(buf, pos, len).also { pos += len }
     }
 
     companion object {
         /** Convenience: decode an uncompressed named root compound. */
         fun decode(bytes: ByteArray, limits: NbtLimits = NbtLimits()): NbtCompound =
             NbtReader(bytes, limits = limits).readRootCompound()
+
+        /** Smallest encoding of a list element; exact for numeric types. Rejects unknown types. */
+        internal fun minPayloadSize(type: Int): Int = when (type) {
+            NbtType.BYTE -> 1
+            NbtType.SHORT -> 2
+            NbtType.INT, NbtType.FLOAT -> 4
+            NbtType.LONG, NbtType.DOUBLE -> 8
+            NbtType.BYTE_ARRAY, NbtType.INT_ARRAY, NbtType.LONG_ARRAY -> 4
+            NbtType.STRING -> 2
+            NbtType.LIST -> 5
+            NbtType.COMPOUND -> 1
+            else -> throw NbtException("unknown list element type $type")
+        }
     }
+}
+
+/** Decodes and validates [len] bytes at [start]; the caller guarantees that they are in bounds. */
+internal fun decodeModifiedUtf8(buf: ByteArray, start: Int, len: Int): String {
+    val stop = start + len
+    // Tag names, resource ids and most properties are plain ASCII, also valid modified UTF-8.
+    var asciiEnd = start
+    while (asciiEnd < stop && buf[asciiEnd] >= 0) asciiEnd++
+    if (asciiEnd == stop) return String(buf, start, len, Charsets.ISO_8859_1)
+    val sb = StringBuilder(len)
+    var i = start
+    while (i < stop) {
+        val a = buf[i].toInt() and 0xFF
+        when {
+            a < 0x80 -> {
+                sb.append(a.toChar()); i += 1
+            }
+            a shr 5 == 0b110 -> {
+                if (i + 1 >= stop) throw NbtException("truncated modified UTF-8 at $i")
+                val b = buf[i + 1].toInt() and 0xFF
+                if (b and 0xC0 != 0x80) throw NbtException("malformed modified UTF-8 at $i")
+                sb.append((((a and 0x1F) shl 6) or (b and 0x3F)).toChar()); i += 2
+            }
+            a shr 4 == 0b1110 -> {
+                if (i + 2 >= stop) throw NbtException("truncated modified UTF-8 at $i")
+                val b = buf[i + 1].toInt() and 0xFF
+                val c = buf[i + 2].toInt() and 0xFF
+                if (b and 0xC0 != 0x80 || c and 0xC0 != 0x80) throw NbtException("malformed modified UTF-8 at $i")
+                sb.append((((a and 0x0F) shl 12) or ((b and 0x3F) shl 6) or (c and 0x3F)).toChar()); i += 3
+            }
+            else -> throw NbtException("malformed modified UTF-8 lead byte 0x${a.toString(16)} at $i")
+        }
+    }
+    return sb.toString()
 }
