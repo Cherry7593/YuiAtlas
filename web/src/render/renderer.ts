@@ -3,6 +3,7 @@ import type { BakedJson, CompiledResources } from '../resources/baked';
 import { detectGpuRenderer, shouldUseAntialias, type Quality } from './adaptive';
 import type { Camera } from './camera';
 import { copyVec3, invert, mat4, multiply, perspective, transformPoint, viewRotation, type Mat4, type Vec3 } from './math';
+import { boxEntry, raycastQuads, type Ray, type SurfaceHit } from './pick';
 import { createDrawLists, type ChunkList } from './webgl2/drawLists';
 import { Geometry, type LayerBuffer } from './webgl2/geometry';
 import { atmosphere, shadowSizeFor } from './webgl2/lighting';
@@ -72,6 +73,10 @@ export interface Renderer {
   project(p: Vec3, out?: [number, number]): [number, number] | null;
   /** Clip-space position (view-projection of the last drawn frame) without frustum culling; null before the first frame. */
   clip(p: Vec3): [number, number, number, number] | null;
+  /** View ray of the last drawn frame through a CSS pixel; null before the first frame. */
+  ray(x: number, y: number): Ray | null;
+  /** The surface the last drawn frame shows at a CSS pixel: 3D terrain, else the 2D overview; null for sky and holes. */
+  pick(x: number, y: number): SurfaceHit | null;
   dispose(): void;
 }
 
@@ -134,6 +139,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
     const sortBudget = { left: 0 }, noBudget = { left: 0 };
     let cssW = 0, cssH = 0;
     const overviewViewport = { width: 0, height: 0 };
+    let nearShown = 0, terrainShown = false, tilesShown: RenderSettings['overview'];
     const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0, overviewTiles: 0 };
 
     const bindAffines = () => {
@@ -217,6 +223,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       if (cf !== f) copyVec3(f, cf);
       if (cfo !== focus) copyVec3(focus, cfo);
       hasEye = true;
+      tilesShown = settings.overview;
       const focusDistance = camera.mode === 'fly' ? 0 : camera.distance;
       const near = nearPlane(camera.near, focusDistance), far = camera.far;
       multiply(vp, perspective(proj, camera.fov, w / h, near, far), viewRotation(view, f));
@@ -225,8 +232,10 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
         env = atmosphere(settings.time, settings.dimension, settings.raining);
         envTime = settings.time; envDimension = settings.dimension; envRaining = settings.raining;
       }
+      nearShown = near;
       // `fancy` shades from a 1024² map, `ultra` from 2048²; without shadows only the 1×1 placeholder stays.
       const terrainSteps = Math.max(0, Math.min(16, Math.round((settings.terrainAlpha ?? 1) * 16)));
+      terrainShown = terrainSteps > 0;
       const wantShadows = settings.shadows && !fast && env.castsShadow && terrainSteps > 0;
       const addCaster = shadow.begin(focus, env.sun, wantShadows ? shadowSizeFor(settings.quality) : 0, settings.moving);
       const now = clock();
@@ -378,9 +387,51 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       dirty = sortBudget.left === 0;
     }
 
+    function ray(x: number, y: number): Ray | null {
+      if (!hasEye || dead) return null;
+      const u = (2 * x / cssW - 1) / proj[0]!, v = (1 - 2 * y / cssH) / proj[5]!;
+      // `d` has length 1 along the view axis, so `t` is the view depth and the near plane applies directly.
+      const d = fwd.map((f, i) => f + u * view[i * 4]! + v * view[i * 4 + 1]!) as Vec3;
+      return { o: [...eye], d, near: nearShown };
+    }
+
+    function pick(x: number, y: number): SurfaceHit | null {
+      const r = ray(x, y);
+      if (!r || gl.isContextLost()) return null;
+      if (terrainShown) {
+        const shown = lists.shown();
+        const near = shown.map(c => ({ c, t: boxEntry(r, [c.x - 2, c.minY - 2, c.z - 2],
+          [c.x + c.extent + 2, c.maxY + 2, c.z + c.extent + 2]) })).filter(e => e.t < Infinity).sort((a, b) => a.t - b.t);
+        const detail = new Set(shown.filter(c => c.unitScale === 1).map(c => `${c.x / 64}:${c.z / 64}`));
+        // The macro base is not drawn under a detail superchunk.
+        const covered = (px: number, pz: number) => detail.has(`${Math.floor(px / 64)}:${Math.floor(pz / 64)}`);
+        let hit: SurfaceHit | null = null, limit = Infinity;
+        for (const { c, t } of near) {
+          if (t >= limit) break;
+          for (const layer of c.layers) {
+            const found = layer && raycastQuads(geo.read(layer), c, r, limit, c.unitScale === 1 ? undefined : covered);
+            if (!found) continue;
+            limit = found.t;
+            hit = { ray: r, point: found.point, kind: c.lod === 0 ? 'exact' : 'lod' };
+          }
+        }
+        if (hit) return hit;
+      }
+      if (!tilesShown || r.d[1] === 0) return null;
+      const t = (tilesShown.y - r.o[1]) / r.d[1];
+      if (!(t >= r.near)) return null;
+      const px = r.o[0] + r.d[0] * t, pz = r.o[2] + r.d[2] * t;
+      const onTile = tilesShown.keys.some(key => {
+        const tile = overviewTex.get(key);
+        return tile && px >= tile.x0 && px < tile.x0 + tile.size && pz >= tile.z0 && pz < tile.z0 + tile.size;
+      });
+      return onTile ? { ray: r, point: [px, tilesShown.y, pz], kind: 'flat' } : null;
+    }
+
     return {
       stats,
       overviewViewport,
+      ray, pick,
       gpuRenderer,
       get needsDraw() { return dirty || shadow.needsDraw || lists.fading; },
       get animated() { return animated; },

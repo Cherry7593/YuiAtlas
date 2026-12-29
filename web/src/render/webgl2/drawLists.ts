@@ -339,8 +339,18 @@ export function createDrawLists(geo: Geometry, eye: Vec3, fwd: Vec3) {
     return !!c || dropped;
   }
 
+  /** Meshes on screen (not the ones fading out), always with live buffers even between a swap and the next frame. */
+  function shown(): ChunkBuffer[] {
+    const out: ChunkBuffer[] = [];
+    for (const key of prevVisible) {
+      const c = chunks.get(key);
+      if (c) out.push(c);
+    }
+    return out;
+  }
+
   return {
-    put, remove, resetChunks, clearFrame, prepare, sortBackToFront, viewed, macros, transparent, mask, fadeMask,
+    shown, put, remove, resetChunks, clearFrame, prepare, sortBackToFront, viewed, macros, transparent, mask, fadeMask,
     get maskX() { return mox * 64; },
     get maskZ() { return moz * 64; },
     get fading() { return fades.size > 0 || retiring.size > 0; },

@@ -4,7 +4,7 @@ import type { Camera, ViewMode } from '../render/camera';
 import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
 import { copyText } from './clipboard';
-import { MapInput, type observeViewport } from './input';
+import { MapInput, type MapPress, type observeViewport } from './input';
 import { Places } from './places';
 import { PanelTabs, PANES, type Pane } from './panelTabs';
 
@@ -15,6 +15,8 @@ interface Callbacks {
   world(id: string): void;
   spawn(): void;
   copy(): Promise<void>;
+  /** Click, tap or long press on the map that was not a drag. */
+  press?: MapPress;
   /** Only a player choice persists the preset and pins the guard. */
   quality?(q: Quality): void;
   /** Hardware-detected fallback quality used on first visit (when no saved preference exists). */
@@ -98,7 +100,7 @@ export class Hud {
   constructor(private camera: Camera, callbacks: Callbacks,
     viewport: ReturnType<typeof observeViewport> = { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }) {
     const { signal } = this.events;
-    this.input = new MapInput(this.canvas, camera, m => this.setMode(m), signal, viewport);
+    this.input = new MapInput(this.canvas, camera, m => this.setMode(m), signal, viewport, callbacks.press);
     this.places = new Places(p => {
       if (compact()) this.setPanel(false);
       camera.flyTo([...p]); this.canvas.focus({ preventScroll: true });
@@ -200,7 +202,7 @@ export class Hud {
     });
     if (!options.length) { const o = document.createElement('option'); o.value = ''; o.textContent = '暂无世界'; options.push(o); }
     const next = options.find(o => o.value === selected)?.value ?? options[0]!.value;
-    if (next !== this.world.value) this.places.live([], [], next);
+    if (next !== this.world.value) { this.places.live([], [], next); this.input.endPress(); }
     this.world.replaceChildren(...options); this.world.value = next; this.world.disabled = !list.length;
     byId<HTMLButtonElement>('spawn').disabled = !list.length;
   }
