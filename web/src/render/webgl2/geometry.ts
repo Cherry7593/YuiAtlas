@@ -172,6 +172,15 @@ export class Geometry {
     } catch (err) { this.remove(c); throw err; }
   }
 
+  /** Vertices of an uploaded layer, read back from the GPU: a synchronous stall, only for a click. */
+  read(layer: LayerBuffer): ArrayBuffer {
+    const out = new Uint8Array(layer.quads * QUAD_BYTES), gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, layer.vertices);
+    gl.getBufferSubData(gl.ARRAY_BUFFER, 0, out);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    return out.buffer;
+  }
+
   remove(chunk: ChunkBuffer): void {
     for (const l of chunk.layers) if (l) {
       this.gl.deleteVertexArray(l.vao);

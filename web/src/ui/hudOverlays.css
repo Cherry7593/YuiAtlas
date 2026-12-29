@@ -23,6 +23,12 @@
 .ext-popup { left: 0; top: 0; width: max-content; max-width: min(280px, 72vw); padding: 9px 34px 10px 13px; font-size: 13px; pointer-events: auto; box-shadow: inset 3px 0 0 var(--warn), var(--shadow); }
 .ext-popup strong { display: block; color: var(--ink); overflow-wrap: anywhere; }
 .ext-popup p { margin-top: 3px; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
+.ext-xyz { margin-top: 3px; font: 600 14px/1.6 var(--mono); user-select: text; -webkit-user-select: text; cursor: text; }
+.ext-xyz b { font-weight: inherit; white-space: nowrap; }
+.ext-xyz b + b { margin-left: 6px; }
+.ext-xyz b::before { content: attr(data-axis); margin-right: 5px; color: var(--muted); }
+.ext-layer .ext-copy { margin-top: 6px; background: var(--block); color: var(--on-block); font-weight: 600; }
+.ext-layer .ext-copy:not(:disabled):hover, .ext-layer .ext-copy:not(:disabled):active { background: var(--block-hover); }
 .ext-layer .close { position: absolute; top: 2px; right: 2px; min-height: 30px; min-width: 30px; }
 
 /* ── Startup splash overlay ────────────────────────────────────────────── */

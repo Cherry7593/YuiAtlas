@@ -7,6 +7,7 @@ import { CancelledError, VmapClient } from './net/vmapClient';
 import { TileCache, tileCacheBytesFor, tileCachePendingBytesFor } from './net/tileCache';
 import { currentDeviceEnv, detectInitialQuality, FramePacer, PerformanceGuard } from './render/adaptive';
 import { Camera, START_DISTANCE } from './render/camera';
+import { exactSurface } from './render/pick';
 import { createRenderer, type Quality, type RenderSettings } from './render/renderer';
 import { streamPresetFor, WorldStream } from './stream/worldStream';
 import { WorldView } from './stream/worldView';
@@ -99,6 +100,13 @@ async function start() {
     world: id => select(id, false),
     spawn: () => { if (world) camera.flyTo(world.spawn, 140); },
     copy: () => copyText(buildDeepLink(base, world?.id ?? '', ...(camera.mode === 'fly' ? camera.flyPos : camera.focus()))),
+    press: (kind, x, y) => {
+      if (kind === 'area') overlay.area(renderer.ray(x, y));
+      else void overlay.ground(async signal => {
+        const hit = renderer.pick(x, y), stream = view?.stream;
+        return hit && stream ? exactSurface(hit, (scX, scZ) => stream.exactMesh(scX, scZ, signal)) : null;
+      });
+    },
     defaultQuality,
     quality: q => {
       guard.onManualQuality(performance.now());
@@ -118,7 +126,7 @@ async function start() {
   const syncLive = coalesced(() => { if (world && !stopped) hud.live(live.players, live.markers.get(world.id) ?? NO_MARKERS, world.id, overlay.listed()); });
   // Plugin marker sets (server, per world) and page-local client layers; see docs/http-api-v1.md §9.
   const layers = new LayerStore(api.base);
-  const overlay = new ExtOverlay(layers, syncLive);
+  const overlay = new ExtOverlay(layers, syncLive, text => hud.toast(text));
   const ext = createBridge({
     camera, layers,
     world: () => world?.id ?? null,
@@ -152,6 +160,7 @@ async function start() {
 
   function switchWorld(id: string, initial: boolean) {
     worldAbort.abort(); worldAbort = new AbortController();
+    overlay.close();
     guard.resetWindow(performance.now());
     view?.dispose();
     view = undefined;

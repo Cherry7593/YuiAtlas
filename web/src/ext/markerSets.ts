@@ -253,6 +253,19 @@ export function inRange(m: MapMarker, eye: Vec3): boolean {
   return d >= m.minDistance && d <= m.maxDistance;
 }
 
+/** Whether (x, z) lies in the outline, by the non-zero rule the canvas fills with. */
+export function shapeContains(m: ShapeMarker, x: number, z: number): boolean {
+  const b = m.box;
+  if (x < b[0]! || x > b[3]! || z < b[2]! || z > b[5]!) return false;
+  let winding = 0, [ax, az] = m.polygon[m.polygon.length - 1]!;
+  for (const [bx, bz] of m.polygon) {
+    const side = (bx - ax) * (z - az) - (x - ax) * (bz - az);
+    if (az <= z) { if (bz > z && side > 0) winding++; } else if (bz <= z && side < 0) winding--;
+    ax = bx; az = bz;
+  }
+  return winding !== 0;
+}
+
 /** Representative point (popup anchor, search result): the POI, a line's middle vertex, a shape's vertex centroid on top. */
 export function anchorOf(m: MapMarker): Vec3 {
   if (m.type === 'poi') return [m.x, m.y, m.z];

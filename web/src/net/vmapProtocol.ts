@@ -64,7 +64,7 @@ export function versioned(url: string, etag: string, extra = ''): string {
   return `${path}?${[query, extra, v].filter(Boolean).join('&')}`;
 }
 
-interface FrameCoords { lod: number; scX: number; scZ: number }
+export interface FrameCoords { lod: number; scX: number; scZ: number }
 
 export function frameUrl(base: string, etag: string, q: FrameCoords): string {
   return versioned(base, etag, `lod=${q.lod}&x=${q.scX}&z=${q.scZ}`);

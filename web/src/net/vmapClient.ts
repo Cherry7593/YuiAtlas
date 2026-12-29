@@ -18,7 +18,7 @@ import type { TileCache } from './tileCache';
 import { retryDelay } from './retry';
 import {
   CancelledError, StaleSnapshotError, abortable, checked, decodeCoords, deferred, frameData, frameUrl, macroUrl,
-  shardCoordsUrl, versioned, type FrameData, type MacroData,
+  shardCoordsUrl, versioned, type FrameCoords, type FrameData, type MacroData,
 } from './vmapProtocol';
 import { SnapshotReader, classify, coordKey, sameCoords, type Refresh, type Snapshot, type SnapshotChange } from './vmapSnapshot';
 import { VmapTiles, type PrefetchPlan } from './vmapTiles';
@@ -881,9 +881,12 @@ export class VmapClient {
   }
 
   request(lod: number, scX: number, scZ: number, priority: number): Promise<FrameData | null> {
+    return this.enqueue(frameKey(lod, scX, scZ), lod, scX, scZ, priority);
+  }
+
+  private enqueue(key: string, lod: number, scX: number, scZ: number, priority: number): Promise<FrameData | null> {
     if (this.disposed) return Promise.reject(new CancelledError());
     if (this.state === 'error' || this.state === 'missing') return Promise.reject(this.lastError);
-    const key = frameKey(lod, scX, scZ);
     let q = this.queue.get(key);
     if (q) q.priority = priority;
     else {
@@ -892,6 +895,32 @@ export class VmapClient {
       this.pump();
     }
     return q.result.promise;
+  }
+
+  /**
+   * LOD0 frame of one superchunk for a coordinate pick; null when it has none. Outside the stream's queue, so a replan
+   * cannot cancel it, and it works while only the 2D map is shown (no shard coordinates loaded).
+   */
+  async fetchExact(scX: number, scZ: number, signal: AbortSignal): Promise<FrameData | null> {
+    if (this.disposed || this.state !== 'ready' || !this.etag) throw new StaleSnapshotError('snapshot not ready');
+    const at = { lod: 0, scX, scZ };
+    if (this.table) {
+      const load = async () => {
+        const s = this.table?.forSuperChunk(scX, scZ);
+        return s ? this.fetchShardFrame(at, s, s.etag, this.snapshot, signal) : null;
+      };
+      try { return await load(); }
+      catch (e) {
+        // The shard was republished: read the manifest and ask once more for its current version.
+        if (!(e instanceof StaleSnapshotError)) throw e;
+        await abortable(this.resync(), signal);
+        return load();
+      }
+    }
+    const direct = this.frameUrl && this.frameSupported !== false
+      ? await this.fetchFrame(at, this.etag, this.snapshot, signal) : undefined;
+    // Its own queue key: the stream neither cancels this request nor transfers its bytes to a worker first.
+    return direct === undefined ? abortable(this.enqueue(`exact:${frameKey(0, scX, scZ)}`, 0, scX, scZ, 0), signal) : direct;
   }
 
   /**
@@ -1015,7 +1044,7 @@ export class VmapClient {
     return undefined;
   }
 
-  private async fetchFrame(q: QueuedRequest, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null | undefined> {
+  private async fetchFrame(q: FrameCoords, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null | undefined> {
     const url = frameUrl(this.frameUrl!, etag, q);
     const body = await this.packet('frame', url, etag, snapshot, signal);
     if (!body) return body;
@@ -1025,7 +1054,7 @@ export class VmapClient {
   }
 
   /** Sharded frame pinned to the shard ETag. 412/404 → StaleSnapshotError (the caller refreshes the manifest). */
-  private async fetchShardFrame(q: QueuedRequest, s: ShardState, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null> {
+  private async fetchShardFrame(q: FrameCoords, s: ShardState, etag: string, snapshot: number, signal: AbortSignal): Promise<FrameData | null> {
     const url = frameUrl(this.frameUrl!, etag, q);
     const res = await this.tiles.getPinned(url, etag, MAX_BLOCK + 8, signal, () => this.shardCurrent(s, etag), 'frame');
     if (res.status === 204) return null;

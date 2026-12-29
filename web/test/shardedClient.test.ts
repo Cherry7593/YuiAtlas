@@ -137,6 +137,42 @@ describe('shard manifest and table', () => {
   });
 });
 
+describe('fetchExact (coordinate picks)', () => {
+  it('survives the stream cancelling the same frame and answers null for missing ones', async () => {
+    const { server, client } = setup();
+    await client.open();
+    const { signal } = new AbortController();
+    const frame = client.fetchExact(1, 2, signal);
+    client.cancel(0, 1, 2);
+    expect((await frame)?.entry).toMatchObject({ lod: 0, scX: 1, scZ: 2 });
+    expect(await client.fetchExact(9, 9, signal)).toBeNull();
+    const before = server.calls.length;
+    expect(await client.fetchExact(-1, 0, signal)).toBeNull();
+    expect(server.calls.length).toBe(before);
+    const abort = new AbortController();
+    const late = client.fetchExact(3, 4, abort.signal);
+    abort.abort();
+    await expect(late).rejects.toThrow();
+  });
+
+  it('reads single-file worlds through Range when the server has no /frame', async () => {
+    const { server, client } = setup();
+    server.legacy = snapshot();
+    await client.open();
+    const { signal } = new AbortController();
+    expect((await client.fetchExact(-2, 3, signal))?.entry).toMatchObject({ lod: 0, scX: -2, scZ: 3 });
+    expect(await client.fetchExact(0, 0, signal)).toBeNull();
+    // The stream wants the same frame: each side owns its bytes (workers take them over) and its lifetime.
+    const [streamed, picked] = await Promise.all([client.request(0, -2, 3, 0), client.fetchExact(-2, 3, signal)]);
+    structuredClone(streamed!.bytes, { transfer: [streamed!.bytes] });
+    expect(picked!.bytes.byteLength).toBeGreaterThan(0);
+    const cancelled = client.request(0, -2, 3, 0), kept = client.fetchExact(-2, 3, signal);
+    client.cancel(0, -2, 3);
+    await expect(cancelled).rejects.toThrow();
+    expect((await kept)?.bytes.byteLength).toBeGreaterThan(0);
+  });
+});
+
 describe('sharded VmapClient', () => {
   it('opens from the manifest and palette without touching map.vmap, and loads no shard by itself', async () => {
     const { server, client, changes, invalidations } = setup({ dimension: 1 });

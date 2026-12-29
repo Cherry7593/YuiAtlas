@@ -3,11 +3,12 @@
  * WorldStream coordinates client invalidations, planning and renderer residency. LayerScheduler owns each
  * layer's work; StreamSession shares the snapshot, palette and per-frame upload allowance between them.
  */
+import type { MeshResult } from '../mesh/vertex';
 import { shardOf } from '../net/shards';
 import type { FrameData, MacroData, SnapshotChange, VmapClient } from '../net/vmapClient';
 import type { Camera } from '../render/camera';
 import type { Renderer } from '../render/renderer';
-import type { MeshWorkerPool } from '../worker/pool';
+import type { MeshJob, MeshWorkerPool } from '../worker/pool';
 import { CoordIndex, coordKey, MacroIndex, macroKeyOf, NO_KIDS } from './streamIndex';
 import { StreamMemory } from './streamMemory';
 import { MAX_MACRO_TASKS, MAX_TASKS, PLAN_INTERVAL_MS, type WorldStreamOptions } from './streamOptions';
@@ -57,7 +58,7 @@ export class WorldStream {
 
   constructor(
     private readonly client: VmapClient,
-    pool: MeshWorkerPool,
+    private readonly pool: MeshWorkerPool,
     private readonly renderer: Renderer,
     onError: (err: Error, retryingChunk?: boolean) => void,
     options: WorldStreamOptions = {},
@@ -76,10 +77,7 @@ export class WorldStream {
         // A stale mesh whose frame this snapshot no longer has must not linger.
         if (!this.detail.valid(w.coord)) this.drop(w.coord);
       },
-      mesh: (w, data, paletteKey, priority, signal) => pool.mesh({
-        paletteKey, lod: w.lod, scX: w.scX, scZ: w.scZ, compressed: data.bytes,
-        crc32: data.entry.crc32, rawSize: data.entry.uncompressedSize, skyDefault: session.dimension === 1 ? 0 : 15,
-      }, { priority, signal }),
+      mesh: (w, data, paletteKey, priority, signal) => pool.mesh(this.meshJob(paletteKey, w.scX, w.scZ, w.lod, data), { priority, signal }),
       install: r => this.install(r),
     });
     this.macro = new LayerScheduler<MacroWant, MacroData>(session, options.maxMacroTasks ?? MAX_MACRO_TASKS, {
@@ -257,6 +255,28 @@ export class WorldStream {
     // Macro uploads fill holes; detail only refines. Both consume the same frame budget.
     this.macro.drain();
     this.detail.drain();
+  }
+
+  /** LOD0 mesh of one superchunk for a coordinate pick: never uploaded, never counted as resident. */
+  async exactMesh(scX: number, scZ: number, signal: AbortSignal): Promise<MeshResult | null> {
+    for (let retry = true; ; retry = false) {
+      const data = await this.client.fetchExact(scX, scZ, signal);
+      const paletteKey = this.session.paletteKey;
+      if (!data || !paletteKey) return null;
+      try { return await this.pool.mesh(this.meshJob(paletteKey, scX, scZ, 0, data), { priority: -1, signal }); }
+      catch (e) {
+        this.session.forgetRefused(data, e);
+        if (!retry || !this.session.paletteMismatch(e)) throw e;
+        await this.session.recoverPalette(paletteKey);
+      }
+    }
+  }
+
+  private meshJob(paletteKey: string, scX: number, scZ: number, lod: number, data: FrameData): MeshJob {
+    return {
+      paletteKey, lod, scX, scZ, compressed: data.bytes, crc32: data.entry.crc32, rawSize: data.entry.uncompressedSize,
+      skyDefault: this.session.dimension === 1 ? 0 : 15,
+    };
   }
 
   /** Call after `renderer.loadResources` / `pool.setResources`: the renderer dropped every chunk. */

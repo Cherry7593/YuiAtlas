@@ -6,14 +6,19 @@
 import type { Marker } from '../net/api';
 import type { Camera } from '../render/camera';
 import type { Vec3 } from '../render/math';
+import type { Ray } from '../render/pick';
+import { copyText } from '../ui/clipboard';
 import type { LayerStore } from './layers';
-import { anchorOf, inRange, poiInRange, type PoiMarker, type VectorMarker } from './markerSets';
+import { anchorOf, inRange, poiInRange, shapeContains, type PoiMarker, type ShapeMarker, type VectorMarker } from './markerSets';
 import { drawVectors, mayShow } from './vectorLayer';
 import { clipView, type Clip, type ClipView } from './vectorProjection';
 
 /** At most this many POI elements are placed per frame (distance culling normally keeps far fewer). */
 const MAX_PINS = 400;
 const DOT_ANCHOR = 7;
+/** Popup clearance: to its point, to the viewport sides, and to the HUD rows along the top and bottom. */
+const POPUP_GAP = 14, POPUP_SIDE = 8, POPUP_BAR = 72;
+const COPY = '复制坐标', COPY_FAILED = '复制失败，请手动复制', NO_GROUND = '未选中地面，请换个位置';
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
   const n = document.createElement(tag); n.className = className; return n;
@@ -21,7 +26,17 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string):
 
 type Pin = { el: HTMLButtonElement; marker: PoiMarker; x: number; y: number; frame: number };
 type Project = (p: Vec3, out?: [number, number]) => [number, number] | null;
+/** The popup's subject: a marker (`key`) or, without one, a picked ground block. */
+type Open = { key: string | null; marker: PoiMarker | ShapeMarker | null; point: Vec3 };
 type Toggle = { row: HTMLLabelElement; name: HTMLSpanElement; input: HTMLInputElement };
+
+/** Top-left corner of a w×h popup for the point (x, y): above it, else below, always inside the viewport. */
+export function popupCorner(x: number, y: number, w: number, h: number, viewW: number, viewH: number): [number, number] {
+  const above = y - h - POPUP_GAP;
+  const top = above >= POPUP_BAR ? above : y + POPUP_GAP;
+  return [Math.round(Math.max(POPUP_SIDE, Math.min(x - w / 2, viewW - w - POPUP_SIDE))),
+    Math.round(Math.max(POPUP_SIDE, Math.min(top, viewH - h - POPUP_BAR)))];
+}
 
 export class ExtOverlay {
   /** Container for third-party buttons and panels (`window.yuiAtlas.getOverlayRoot()`). */
@@ -33,15 +48,21 @@ export class ExtOverlay {
   private popup = node('div', 'ext-popup glass');
   private popupTitle = node('strong', '');
   private popupDetail = node('p', '');
+  /** Axis letters are CSS content, so selecting the values by hand copies just the coordinate. */
+  private popupXyz = node('div', 'ext-xyz');
+  private axes = ['X', 'Y', 'Z'].map(axis => { const n = node('b', ''); n.dataset.axis = axis; return n; });
+  private popupSize: [number, number] = [0, 0];
   private toggles: HTMLElement;
   private toggleRows = new Map<string, Toggle>();
   private pins = new Map<string, Pin>();
   private pois: { key: string; m: PoiMarker }[] = [];
   private vectors: VectorMarker[] = [];
+  /** Clickable regions: flat outlines, in drawing order. */
+  private areas: { key: string; m: ShapeMarker }[] = [];
   private listedPlaces: Marker[] = [];
-  private openKey: string | null = null;
-  private openMarker: PoiMarker | null = null;
-  private openPoint: Vec3 | null = null;
+  private open: Open | null = null;
+  /** A ground pick still loading the exact blocks. */
+  private pending: AbortController | null = null;
   private version = -1;
   private popupDirty = false;
   private readonly eye: Vec3 = [0, 0, 0];
@@ -52,7 +73,8 @@ export class ExtOverlay {
   private pinFrame = 0;
   private readonly pixel: [number, number] = [0, 0];
 
-  constructor(private readonly store: LayerStore, private readonly listedChanged: () => void) {
+  constructor(private readonly store: LayerStore, private readonly listedChanged: () => void,
+    private readonly toast: (text: string) => void = () => {}) {
     const map = document.getElementById('map')!;
     this.root.id = 'ext-overlay';
     this.canvas.setAttribute('aria-hidden', 'true');
@@ -60,8 +82,13 @@ export class ExtOverlay {
     this.popup.hidden = true;
     const close = node('button', 'close');
     close.type = 'button'; close.textContent = '×'; close.setAttribute('aria-label', '关闭');
-    close.onclick = () => this.close();
-    this.popup.append(this.popupTitle, this.popupDetail, close);
+    const refocus = () => map.focus({ preventScroll: true });
+    close.onclick = () => { this.close(); refocus(); };
+    const copy = node('button', 'ext-copy');
+    copy.type = 'button'; copy.textContent = COPY;
+    copy.onclick = () => { refocus(); void this.copy(); };
+    this.popupXyz.append(this.axes[0]!, ' ', this.axes[1]!, ' ', this.axes[2]!);
+    this.popup.append(this.popupTitle, this.popupDetail, this.popupXyz, copy, close);
     this.pinLayer.append(this.popup);
     this.layer.append(this.canvas, this.pinLayer);
     map.after(this.layer);
@@ -69,12 +96,14 @@ export class ExtOverlay {
     this.toggles = document.getElementById('ext-layers')!;
     const { signal } = this.events;
     map.addEventListener('pointerdown', () => this.close(), { signal });
+    map.addEventListener('dblclick', () => this.close(), { signal });
     document.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); }, { signal });
   }
 
   /** Release map-owned content only. The extension mount belongs to the page, not the GL session. */
   dispose(): void {
     this.events.abort();
+    this.close();
     this.layer.remove();
     this.toggles.replaceChildren();
     this.canvas.width = this.canvas.height = 0;
@@ -101,20 +130,24 @@ export class ExtOverlay {
     this.version = this.store.version;
     const layers = this.store.layers();
     const pois: { key: string; m: PoiMarker }[] = [], vectors: VectorMarker[] = [], listed: Marker[] = [];
+    const areas: { key: string; m: ShapeMarker }[] = [];
     for (const l of layers) {
       if (!l.visible) continue;
       for (const m of l.set.markers) {
         const key = `${l.key}/${m.id}`;
         if (m.type === 'poi') pois.push({ key, m }); else vectors.push(m);
+        if (m.type === 'shape' && m.maxY === null) areas.push({ key, m });
         if (m.listed) { const [x, y, z] = anchorOf(m); listed.push({ id: `ext:${key}`, label: m.label, x, y, z }); }
       }
     }
-    this.pois = pois; this.vectors = vectors; this.listedPlaces = listed;
+    this.pois = pois; this.vectors = vectors; this.areas = areas; this.listedPlaces = listed;
     const live = new Map(pois.map(p => [p.key, p.m]));
     for (const [key, pin] of this.pins) if (live.get(key) !== pin.marker) { pin.el.remove(); this.pins.delete(key); }
-    if (this.openKey) {
-      const m = live.get(this.openKey);
-      if (!m) this.close(); else if (m !== this.openMarker) this.open(this.openKey, m);
+    const { key, marker, point } = this.open ?? {};
+    if (key && point) {
+      const m = live.get(key) ?? areas.find(a => a.key === key)?.m;
+      if (!m || (m.type === 'shape' && !shapeContains(m, point[0], point[2]))) this.close();
+      else if (m !== marker) this.show(key, m, m.type === 'poi' ? anchorOf(m) : [point[0], m.minY, point[2]]);
     }
     this.renderToggles();
     this.listedChanged();
@@ -161,7 +194,7 @@ export class ExtOverlay {
   }
 
   private place(eye: Vec3, view: ClipView | null, project: Project, w: number, h: number): void {
-    if (!this.pois.length && !this.pins.size && !this.openPoint) return;
+    if (!this.pois.length && !this.pins.size && !this.open) return;
     const frame = ++this.pinFrame;
     let shown = 0;
     // Thousands of POIs: range and view are checked inline (no array, no call into the renderer) and only the few
@@ -185,11 +218,16 @@ export class ExtOverlay {
     }
     // Off-screen pins are dropped, so the DOM never holds more than MAX_PINS of them.
     for (const [key, pin] of this.pins) if (pin.frame !== frame) { pin.el.remove(); this.pins.delete(key); }
-    if (this.openPoint) {
-      // The popup follows its pin: hidden while the POI is culled by distance or off screen.
-      const pos = this.openKey && this.pins.has(this.openKey) ? project(this.openPoint, this.pixel) : null;
+    if (this.open) {
+      // The popup follows its point: hidden while that is off screen or its marker is culled by distance.
+      const { key, marker, point } = this.open;
+      const culled = marker && (marker.type === 'poi' ? !this.pins.has(key!) : !inRange(marker, eye));
+      const pos = culled ? null : project(point, this.pixel);
       this.popup.hidden = !pos;
-      if (pos) this.popup.style.transform = `translate(${Math.round(pos[0])}px,${Math.round(pos[1])}px) translate(-50%,calc(-100% - 14px))`;
+      if (pos) {
+        const [x, y] = popupCorner(pos[0], pos[1], ...this.popupSize, w, h);
+        this.popup.style.transform = `translate(${x}px,${y}px)`;
+      }
     }
   }
 
@@ -201,24 +239,62 @@ export class ExtOverlay {
       img.alt = ''; img.draggable = false; img.decoding = 'async'; img.referrerPolicy = 'no-referrer'; img.src = m.iconUrl;
       el.append(img);
     } else el.append(node('i', 'ext-dot'));
-    el.onclick = e => { e.stopPropagation(); this.open(key, m); };
+    el.onclick = e => { e.stopPropagation(); this.show(key, m, anchorOf(m)); };
     this.pinLayer.insertBefore(el, this.popup);
     const pin = { el, marker: m, x: NaN, y: NaN, frame: 0 };
     this.pins.set(key, pin);
     return pin;
   }
 
-  private open(key: string, m: PoiMarker): void {
-    this.openMarker = m;
-    this.popupTitle.textContent = m.label;
-    this.popupDetail.textContent = m.detail ?? '';
-    this.popupDetail.hidden = !m.detail;
-    this.openKey = key; this.openPoint = anchorOf(m); this.popupDirty = true;
-    this.popup.hidden = false;
+  /** Opens the topmost region under a click. Its height is only where the outline is drawn, so Y stays unknown. */
+  area(ray: Ray | null): void {
+    if (!ray || !ray.d[1]) return;
+    for (let i = this.areas.length - 1; i >= 0; i--) {
+      const { key, m } = this.areas[i]!;
+      const t = (m.minY - ray.o[1]) / ray.d[1];
+      if (!(t >= ray.near)) continue;
+      const x = ray.o[0] + ray.d[0] * t, z = ray.o[2] + ray.d[2] * t;
+      if (shapeContains(m, x, z) && inRange(m, ray.o)) { this.show(key, m, [x, m.minY, z]); return; }
+    }
   }
 
-  private close(): void {
-    if (!this.openKey) return;
-    this.openKey = null; this.openMarker = null; this.openPoint = null; this.popup.hidden = true;
+  /** Opens the block `find` resolves, unless the map was pressed, closed or switched before that. */
+  async ground(find: (signal: AbortSignal) => Promise<Vec3 | null>): Promise<void> {
+    this.close();
+    const { signal } = this.pending = new AbortController();
+    let point: Vec3 | null = null;
+    try { point = await find(signal); }
+    catch (err) { if (!signal.aborted) console.warn('YuiAtlas', err); }
+    if (signal.aborted) return;
+    if (point) this.show(null, null, point); else this.toast(NO_GROUND);
+  }
+
+  private show(key: string | null, marker: PoiMarker | ShapeMarker | null, point: Vec3): void {
+    this.close();
+    this.open = { key, marker, point };
+    this.popupTitle.textContent = marker?.label ?? '';
+    this.popupTitle.hidden = !marker;
+    this.popupDetail.textContent = marker?.detail ?? '';
+    this.popupDetail.hidden = !marker?.detail;
+    this.popup.setAttribute('aria-label', marker?.label ?? COPY);
+    this.axes.forEach((n, i) => { n.textContent = i === 1 && marker?.type === 'shape' ? '~' : String(Math.floor(point[i]!)); });
+    this.popup.hidden = false;
+    // Measured once per opening; following the camera only writes the transform.
+    this.popupSize = [this.popup.offsetWidth, this.popup.offsetHeight];
+    this.popupDirty = true;
+  }
+
+  private async copy(): Promise<void> {
+    const open = this.open, text = this.axes.map(n => n.textContent).join(' ');
+    try { await copyText(text); this.toast(`已复制坐标 ${text}`); }
+    catch {
+      this.toast(COPY_FAILED);
+      if (this.open === open) getSelection()?.selectAllChildren(this.popupXyz);
+    }
+  }
+
+  close(): void {
+    this.pending?.abort(); this.pending = null;
+    this.open = null; this.popup.hidden = true;
   }
 }

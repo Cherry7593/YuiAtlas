@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { FetchFn } from '../src/net/api';
 import { VmapClient } from '../src/net/vmapClient';
 import { Camera } from '../src/render/camera';
+import { exactSurface } from '../src/render/pick';
 import type { Renderer } from '../src/render/renderer';
 import { compileResources } from '../src/resources/baked';
 import { WorldStream } from '../src/stream/worldStream';
@@ -117,6 +118,39 @@ describe('sharded frontend integration (real client, stream and worker pool)', (
     expect(client.superChunks()).toEqual([[0, 0]]);
     stream.dispose();
     client.dispose();
+    pool.dispose();
+  });
+
+  it.each([
+    // Refused (412) then read again; the manifest brought the new palette along.
+    ['a republished shard', '"a2"', ['a1', 'a2']],
+    // Read, but with an unknown block id: read again once the palette was refreshed.
+    ['a palette that grew', '"a1"', ['a1', 'a1']],
+  ])('settles a coordinate pick on LOD0 while only the 2D map is shown, coping with %s', async (_, etag, frames) => {
+    const server = new Server();
+    const client = new VmapClient(MAP, server.fetch, { sleep: async () => {} });
+    await client.open();
+    server.grow(); // nothing is pushed over a WebSocket
+    server.near.etag = etag;
+    const pool = new MeshWorkerPool(null);
+    pool.setResources(compileResources(null));
+    const put = vi.fn();
+    const stream = new WorldStream(client, pool, { put, remove() {} } as unknown as Renderer, () => {});
+    stream.setPaused(true);
+    const { signal } = new AbortController();
+    const flat = (x: number, z: number) => exactSurface({ kind: 'flat', point: [x, 64, z], ray: { o: [0, 0, 0], d: [0, -1, 0], near: 0 } },
+      (scX, scZ) => stream.exactMesh(scX, scZ, signal));
+    expect((await flat(0.4, 0.6))?.map(Math.floor)).toEqual([0, 0, 0]); // the one recorded voxel, not the map's y = 64
+    expect(server.at('frame').map(c => c.q.get('v'))).toEqual(frames);
+    expect(await flat(5, 5)).toBeNull();
+    expect(await flat(-70, 5)).toBeNull(); // no such shard: nothing to ask for
+    expect(server.at('frame')).toHaveLength(frames.length + 1);
+    expect(server.at('coords')).toEqual([]);
+    expect(put).not.toHaveBeenCalled();
+    stream.dispose();
+    await expect(stream.exactMesh(0, 0, signal)).resolves.toBeNull();
+    client.dispose();
+    await expect(stream.exactMesh(0, 0, signal)).rejects.toThrow();
     pool.dispose();
   });
 });

@@ -29,6 +29,9 @@ const FLING_WINDOW_MS = 100;
 const FLING_STALE_MS = 60;
 const TAP_SLOP = 6;
 const DOUBLE_TAP_MS = 320;
+/** Mouse travel that turns a click into a drag. */
+const CLICK_SLOP = 4;
+const LONG_PRESS_MS = 500;
 
 export class Gestures {
   private readonly from: Vec3 = [0, 0, 0];
@@ -232,6 +235,10 @@ export function observeViewport(canvas: HTMLCanvasElement, signal: AbortSignal) 
   return box;
 }
 
+/** `ground`: secondary click, or a long press on touch screens. `area`: plain click or tap. In viewport CSS pixels. */
+export type MapPress = (kind: 'ground' | 'area', x: number, y: number) => void;
+interface Press { id: number; x: number; y: number; kind: 'ground' | 'area'; slop: number; timer?: ReturnType<typeof setTimeout> }
+
 /** DOM bindings for `Gestures`. All pointer distances and viewport dimensions are in CSS pixels. */
 export class MapInput {
   readonly gestures: Gestures;
@@ -239,9 +246,11 @@ export class MapInput {
   private pad = new Map<number, string>();
   private boost = false;
   private clickOrigin: [number, number] | null = null;
+  /** The pointer that may still become a click; dropped for good by the first real movement, even if it returns. */
+  private press: Press | null = null;
 
   constructor(canvas: HTMLCanvasElement, camera: Camera, setMode: (mode: ViewMode) => void, signal: AbortSignal,
-    viewport: ReturnType<typeof observeViewport>) {
+    viewport: ReturnType<typeof observeViewport>, onPress: MapPress = () => {}) {
     const events = { signal };
     const g = this.gestures = new Gestures(camera, () => viewport);
     const sample = (e: PointerEvent) => ({ id: e.pointerId, x: e.clientX - viewport.left, y: e.clientY - viewport.top,
@@ -254,22 +263,36 @@ export class MapInput {
       canvas.setPointerCapture(e.pointerId);
       g.down(sample(e));
       this.clickOrigin = e.pointerType === 'mouse' && e.button === 0 && camera.mode === 'fly' ? [e.clientX, e.clientY] : null;
+      this.endPress();
+      // Middle and Shift only rotate; a primary mouse click while flying locks the pointer.
+      if (g.active !== 1 || e.button === 1 || e.shiftKey || this.clickOrigin) return;
+      const { id, x, y, type } = sample(e);
+      const kind = e.button === 2 || e.ctrlKey ? 'ground' : 'area';
+      const press: Press = this.press = { id, x, y, kind, slop: type === 'mouse' ? CLICK_SLOP : TAP_SLOP };
+      if (type !== 'mouse') press.timer = setTimeout(() => { this.endPress(); onPress('ground', x, y); }, LONG_PRESS_MS);
     }, events);
     canvas.addEventListener('pointermove', e => {
       if (!g.active || document.pointerLockElement === canvas) return;
       if (this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) >= 4) this.clickOrigin = null;
-      g.move(sample(e));
+      const s = sample(e), p = this.press;
+      // A second mouse button joining in arrives as a move with two bits set.
+      if (p && p.id === s.id && (Math.hypot(s.x - p.x, s.y - p.y) >= p.slop || (e.buttons & (e.buttons - 1)))) this.endPress();
+      g.move(s);
     }, events);
     canvas.addEventListener('pointerup', e => {
       const click = this.clickOrigin && Math.hypot(e.clientX - this.clickOrigin[0], e.clientY - this.clickOrigin[1]) < 4;
-      g.up(e.pointerId);
+      const { x, y } = sample(e), p = this.press;
+      const press = p?.id === e.pointerId && Math.hypot(x - p.x, y - p.y) < p.slop ? p : null;
+      this.endPress();
+      const doubleTap = g.up(e.pointerId);
       this.clickOrigin = null;
+      if (press && !doubleTap) onPress(press.kind, press.x, press.y);
       if (click && camera.mode === 'fly' && canvas.requestPointerLock) {
         // Browsers/embedded viewers may refuse locking; drag-to-look stays available.
         try { Promise.resolve(canvas.requestPointerLock()).catch(() => {}); } catch { /* unsupported */ }
       }
     }, events);
-    const cancel = (e: PointerEvent) => { g.cancel(e.pointerId); this.clickOrigin = null; };
+    const cancel = (e: PointerEvent) => { g.cancel(e.pointerId); this.clickOrigin = null; this.endPress(); };
     canvas.addEventListener('pointercancel', cancel, events);
     canvas.addEventListener('lostpointercapture', cancel, events);
     canvas.addEventListener('dblclick', e => {
@@ -283,6 +306,7 @@ export class MapInput {
     document.addEventListener('pointerlockchange', () => this.reset(), events);
     canvas.addEventListener('wheel', e => {
       e.preventDefault();
+      this.endPress();
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? viewport.height : 1;
       g.wheel(e.deltaY * unit, e.clientX - viewport.left, e.clientY - viewport.top);
     }, { passive: false, signal });
@@ -290,6 +314,7 @@ export class MapInput {
     document.addEventListener('keydown', e => {
       // Modifier state comes from the event itself so a Ctrl released outside the page never sticks.
       this.boost = e.ctrlKey;
+      if (e.key === 'Escape') this.endPress();
       // macOS swallows keyup for keys pressed while ⌘ is down; drop held keys rather than drift.
       if (e.metaKey) { this.keys.clear(); return; }
       if (e.altKey) return;
@@ -336,7 +361,10 @@ export class MapInput {
     }
   }
 
-  reset(): void { this.gestures.reset(); this.keys.clear(); this.pad.clear(); this.boost = false; this.clickOrigin = null; }
+  reset(): void { this.gestures.reset(); this.keys.clear(); this.pad.clear(); this.boost = false; this.clickOrigin = null; this.endPress(); }
+
+  /** The pointer held now will not count as a click. */
+  endPress(): void { clearTimeout(this.press?.timer); this.press = null; }
 
   private held(a: string, b: string, c?: string): number {
     if (this.keys.has(a) || this.keys.has(b) || (c && this.keys.has(c))) return 1;
