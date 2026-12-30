@@ -32,6 +32,9 @@ class PackedIndices private constructor(
         return (v and mask).toInt()
     }
 
+    /** Called only for [ChunkSection.nibbleIndices], one long per X row. */
+    internal fun nibble(i: Int) = ((data[i ushr 4] ushr ((i and 15) * 4)) and 15L).toInt()
+
     /** Expand a modern section word by word, skipping high padding bits and the unused tail. */
     internal fun decodeSection(paletteSize: Int): ShortArray {
         if (spanning || size != ChunkSection.BLOCKS) {

@@ -75,7 +75,7 @@ class SurfaceExtractorTest {
 
     @Test
     fun `bulk decode matches random access across word padding invalid references and legacy packing`() {
-        val palette = List(19) { "block$it" }
+        val palette = listOf(air, stone, water) + List(16) { "test:block$it" }
         val values = IntArray(ChunkSection.BLOCKS) { it % 32 }
         val modern = PackedIndices.pack(values, 5)
         for (i in modern.indices) modern[i] = modern[i] or (-1L shl 60)
@@ -83,7 +83,70 @@ class SurfaceExtractorTest {
             val packed = PackedIndices.of(values.size, palette.size, 4, data)!!
             val section = ChunkSection(0, palette, packed)
             val decoded = section.decodeIndices()!!
-            for (i in values.indices) assertEquals(section.paletteIndex(i), decoded[i].toInt(), "index $i")
+            val view = SurfaceChunk(ChunkData(0, 0, listOf(section)), ExtractConfig(), HashMap())
+            val occupied = IntArray(256)
+            val opaque = IntArray(256)
+            view.fillRows(0, occupied, opaque)
+            for (i in values.indices) {
+                assertEquals(section.paletteIndex(i), decoded[i].toInt(), "index $i")
+                val x = i and 15
+                val y = i shr 8
+                val z = (i shr 4) and 15
+                val state = section.blockState(x, y, z)
+                assertEquals(state, view.state(x, y, z))
+                assertEquals(state != air, occupied[i shr 4] and (1 shl x) != 0)
+                assertEquals(state == stone, opaque[i shr 4] and (1 shl x) != 0)
+            }
+        }
+    }
+
+    @Test
+    fun `packed four bit rows preserve X order and reject invalid references`() {
+        val values = IntArray(4096) { (it * 7 + it / 16) and 15 }
+        val palette = List(11) { "minecraft:block_$it" }
+        val indices = PackedIndices.of(4096, palette.size, 4, PackedIndices.pack(values, 4))!!
+        val section = ChunkSection(-1, palette, indices)
+        val view = SurfaceChunk(ChunkData(0, 0, listOf(section)), ExtractConfig(), HashMap())
+        for (i in values.indices) {
+            val expected = palette.getOrElse(values[i]) { palette[0] }
+            assertEquals(expected, view.state(i and 15, (i shr 8) - 16, (i shr 4) and 15))
+        }
+    }
+
+    @Test
+    fun `row masks match scalar face tests across borders fluids and a mid-section ceiling`() {
+        val lava = "minecraft:lava[level=0]"
+        val glass = "minecraft:glass"
+        val chunks = world(0..1, 0..0, -1..1) { x, y, z ->
+            if (y < 0 || x >= 16) stone else when ((x * 17 + y * 11 + z * 7) % 31) {
+                in 0..3 -> air
+                in 4..9 -> water
+                in 10..15 -> lava
+                16 -> glass
+                else -> stone
+            }
+        }
+        for (dim in Dimension.entries) for (missingAir in listOf(false, true)) {
+            val config = ExtractConfig(dim, includeDeepCaves = true, ceilingCutY = 23, missingChunkIsAir = missingAir)
+            val max = if (dim == Dimension.NETHER) 22 else 31
+            fun state(x: Int, y: Int, z: Int): String {
+                val chunk = chunks[(x shr 4) to (z shr 4)] ?: return if (missingAir) air else stone
+                if (y < -16 && dim != Dimension.END) return stone
+                if (y > max) return air
+                return chunk.blockState(x and 15, y, z and 15)
+            }
+            val expected = HashSet<Triple<Int, Int, Int>>()
+            for (y in -16..max) for (z in 0..15) for (x in 0..31) {
+                val s = state(x, y, z)
+                if (s == air) continue
+                fun visible(t: String) = t != stone && !(s == t && (s == lava || s == water))
+                if (visible(state(x - 1, y, z)) || visible(state(x + 1, y, z)) ||
+                    visible(state(x, y - 1, z)) || visible(state(x, y + 1, z)) ||
+                    visible(state(x, y, z - 1)) || visible(state(x, y, z + 1))
+                ) expected.add(Triple(x, y, z))
+            }
+            val actual = blocks(SurfaceExtractor(config).extract(0, 0, chunks))
+            assertEquals(expected, actual.mapTo(HashSet()) { Triple(it.x, it.y, it.z) }, config.toString())
         }
     }
 

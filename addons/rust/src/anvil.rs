@@ -217,9 +217,10 @@ mod tests {
             s.states.iter().map(|n| &**n).collect::<Vec<_>>(),
             ["minecraft:stone", "minecraft:oak_log[axis=y]"]
         );
-        assert_eq!(s.indices.len(), 4096);
+        let indices = s.decoded_indices();
+        assert_eq!(indices.len(), 4096);
         assert!(
-            s.indices
+            indices
                 .iter()
                 .enumerate()
                 .all(|(i, &v)| v as usize == i % 2)
@@ -616,7 +617,11 @@ mod tests {
         let r = Region::open(&path, 0, 0).unwrap();
         let c = r.chunk(2, 3).unwrap().unwrap();
         assert_eq!(
-            c[&0].indices.iter().map(|&v| v as u32).collect::<Vec<_>>(),
+            c[&0]
+                .decoded_indices()
+                .iter()
+                .map(|&v| v as u32)
+                .collect::<Vec<_>>(),
             values
         );
         // Replace the .mcc with garbage: corrupt LZ4 stream error.

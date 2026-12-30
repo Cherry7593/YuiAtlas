@@ -79,6 +79,89 @@ fn files(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// Same populated region as PipelineBenchmark.kt; manual release run, not a CI timing gate.
+#[test]
+#[ignore = "requires YUIATLAS_BENCH_MCA; see TESTING.md"]
+fn bench_region_stages() {
+    use crate::{anvil::Region, surface::extract};
+    use std::{collections::HashMap, hint::black_box, time::Instant};
+
+    fn measure<T>(name: &str, f: impl Fn() -> T) -> T {
+        let mut samples = Vec::new();
+        for i in 0..10 {
+            let start = Instant::now();
+            let output = black_box(f());
+            if i >= 3 {
+                samples.push(start.elapsed());
+            }
+            drop(output);
+        }
+        samples.sort();
+        println!("bench {name} {:?}", samples[3]);
+        f()
+    }
+
+    let path = PathBuf::from(std::env::var_os("YUIATLAS_BENCH_MCA").unwrap());
+    let chunks = measure("read", || {
+        let region = Region::open(&path, 0, 0).unwrap();
+        (0..1024)
+            .map(|i| {
+                let (x, z) = (i % 32, i / 32);
+                ((x, z), region.chunk(x as u8, z as u8).unwrap().unwrap())
+            })
+            .collect::<HashMap<_, _>>()
+    });
+    let tiles = measure("surface", || {
+        (0..64)
+            .map(|i| {
+                let sc = (i % 8, i / 8);
+                (sc, extract(sc, 0, &chunks))
+            })
+            .collect::<Vec<_>>()
+    });
+    let raw = measure("encode", || {
+        let mut p = Palette::default();
+        tiles
+            .iter()
+            .map(|(sc, s)| encode(*sc, s, &mut p).unwrap())
+            .collect::<Vec<_>>()
+    });
+    let frames = || raw.iter().flat_map(|t| &t.lods);
+    println!("bench raw={}", frames().map(Vec::len).sum::<usize>());
+    for level in [1, 3, 6, 12, 19] {
+        let packed = measure(&format!("pack-{level}"), || {
+            raw.iter()
+                .map(|t| t.compress(level).unwrap())
+                .collect::<Vec<_>>()
+        });
+        let stored = || packed.iter().flat_map(|t| &t.lods);
+        println!("bench bytes={}", stored().map(|f| f.0.len()).sum::<usize>());
+        let restored = measure(&format!("unpack-{level}"), || {
+            stored()
+                .map(|f| unpack(&f.0, f.1 as usize).unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(frames().eq(&restored));
+
+        // Non-v1 size experiment only: one frame per row and LOD, with eight u32 lengths.
+        // Never sent to Writer: random access would have to decompress eight tiles.
+        if matches!(level, 3 | 19) {
+            let mut grouped = 0;
+            for row in raw.chunks_exact(8) {
+                for lod in 0..LOD_COUNT {
+                    let mut data = Vec::new();
+                    for tile in row {
+                        data.extend_from_slice(&(tile.lods[lod].len() as u32).to_le_bytes());
+                        data.extend_from_slice(&tile.lods[lod]);
+                    }
+                    grouped += pack(&data, level).unwrap().len();
+                }
+            }
+            println!("bench grouped-8 bytes={grouped}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- vectors
 
 #[test]
@@ -127,6 +210,20 @@ fn lod0_matches_kotlin_vector() {
     assert_eq!(back[0].positions, vec![0, 130, 4095]);
     assert_eq!(back[0].lights, vec![0xf0, 0x21, 0x0f]);
     assert_eq!((back[0].x, back[0].z, back[0].y), (0, 2, -4));
+}
+
+#[test]
+fn repeated_names_keep_first_encounter_order_and_multibyte_ids() {
+    let mut p = Palette::default();
+    for i in 0..127 {
+        p.add_state(&format!("test:block_{i}")).unwrap();
+    }
+    let mut s = surface("test:small", 0);
+    let large = nm("test:large");
+    s.sections[0].states = vec![nm("test:small"), large.clone(), large];
+    let raw = encode_sections(&s.sections, &mut p).unwrap();
+    assert_eq!(&raw[13..18], &[127, 128, 1, 128, 1]);
+    assert_eq!(p.state_id(&nm("test:large")).unwrap(), 128);
 }
 
 #[test]

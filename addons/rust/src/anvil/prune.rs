@@ -40,9 +40,18 @@ enum Scope {
 /// Returns a complete NBT document holding only the map fields. The stream is always read to its end, so
 /// checksum and end-mark errors of the codec are reported even though the root tag ended earlier.
 pub fn map_fields(src: impl Read, limits: Limits) -> Result<Vec<u8>> {
+    // One bounded input window per Rayon worker, never a retained chunk. A fresh
+    // walker starts with end == 0 even after a corrupt or truncated predecessor.
+    thread_local! {
+        static INPUT: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; BUFFER]);
+    }
+    INPUT.with_borrow_mut(|buf| filter(src, limits, buf))
+}
+
+fn filter(src: impl Read, limits: Limits, buf: &mut [u8]) -> Result<Vec<u8>> {
     let mut w = Walker {
         src,
-        buf: vec![0; BUFFER],
+        buf,
         pos: 0,
         end: 0,
         read: 0,
@@ -63,9 +72,9 @@ pub fn map_fields(src: impl Read, limits: Limits) -> Result<Vec<u8>> {
     Ok(w.out)
 }
 
-struct Walker<R> {
+struct Walker<'a, R> {
     src: R,
-    buf: Vec<u8>,
+    buf: &'a mut [u8],
     pos: usize,
     end: usize,
     read: u64,
@@ -73,7 +82,7 @@ struct Walker<R> {
     out: Vec<u8>,
 }
 
-impl<R: Read> Walker<R> {
+impl<R: Read> Walker<'_, R> {
     /// Stream offset of `pos` (for messages).
     fn offset(&self) -> u64 {
         self.read - (self.end - self.pos) as u64
@@ -256,6 +265,14 @@ mod tests {
 
     fn prune(doc: &[u8]) -> Result<Vec<u8>> {
         map_fields(doc, LIMITS)
+    }
+
+    #[test]
+    fn reused_input_does_not_supply_truncated_bytes_or_leak_failures() {
+        let valid = encode(&T::comp(vec![("Status", T::str("full"))]));
+        assert_eq!(prune(&valid).unwrap(), valid);
+        assert!(prune(&valid[..valid.len() - 1]).is_err());
+        assert_eq!(prune(&valid).unwrap(), valid);
     }
 
     /// One byte per `read`: every buffer boundary is exercised.

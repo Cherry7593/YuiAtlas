@@ -178,10 +178,14 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
 
         // ---- section emission -------------------------------------------------------------------
 
+        private val occupied = IntArray(256)
+        private val opaque = IntArray(256)
+
         private fun emitChunk(
             lcx: Int, lcz: Int, out: MutableList<SurfaceSection>, positions: IntArray, lights: ByteArray,
         ) {
-            val v = views[(lcz + 1) * RING + (lcx + 1)] ?: return
+            val center = (lcz + 1) * RING + (lcx + 1)
+            val v = views[center] ?: return
             var yLo = Int.MAX_VALUE
             var yHi = NONE
             for (lz in 0 until 16) for (lx in 0 until 16) {
@@ -197,15 +201,35 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
             if (skyMinSy < minSy) yLo = maxOf(skyMinSy shl 4, v.minY)
             for (sy in (yLo shr 4)..(yHi shr 4)) {
                 if (v.sectionAllAir(sy)) continue
+                v.fillRows(sy, occupied, opaque)
                 val states = ArrayList<String>()
-                for (ly in 0 until 16) {
+                val lastY = minOf(15, yHi - (sy shl 4))
+                // A wholly opaque neighbour proves the adjoining face hidden. Otherwise make
+                // no assumption about the halo, missing chunks, world floor or ceiling cut.
+                fun solid(idx: Int, y: Int) = if (views[idx]?.sectionAllOpaque(y) == true) 0xffff else 0
+                val west = solid(center - 1, sy) and 1
+                val east = solid(center + 1, sy) and 0x8000
+                val north = solid(center - RING, sy)
+                val south = solid(center + RING, sy)
+                val below = solid(center, sy - 1)
+                val above = if (sy < (yHi shr 4)) solid(center, sy + 1) else 0
+                for (row in 0 until (lastY + 1) * 16) {
+                    val ly = row shr 4
+                    val lz = row and 15
                     val y = (sy shl 4) + ly
-                    for (lz in 0 until 16) for (lx in 0 until 16) {
+                    // Six opaque neighbours hide any material. Retest ambiguous borders and
+                    // fluids exactly; other survivors have a known non-opaque neighbour.
+                    val hidden = ((opaque[row] shl 1) or west) and ((opaque[row] ushr 1) or east) and
+                        (if (lz == 0) north else opaque[row - 1]) and (if (lz == 15) south else opaque[row + 1]) and
+                        (if (ly == 0) below else opaque[row - 16]) and (if (ly == lastY) above else opaque[row + 16])
+                    var candidates = occupied[row] and hidden.inv()
+                    val edge = ly == 0 || ly == lastY || lz == 0 || lz == 15
+                    while (candidates != 0) {
+                        val lx = candidates.countTrailingZeroBits()
+                        candidates = candidates and (candidates - 1)
                         val c = col(lcx * 16 + lx, lcz * 16 + lz)
-                        if (y > top[c]) continue
                         val f = v.flags(lx, y, lz)
-                        if (f and AIR != 0) continue
-                        if (!exposed(c, y, f)) continue
+                        if ((edge || lx == 0 || lx == 15 || f and (WATER or LAVA) != 0) && !exposed(c, y, f)) continue
                         if (y < minFloor[c] - DARK_UNDERGROUND_MARGIN &&
                             !hasRecordedLight(c, y, f, allowBlock = y >= threshold[c])
                         ) continue
@@ -349,6 +373,7 @@ class SurfaceExtractor(val config: ExtractConfig = ExtractConfig()) {
                 val lz = lz(c)
                 var y = top[c] - 1
                 while (y >= v.minY) {
+                    if (v.sectionAllOpaque(y shr 4)) { y = (y and -16) - 1; continue }
                     if (v.flags(lx, y, lz) and AIR == 0) { y--; continue }
                     val hi = y
                     var sky = false

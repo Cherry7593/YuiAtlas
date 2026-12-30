@@ -144,6 +144,15 @@ class ShardedVmapStore @JvmOverloads constructor(
     override fun putAllChanges(chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>): VmapWriteResult =
         putAllChanges(chunks, updatedAtSec, sourceStates) {}
 
+    /** Repeated references in a voxel run need only one set insertion. Preserve encounter order. */
+    private fun MutableSet<String>.collectColumn(names: List<String>) {
+        var prev: String? = null
+        for (name in names) if (name !== prev) {
+            add(name)
+            prev = name
+        }
+    }
+
     /** Check cancellation only between independent commits, never during an append or fsync. */
     fun putAllChanges(
         chunks: Iterable<SuperChunkData>, updatedAtSec: Long, sourceStates: Iterable<String>, checkpoint: () -> Unit,
@@ -153,11 +162,11 @@ class ShardedVmapStore @JvmOverloads constructor(
         for (c in chunks) {
             require(c.lods.size == 4) { "Expected four LOD grids" }
             groups.getOrPut(key(shardOf(c.scX), shardOf(c.scZ))) { ArrayList() }.add(c)
-            for (s in c.sections) { states.addAll(s.states); biomes.addAll(s.biomes) }
+            for (s in c.sections) { states.collectColumn(s.states); biomes.collectColumn(s.biomes) }
             for (g in c.lods) {
                 // Payload.grid order: cell states, then underlay ground states (ascending cell); biomes likewise.
-                states.addAll(g.states); g.underlay.forEach { states.add(it.groundState) }
-                biomes.addAll(g.biomes); g.underlay.forEach { biomes.add(it.groundBiome) }
+                states.collectColumn(g.states); g.underlay.forEach { states.add(it.groundState) }
+                biomes.collectColumn(g.biomes); g.underlay.forEach { biomes.add(it.groundBiome) }
             }
         }
         states.addAll(sourceStates)

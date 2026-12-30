@@ -2,7 +2,7 @@
 //! accessor defaults it relies on) for one 64×64 superchunk (4×4 chunks).
 //!
 //! Input sections follow `model.rs`: `states` is the palette (empty = no block data), `indices` is
-//! 4096 YZX palette indices (empty = uniform), `biome_indices` 64 entries (empty = uniform) and light
+//! 4096 YZX palette indices (packed or expanded, or uniform), `biome_indices` 64 entries (empty = uniform) and light
 //! arrays are raw 2048-byte nibble arrays (low nibble = even index); any other length is treated as
 //! absent, exactly like `NibbleArray.of`. Out-of-range palette indices fall back to entry 0.
 //!
@@ -11,7 +11,9 @@
 
 pub mod classifier;
 
-use crate::model::{Chunk, Coord, Grid, Name, Section, Surface, SurfaceSection, Underlay};
+use crate::model::{
+    BlockIndices, Chunk, Coord, Grid, Name, Section, Surface, SurfaceSection, Underlay,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -43,6 +45,7 @@ const MIN_FLOAT_GAP: i32 = 6;
 const SEA_LEVEL: i32 = 62;
 const SUB_SEA_LIT_FLOOR: i32 = SEA_LEVEL - 16;
 const NIBBLE_BYTES: usize = 2048;
+#[cfg(test)]
 const BLOCKS: usize = 4096;
 const BIOMES: usize = 64;
 const AIR_NAME: &str = "minecraft:air";
@@ -115,22 +118,33 @@ fn section_biome(s: &Section, lx: i32, ly: i32, lz: i32) -> Option<&Name> {
 /// Block-carrying section, pre-classified. Absent / empty-palette sections become uniform air.
 struct BlockSec<'a> {
     palette: &'a [Name],
-    indices: Option<&'a [u16]>,
+    indices: &'a BlockIndices,
     flags: Vec<u8>,
     all_air: bool,
     all_opaque: bool,
 }
 
 impl BlockSec<'_> {
+    /// Occupied and opaque X masks by local YZ (see SurfaceChunk.fillRows).
+    fn rows(&self) -> ([u16; 256], [u16; 256]) {
+        if self.all_opaque {
+            return ([u16::MAX; 256], [u16::MAX; 256]);
+        }
+        let mut occupied = [0; 256];
+        let mut opaque = [0; 256];
+        for row in 0..256 {
+            for x in 0..16 {
+                let f = self.flags[self.entry(row * 16 + x)];
+                occupied[row] |= u16::from(f & AIR == 0) << x;
+                opaque[row] |= u16::from(f & OPAQUE != 0) << x;
+            }
+        }
+        (occupied, opaque)
+    }
+
     #[inline]
     fn entry(&self, i: usize) -> usize {
-        match self.indices {
-            Some(ix) => {
-                let v = ix[i] as usize;
-                if v < self.flags.len() { v } else { 0 }
-            }
-            None => 0,
-        }
+        self.indices.index(i, self.flags.len())
     }
 }
 
@@ -189,7 +203,7 @@ impl<'a> ChunkView<'a> {
                 blocks.push(match sec {
                     None => BlockSec {
                         palette: &[],
-                        indices: None,
+                        indices: &BlockIndices::Uniform,
                         flags: vec![AIR],
                         all_air: true,
                         all_opaque: false,
@@ -197,9 +211,12 @@ impl<'a> ChunkView<'a> {
                     Some(s) => {
                         let flags: Vec<u8> =
                             s.states.iter().map(|n| classify(classes, n)).collect();
-                        let indices = (s.states.len() > 1 && s.indices.len() == BLOCKS)
-                            .then_some(&s.indices[..]);
-                        let all_air = indices.is_none() && flags[0] & AIR != 0;
+                        let indices = if s.states.len() > 1 && !s.indices.uniform() {
+                            &s.indices
+                        } else {
+                            &BlockIndices::Uniform
+                        };
+                        let all_air = indices.uniform() && flags[0] & AIR != 0;
                         BlockSec {
                             palette: &s.states,
                             indices,
@@ -613,7 +630,8 @@ impl<'a> Job<'a> {
     // ---- section emission ---------------------------------------------------------------------
 
     fn emit_chunk(&self, lcx: i32, lcz: i32, out: &mut Vec<SurfaceSection>) {
-        let Some(v) = self.views[((lcz + 1) * RING + (lcx + 1)) as usize].as_ref() else {
+        let center = (lcz + 1) * RING + (lcx + 1);
+        let Some(v) = self.views[center as usize].as_ref() else {
             return;
         };
         let mut y_lo = i32::MAX;
@@ -647,19 +665,56 @@ impl<'a> Job<'a> {
             let mut positions = Vec::new();
             let mut lights = Vec::new();
             let mut states = Vec::new();
-            for ly in 0..16 {
+            let (occupied, opaque) = v.block_sec(sy).rows();
+            let last_y = (y_hi - (sy << 4)).min(15);
+            // Only a wholly opaque neighbour proves a border face hidden. Treat missing
+            // chunks, the world floor and the top (including a Nether cut) as unknown.
+            let solid = |idx: i32, y: i32| {
+                let neighbour = self.views[idx as usize]
+                    .as_ref()
+                    .and_then(|v| v.blocks.get((y - v.min_block_sec) as usize));
+                if neighbour.is_some_and(|s| s.all_opaque) {
+                    u16::MAX
+                } else {
+                    0
+                }
+            };
+            let west = solid(center - 1, sy) & 1;
+            let east = solid(center + 1, sy) & 0x8000;
+            let north = solid(center - RING, sy);
+            let south = solid(center + RING, sy);
+            let below = solid(center, sy - 1);
+            let above = if sy < (y_hi >> 4) {
+                solid(center, sy + 1)
+            } else {
+                0
+            };
+            for ly in 0..=last_y {
                 let y = (sy << 4) + ly;
                 for lz in 0..16 {
-                    for lx in 0..16 {
+                    // Six opaque neighbours hide any material. Retest ambiguous borders
+                    // and fluids exactly, retaining ascending X order for the wire format.
+                    let row = (ly * 16 + lz) as usize;
+                    let edge = ly == 0 || ly == last_y || lz == 0 || lz == 15;
+                    let hidden = ((opaque[row] << 1) | west)
+                        & ((opaque[row] >> 1) | east)
+                        & (if lz == 0 { north } else { opaque[row - 1] })
+                        & (if lz == 15 { south } else { opaque[row + 1] })
+                        & (if ly == 0 { below } else { opaque[row - 16] })
+                        & (if ly == last_y {
+                            above
+                        } else {
+                            opaque[row + 16]
+                        });
+                    let mut candidates = occupied[row] & !hidden;
+                    while candidates != 0 {
+                        let lx = candidates.trailing_zeros() as i32;
+                        candidates &= candidates - 1;
                         let c = col(lcx * 16 + lx, lcz * 16 + lz);
-                        if y > self.top[c] {
-                            continue;
-                        }
                         let f = v.flags(lx, y, lz, self.end);
-                        if f & AIR != 0 {
-                            continue;
-                        }
-                        if !self.exposed(c, y, f) {
+                        if (edge || lx == 0 || lx == 15 || f & (WATER | LAVA) != 0)
+                            && !self.exposed(c, y, f)
+                        {
                             continue;
                         }
                         if y < self.min_floor[c] - DARK_UNDERGROUND_MARGIN
@@ -828,6 +883,10 @@ impl<'a> Job<'a> {
         let mut ground = NONE;
         let mut y = self.top[c] - 1;
         while y >= v.min_y {
+            if v.block_sec(y >> 4).all_opaque {
+                y = (y & !15) - 1;
+                continue;
+            }
             if !air(y) {
                 y -= 1;
                 continue;

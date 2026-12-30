@@ -548,6 +548,9 @@ def chunk_fmt(cx, cz, fmt, states, biome_fmt="full", biome=None):
 def legacy_chunk(cx, cz, kind, comp):
     c = Chunk(cx, cz, legacy=kind, comp=comp, min_sy=0, max_sy=4).flat()
     c.set(3, 64, 3, "minecraft:oak_leaves[distance=7,persistent=false]")
+    # 18 entries with air and leaves: exercise 5-bit spanning (1.15) and padded (1.16) rows.
+    for x in range(16):
+        c.set(x, 64, 11, f"minecraft:redstone_wire[power={x}]")
     return c
 
 
