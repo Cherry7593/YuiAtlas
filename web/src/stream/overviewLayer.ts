@@ -301,9 +301,19 @@ export class OverviewLayer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.reset();
+  }
+
+  /** Retire an opening manifest that failed to pin; leave the layer usable for a replacement. */
+  reset(): void {
     for (const [key, task] of this.tasks) this.cancel(key, task);
     for (const [k, r] of this.residents) if (!r.empty) this.target.removeOverview(k);
     this.residents.clear();
+    this.nextLoad = Infinity;
+    this.lastView = undefined;
+    this.lastPlan = -Infinity;
+    this.lastVersion = null;
+    if (this.shown.length) this.version++;
     this.etags.clear();
     this.exists = null;
     this.failures.clear();

@@ -353,7 +353,12 @@ export function meshMacroLodN(
         const row = (lz * w + z) * W + lx * w;
         for (let x = 0; x < w; x++) {
           const i = z * w + x;
-          styles[row + x] = cellStyle(g.states[i]!, g.biomes[i]!, g.heights[i]!, pal, res);
+          // Styles are immutable. Match a run or the preceding row within this grid, before
+          // underlays replace individual entries. Light and occlusion stay per cell.
+          const state = g.states[i]!, biome = g.biomes[i]!, h = g.heights[i]!;
+          const prev = x && state === g.states[i - 1] && biome === g.biomes[i - 1] && h === g.heights[i - 1] ? 1
+            : z && state === g.states[i - w] && biome === g.biomes[i - w] && h === g.heights[i - w] ? W : 0;
+          styles[row + x] = prev ? styles[row + x - prev]! : cellStyle(state, biome, h, pal, res);
           lights[row + x] = g.lights[i]!;
           if (isLegacy) legacy[row + x] = 1;
         }

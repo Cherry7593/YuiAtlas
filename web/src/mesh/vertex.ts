@@ -21,6 +21,9 @@
 
 export const VERTEX_BYTES = 20;
 export const QUAD_BYTES = VERTEX_BYTES * 4;
+/** Six dynamic indices per quad. WebGL2 reserves 0xffff for fixed-index primitive restart. */
+export const TRANSLUCENT_INDEX_BYTES = 24;
+export const translucentIndexBytes = (quads: number) => quads < 16384 ? 12 : TRANSLUCENT_INDEX_BYTES;
 /** Byte offset of the u16 texture layer inside a vertex. */
 export const LAYER_OFFSET = 14;
 

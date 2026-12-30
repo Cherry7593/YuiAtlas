@@ -68,11 +68,16 @@ export function mergeFaces(
 ): void {
   // Fixed-size masks cover all 64 horizontal coordinates. Bucket vertical sides
   // into 64-row pages so a gap between recorded heights costs no mask space.
-  const groups = new Map<string, number[]>();
+  const groups = new Map<number | string, number[]>();
   for (let f = 0; f < faces.n; f++) {
     const dir = faces.dir[f]!;
     const page = dir < 2 ? 0 : Math.floor(faces.t[f]! / WIDTH);
-    const k = `${dir}:${faces.quad[f]! < 0}:${faces.sub[f]}:${faces.slice[f]}:${page}`;
+    // For a side, slice is local x/z (0..63); for a cap it's signed world y and page is zero.
+    // Both planes fit the signed 20-bit range of an i16 section coordinate times 16.
+    const plane = page * WIDTH + faces.slice[f]!;
+    const sub = faces.sub[f]!, kind = dir * 2 + (faces.quad[f]! < 0 ? 1 : 0);
+    // Six directions × two tracks. Only pack when the result is a safe integer.
+    const k = sub < 2 ** 29 ? (sub * 12 + kind) * 2 ** 20 + plane : `${sub}:${kind}:${plane}`;
     const group = groups.get(k);
     if (group) group.push(f);
     else groups.set(k, [f]);

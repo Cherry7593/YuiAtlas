@@ -3,6 +3,7 @@ import { snapshot } from './vmapFixture';
 import { emptyMesh, transferables } from '../src/mesh/vertex';
 import { CancelledError } from '../src/net/vmapClient';
 import { compileResources } from '../src/resources/baked';
+import { MeshHandler, type WorkerRequest } from '../src/worker/handler';
 import { MAX_INFLIGHT_PER_WORKER, MeshJobError, MeshWorkerPool, defaultWorkerCount, type MacroJob, type MeshJob } from '../src/worker/pool';
 
 class FakeWorker {
@@ -40,6 +41,42 @@ const makePool = (count = 1) => {
 afterEach(() => {
   FakeWorker.instances = [];
   vi.unstubAllGlobals();
+});
+
+it('sends packed resources through structured clone and meshes the same bytes as the inline handler', async () => {
+  vi.stubGlobal('Worker', FakeWorker);
+  const handler = new MeshHandler(), worker = new FakeWorker();
+  let packed = false;
+  const endpoint = Object.assign(worker, {
+    postMessage(msg: WorkerRequest, transfer: Transferable[] = []) {
+      const request = structuredClone(msg, { transfer });
+      if (request.type === 'init') packed = !Array.isArray(request.resources.blocks);
+      const out = handler.handle(request);
+      if (out) {
+        const data = structuredClone(out.response, { transfer: out.transfer });
+        queueMicrotask(() => worker.onmessage?.({ data }));
+      }
+    },
+  });
+  const remote = new MeshWorkerPool(() => endpoint as unknown as Worker, 1), inline = new MeshWorkerPool(null);
+  const tables = compileResources({
+    format: 'yuiatlas-baked-v1', pngs: [], textures: {}, quads: [],
+    blocks: { pool_alias: { state: 'minecraft:water[level=5]', t: 'fluid', fl: 'water' } },
+  });
+  const f = snapshot(), entry = f.entries[4]!; // all cells reference palette slot zero
+  const run = (pool: MeshWorkerPool) => {
+    pool.setResources(tables);
+    pool.setPalette('p', ['pool_alias'], ['minecraft:plains']);
+    return pool.mesh({ ...job(), lod: entry.lod, compressed: f.frames[4]!.slice().buffer,
+      crc32: entry.crc32, rawSize: entry.uncompressedSize });
+  };
+  try {
+    const actual = await run(remote), reference = await run(inline);
+    expect(packed).toBe(true);
+    expect(worker.terminated).toBe(false); // the endpoint did not silently fail over
+    expect(reference.solid.quads).toBeGreaterThan(0);
+    expect(new Uint8Array(actual.solid.vertices)).toEqual(new Uint8Array(reference.solid.vertices));
+  } finally { remote.dispose(); inline.dispose(); }
 });
 
 describe('MeshWorkerPool failure handling', () => {

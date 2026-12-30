@@ -8,6 +8,9 @@ import type { FetchFn, ShardMeta } from '../src/net/api';
 import { TileCache } from '../src/net/tileCache';
 import { PREFETCH_MAX_SHARDS, PREFETCH_MAX_TILES, VmapClient, type MacroData, type PrefetchPlan, type SnapshotChange, type VmapClientOptions } from '../src/net/vmapClient';
 import { Camera, START_DISTANCE } from '../src/render/camera';
+import { MapUpdates } from '../src/net/mapUpdates';
+import { OverviewLayer } from '../src/stream/overviewLayer';
+import { WorldView } from '../src/stream/worldView';
 import type { Renderer } from '../src/render/renderer';
 import {
   FIRST_VIEW_MOVE_LIMIT, FIRST_VIEW_TILES, firstViewMoved, firstViewPlan, MAX_MACRO_TASKS, STREAM_QUALITY_PRESETS, WorldStream,
@@ -53,6 +56,7 @@ class Server {
   /** This many `/macro` answers arrive truncated; `/palette` fails with 500 while set. */
   macroCorrupt = 0;
   paletteDown = false;
+  overviewMissing = false;
   private waiting: (() => void)[] = [];
 
   put(x: number, z: number, etag: string, chunks: Pair[]) { this.shards.set(`${x}:${z}`, { x, z, etag, chunks }); }
@@ -60,6 +64,7 @@ class Server {
   paths(from = 0) { return this.calls.slice(from).map(c => c.path.slice(BASE.length + 1)); }
   count(path: string, from = 0) { return this.calls.slice(from).filter(c => c.path === path).length; }
   get inFlight() { return this.waiting.length; }
+  answerOne(index: number) { this.waiting.splice(index, 1)[0]!(); }
 
   /** Answers every request in flight; returns how many. */
   async wave(): Promise<number> {
@@ -88,6 +93,7 @@ class Server {
     if (this.legacy && c.path !== MAP && c.path !== MACRO) return new Response(null, { status: 404 });
     switch (c.path) {
       case SHARDS: return Response.json({ shardSpan: 64, worldEtag: this.world, paletteEtag: this.paletteTag, shards: this.meta() });
+      case `${BASE}/overview`: return this.overviewMissing ? new Response(null, { status: 404 }) : tagged(new Uint8Array([1]), `"${c.q.get('v')}"`);
       case PALETTE:
         if (this.paletteDown) return new Response(null, { status: 500 });
         return c.match === this.paletteTag ? tagged(packed(paletteBytes(['minecraft:air'], ['minecraft:plains'])), this.paletteTag) : new Response(null, { status: 412 });
@@ -129,6 +135,194 @@ function setup(options: VmapClientOptions = {}, plan: PrefetchPlan | null = PLAN
   if (plan) client.setFirstView(() => { planned++; return plan; });
   return { server, client, changes, planned: () => planned };
 }
+
+function openingView(decode = async () => ({} as ImageBitmap), distance = 6000, tileCache?: TileCache) {
+  const { server, client, changes } = setup({ retries: 0, tileCache }, null);
+  server.hold = true;
+  const camera = new Camera();
+  camera.jumpTo([128, 64, 128], distance);
+  const pool = { setPalette() {}, dropPalette() {} } as unknown as MeshWorkerPool;
+  const stream = new WorldStream(client, pool, {} as Renderer, () => {});
+  const tiles = new Set<string>();
+  const overview = new OverviewLayer(client, {
+    putOverview: k => tiles.add(k), removeOverview: k => tiles.delete(k),
+  }, 'pack', { decode });
+  const view = new WorldView(client, stream, overview, new MapUpdates('world', client, () => {}, () => {}), camera, () => ({}));
+  const update = (wave: number) => view.update(wave * 150, 1280, 720, 'overworld', false);
+  return { server, client, changes, update, tiles, view };
+}
+
+describe('first-view overview waterfall', () => {
+  it('keeps overview behind a delayed palette cache lookup at the default 3D opening distance', async () => {
+    const gate = deferred<void>();
+    const storage = { open: async () => {
+      await gate.promise;
+      return { match: async () => undefined, put: async () => {}, keys: async () => [] };
+    } } as unknown as CacheStorage;
+    const cache = new TileCache({ storage });
+    const { server, client, view, update } = openingView(undefined, START_DISTANCE, cache);
+    const opened = client.open();
+    await server.wave();
+    update(1);
+    expect(server.paths()).toEqual(['shards']);
+    gate.resolve();
+    await until(() => server.count(PALETTE) === 1 && server.count(COORDS) > 0 && server.count(MACRO) > 0);
+    update(2);
+    const paths = server.paths();
+    expect(paths.indexOf('overview')).toBeGreaterThan(paths.indexOf('palette'));
+    expect(client.palette).toBeNull(); // overlap the network response, not the cache lookup
+    expect(client.sharded).toBe(false);
+    await server.wave();
+    await opened;
+    await cache.idle();
+    view.dispose();
+  });
+
+  it('plans overview from the pinned table without a network attempt on a warm palette hit', async () => {
+    const cache = new TileCache({ storage: null });
+    const { server, client, view, update, tiles } = openingView(undefined, 6000, cache);
+    const bytes = packed(paletteBytes(['minecraft:air'], ['minecraft:plains']));
+    cache.put(`${PALETTE}?v=p1`, server.paletteTag, { status: 200, tag: server.paletteTag, bytes });
+    const opened = client.open();
+    await server.wave();
+    await opened;
+    expect(client.sharded).toBe(true);
+    update(1);
+    expect(server.paths()).toEqual(['shards', 'overview', 'overview']);
+    await server.wave();
+    expect(tiles.size).toBe(2);
+    view.dispose();
+  });
+
+  it('falls back to 3D when overview returns 404 during the opening handshake', async () => {
+    const { server, client, view, update } = openingView();
+    server.overviewMissing = true;
+    const opened = client.open();
+    await server.wave();
+    update(1);
+    server.answerOne(1);
+    await until(() => client.overviewSupported === false);
+    expect(server.calls[3]!.signal?.aborted).toBe(true);
+    await server.wave();
+    await opened;
+    expect(client.sharded).toBe(true);
+    expect(update(2)).toBeUndefined();
+    expect(view.alpha).toBe(1);
+    view.dispose();
+  });
+
+  it('drops the preview before a stale manifest falls back to a single file', async () => {
+    const { server, client, view, update, tiles } = openingView();
+    const opened = client.open();
+    await server.wave();
+    update(1);
+    server.answerOne(1);
+    await until(() => tiles.size === 1);
+    server.paletteTag = '"p2"';
+    server.answerOne(0);
+    await until(() => server.count(SHARDS) === 2);
+    server.legacy = snapshot();
+    server.hold = false;
+    await server.wave();
+    await opened;
+    expect(client.etag).toBe(server.legacy.etag);
+    expect(client.shardVersion).toBeNull();
+    expect(tiles.size).toBe(0);
+    expect(update(2)).toBeUndefined();
+    expect(view.alpha).toBe(1);
+    view.dispose();
+  });
+
+  it('shows the first tile in two HTTP waves without waiting for the pack or starting 3D', async () => {
+    const { server, client, view, update, tiles } = openingView();
+    const opened = client.open();
+    const waves: string[][] = [];
+    for (let i = 0; i < 4 && !tiles.size; i++) {
+      update(i);
+      waves.push(server.paths(server.calls.length - server.inFlight));
+      await server.wave();
+    }
+    await opened;
+    expect(tiles.size).toBeGreaterThan(0);
+    expect(view.firstView).toBe(true);
+    expect(waves).toEqual([['shards'], ['palette', 'overview', 'overview']]);
+    update(5);
+    expect(server.inFlight).toBe(0);
+    view.dispose();
+  });
+
+  it.each(['reset', 'dispose'])('drops the unpinned preview on %s, including a late decode', async action => {
+    let finish!: (image: ImageBitmap) => void, decoding = false, closed = 0;
+    const late = new Promise<ImageBitmap>(resolve => { finish = resolve; });
+    const { server, client, view, update, tiles } = openingView(async () => { decoding = true; return late; });
+    const opened = client.open();
+    await server.wave();
+    update(1);
+    server.answerOne(1);
+    await until(() => decoding);
+    if (action === 'reset') void client.open('reset');
+    else view.dispose();
+    expect(client.shardVersion).toBeNull();
+    expect(server.calls.slice(1, 4).every(c => c.signal?.aborted)).toBe(true);
+    if (action === 'dispose') await expect(opened).rejects.toThrow('cancelled');
+    else {
+      await server.wave();
+      await server.wave();
+      await opened;
+    }
+    finish({ close: () => { closed++; } } as ImageBitmap);
+    await until(() => closed === 1);
+    expect(tiles.size).toBe(0);
+    expect(view.overview.inFlight).toBe(0);
+    view.dispose();
+  });
+
+  it('cancels the entire preview after a failed palette and leaves no visible layer', async () => {
+    const { server, client, view, update, tiles } = openingView();
+    server.paletteDown = true;
+    const opened = client.open();
+    await server.wave();
+    update(1);
+    expect(view.overview.inFlight).toBe(2);
+    server.answerOne(1);
+    await until(() => tiles.size === 1);
+    server.answerOne(0);
+    await expect(opened).rejects.toThrow();
+    expect(client.shardVersion).toBeNull();
+    expect(view.overview.gpuBytes).toBe(0);
+    expect(view.overview.inFlight).toBe(0);
+    expect(tiles.size).toBe(0);
+    expect(server.calls[3]!.signal?.aborted).toBe(true);
+    view.dispose();
+  });
+
+  it('retires preview images and aborts downloads on a stale palette; never exposes provisional 3D state', async () => {
+    const { server, client, changes, view, update, tiles } = openingView();
+    const opened = client.open();
+    await server.wave();
+    update(1);
+    expect(client.sharded).toBe(false);
+    expect(client.palette).toBeNull();
+    expect(changes).toEqual([]);
+    server.answerOne(1); // first overview before palette
+    await until(() => tiles.size === 1);
+    expect(view.firstView).toBe(true);
+    server.paletteTag = '"p2"';
+    server.answerOne(0);
+    await until(() => server.count(SHARDS) === 2);
+    expect(tiles.size).toBe(0);
+    expect(server.calls[3]!.signal?.aborted).toBe(true);
+    expect(update(2)).toBeUndefined();
+    await server.wave();
+    await server.wave();
+    await opened;
+    expect(client.paletteEtag).toBe('"p2"');
+    update(3);
+    await server.wave();
+    expect(tiles.size).toBe(2);
+    view.dispose();
+  });
+});
 
 describe('first-view prefetch (VmapClient)', () => {
   it('asks for the centre coordinates and macro tiles in the same round trip as the palette', async () => {

@@ -1,5 +1,5 @@
 import { HttpError } from '../../net/api';
-import { COLORMAP_IDS, compileResources, QT, type BakedJson, type BakedTextureJson, type CompiledResources } from '../../resources/baked';
+import { COLORMAP_IDS, compileBatches, compileResources, QT, type BakedJson, type BakedTextureJson, type CompiledResources } from '../../resources/baked';
 
 interface Page {
   texture: WebGLTexture;
@@ -118,8 +118,7 @@ function affineTexture(gl: WebGL2RenderingContext, flat: ArrayLike<number>): Web
  * not), so a superchunk's translucent water / ice / glass normally draws with a single page binding;
  * only a different size or the hardware layer limit opens another page.
  */
-export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | null): Materials {
-  const resources = compileResources(json);
+export function allocateMaterials(gl: WebGL2RenderingContext, json: BakedJson | null, resources = compileResources(json)): Materials {
   const ids = resources.layerIds;
   if (ids.length > 65536) throw new Error('材质数量超出顶点格式上限');
   const limit = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number;
@@ -402,7 +401,21 @@ export async function decodeMaterials(gl: WebGL2RenderingContext, json: BakedJso
   let next = 0;
   try {
     // The HTTP requests above overlap model compilation and GPU storage allocation.
-    m = existing ?? (owned = allocateMaterials(gl, json));
+    if (existing) m = existing;
+    else {
+      const batches = compileBatches(json);
+      let deadline = performance.now() + 5;
+      let step = batches.next();
+      while (!step.done) {
+        if (!document.hidden && performance.now() >= deadline) {
+          await yieldAtlasBatch();
+          check();
+          deadline = performance.now() + 5;
+        }
+        step = batches.next();
+      }
+      m = owned = allocateMaterials(gl, json, step.value);
+    }
     m.resources.layerIds.forEach((id, i) => layers.set(id, i));
     let palette = new Uint32Array(0);
     if (atlasGroups.size) {

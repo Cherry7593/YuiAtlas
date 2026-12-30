@@ -1,5 +1,5 @@
 /** Mesh job handler shared by Web Workers and the synchronous in-thread fallback. */
-import type { CompiledResources } from '../resources/baked';
+import { unpackResources, type ResourceMessage } from './resourceMessage';
 import { meshLod0 } from '../mesh/lod0';
 import { meshLodGrid, meshMacroLodN } from '../mesh/lodn';
 import { mapPalette, meshResources, type MeshResources, type PaletteMapping } from '../mesh/palette';
@@ -8,7 +8,7 @@ import { decodeLod0, decodeLodGrid, unpack, type LodGrid } from '../vmap/format'
 import { decodeMacro } from '../vmap/macro';
 
 export type WorkerRequest =
-  | { type: 'init'; resources: CompiledResources }
+  | { type: 'init'; resources: ResourceMessage }
   | { type: 'palette'; key: string; blockStates: string[]; biomes: string[] }
   | { type: 'drop-palette'; key: string }
   | {
@@ -49,7 +49,7 @@ export class MeshHandler {
   handle(msg: WorkerRequest): { response: WorkerResponse; transfer: ArrayBuffer[] } | null {
     switch (msg.type) {
       case 'init':
-        this.res = meshResources(msg.resources);
+        this.res = meshResources(unpackResources(msg.resources));
         for (const p of this.palettes.values()) p.mapped = null;
         return null;
       case 'palette':

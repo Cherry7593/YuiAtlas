@@ -16,6 +16,14 @@ function textureLayerIds(json: BakedJson | null): string[] {
 
 /** Compiles baked JSON into worker tables. `json` null → resource-less flat-colour preview. */
 export function compileResources(json: BakedJson | null, colormaps: Colormaps = {}): CompiledResources {
+  const batches = compileBatches(json, colormaps);
+  let step = batches.next();
+  while (!step.done) step = batches.next();
+  return step.value;
+}
+
+/** Same row order and interner across checkpoints. The GL loader can yield without cloning the source JSON. */
+export function* compileBatches(json: BakedJson | null, colormaps: Colormaps = {}): Generator<void, CompiledResources> {
   const layerIds = textureLayerIds(json);
   const layerOf = new Map<string, number>();
   layerIds.forEach((id, i) => layerOf.set(id, i));
@@ -27,15 +35,16 @@ export function compileResources(json: BakedJson | null, colormaps: Colormaps = 
       ints[0] = layerOf.get(String(q[20])) ?? WHITE_LAYER;
       for (let k = 1; k < ints.length; k++) ints[k] = Number(q[20 + k]);
       table.add(q as number[], q as number[], ints, 12);
+      if (table.count % 512 === 0) yield;
     }
   }
-  const blockNames: string[] = [];
+  const blockNames = json ? Object.keys(json.blocks) : [];
   const blocks: CompiledBlock[] = [];
   if (json) {
     const interner = new BlockInterner();
-    for (const [name, b] of Object.entries(json.blocks)) {
-      blockNames.push(name);
-      blocks.push(compileBlock(name, b, table, interner));
+    for (const name of blockNames) {
+      blocks.push(compileBlock(name, json.blocks[name]!, table, interner));
+      if (blocks.length % 512 === 0) yield;
     }
   }
   const fluid = (id: string) => layerOf.get(id) ?? WHITE_LAYER;

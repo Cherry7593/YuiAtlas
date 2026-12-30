@@ -25,8 +25,12 @@ export class WorldView {
     private readonly camera: Camera,
     preset: () => WorldStreamOptions,
   ) {
-    client.setFirstView(() => this.height() < OVERVIEW_ONLY_HEIGHT
-      ? this.prefetch = firstViewPlan(camera, { ...preset(), ...overviewOptions }) : null);
+    client.setFirstView(opening => {
+      // A failed/superseded handshake must also retire images installed before the palette arrived.
+      opening?.addEventListener('abort', () => overview.reset(), { once: true });
+      return this.height() < OVERVIEW_ONLY_HEIGHT
+        ? this.prefetch = firstViewPlan(camera, { ...preset(), ...overviewOptions }) : null;
+    });
   }
 
   private height(): number {
@@ -41,7 +45,7 @@ export class WorldView {
 
   update(now: number, width: number, height: number, dimension: string, resourcesReady = true): OverviewLayer | undefined {
     const { camera, client, stream, overview } = this;
-    const ov = client.sharded && overview.active ? overview : undefined;
+    const ov = overview.active ? overview : undefined;
     // Unknown while opening; a legacy world or a 404 restores the 6000-block ceiling.
     const mode = ov ? true : client.state === 'ready' ? false : this.mode;
     if (mode !== this.mode) {
