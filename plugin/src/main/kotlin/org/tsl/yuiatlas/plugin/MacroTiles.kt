@@ -170,15 +170,35 @@ internal object MacroTiles {
     }
 
     /** 帧直接读到最终 YMCR 缓冲区，不为每条记录分配头和正文副本。 */
-    fun encode(q: Query, records: List<Record>, snapshot: VmapSnapshot): ByteArray {
+    fun encode(q: Query, records: List<Record>, snapshot: VmapSnapshot): ByteArray =
+        encode(q, records, snapshot::readInto)
+
+    internal inline fun encode(q: Query, records: List<Record>, read: (Long, ByteArray, Int, Int) -> Unit): ByteArray {
         val total = responseSize(records)
         require(total <= Int.MAX_VALUE) { "macro packet too large to buffer" }
         val buf = ByteBuffer.allocate(total.toInt()).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(header(q, records.size))
-        for (r in records) {
-            recordHeader(r, buf)
-            snapshot.readInto(r.offset, buf.array(), buf.position(), r.compressedSize)
-            buf.position(buf.position() + r.compressedSize)
+        var first = 0
+        while (first < records.size) {
+            val start = records[first].offset
+            var size = records[first].compressedSize
+            var end = first + 1
+            while (end < records.size && records[end].offset == start + size) {
+                size += records[end++].compressedSize
+            }
+            // Compact files often have whole runs in wire order. Read once, right-aligned in the
+            // final buffer. Moving each frame left never overwrites the next frame. Never read gaps.
+            var src = buf.position() + (end - first) * RECORD_HEADER_SIZE
+            val bytes = buf.array()
+            read(start, bytes, src, size)
+            for (i in first until end) {
+                val r = records[i]
+                recordHeader(r, buf)
+                if (src != buf.position()) bytes.copyInto(bytes, buf.position(), src, src + r.compressedSize)
+                src += r.compressedSize
+                buf.position(buf.position() + r.compressedSize)
+            }
+            first = end
         }
         check(!buf.hasRemaining()) { "macro packet length mismatch" }
         return buf.array()

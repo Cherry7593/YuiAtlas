@@ -20,6 +20,10 @@ import java.nio.charset.StandardCharsets.US_ASCII
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -214,7 +218,16 @@ class ShardedRoutesTest {
         val m = manifest(p)
         assertEquals(64, m.shardSpan)
         assertEquals(m.etag, m.worldEtag, "/shards ETag is the world etag")
-        assertEquals(setOf(0 to 0, -1 to -1, 1 to 0), m.shards.keys)
+        assertEquals(listOf(-1 to -1, 0 to 0, 1 to 0), m.shards.keys.toList())
+        val gson = com.google.gson.Gson()
+        val expected = gson.toJson(mapOf(
+            "shardSpan" to SHARD_SPAN, "worldEtag" to view.etag, "paletteEtag" to view.paletteEtag,
+            "shards" to m.shards.keys.map { k ->
+                val meta = view.shards.getValue(k)
+                mapOf("x" to k.first, "z" to k.second, "etag" to meta.etag, "count" to meta.count)
+            },
+        ))
+        assertEquals(expected, get(p, Routes.SHARDS).text(), "streamed manifest must preserve the v1 JSON bytes")
         assertEquals(2, m.shards.getValue(0 to 0).count)
         assertEquals(4, m.shards.values.sumOf { it.count })
         for ((k, meta) in view.shards) assertEquals(strong(meta.etag), m.shards.getValue(k).etag, "shard $k")
@@ -519,6 +532,47 @@ class ShardedRoutesTest {
     }
 
     // ------------------------------------------------------------ derived cache bounds
+
+    @Test fun `gzip sweep outlives the directory LRU and a changed shard is rebuilt once`() {
+        val store = newStore()
+        val count = 72
+        store.putAll(List(count) { sc(it * SHARD_SPAN, 0) }, 1)
+        val (server, p) = serve(store)
+        val gz = mapOf("Accept-Encoding" to "gzip")
+        val cold = AtomicInteger()
+        server.worlds.beforeColdBuild = { cold.incrementAndGet() }
+        val first = List(count) { ok(get(p, Routes.coords(it, 0), gz), "first sweep") }
+        assertEquals(count, cold.get())
+        for ((i, old) in first.withIndex()) {
+            val r = ok(get(p, pin(Routes.coords(i, 0), old.header("etag")), gz), "second sweep")
+            assertContentEquals(old.body(), r.body())
+            immutable(r, "gzip")
+        }
+        assertEquals(count, cold.get())
+        assertEquals(count, server.worlds.shardGzipEntries)
+        val url = Routes.coords(0, 0)
+        store.put(sc(1, 1))
+        stale(get(p, pin(url, first.first().header("etag")), gz), "stale gzip")
+        val tag = store.view().shards.getValue(0 to 0).etag
+        val start = CyclicBarrier(8)
+        Executors.newFixedThreadPool(8).use { pool ->
+            val calls = List(8) { pool.submit<HttpResponse<ByteArray>> {
+                start.await(10, TimeUnit.SECONDS)
+                get(p, pin(url, tag), gz)
+            } }
+            for (call in calls) {
+                val r = ok(call.get(15, TimeUnit.SECONDS), url)
+                assertEquals(tag, r.header("etag"))
+                assertEquals(listOf(0 to 0, 1 to 1), ycr1(gunzip(r.body())))
+            }
+        }
+        assertEquals(count + 1, cold.get())
+        assertEquals(count, server.worlds.shardGzipEntries)
+        assertTrue(server.worlds.derivedCacheBytes <= server.worlds.derivedCacheBudget)
+        server.close()
+        assertEquals(0, server.worlds.shardGzipEntries)
+        assertEquals(0L, server.worlds.derivedCacheBytes)
+    }
 
     @Test fun `more than 64 shards really evict derived cache entries and stay within budget`() {
         val store = newStore()

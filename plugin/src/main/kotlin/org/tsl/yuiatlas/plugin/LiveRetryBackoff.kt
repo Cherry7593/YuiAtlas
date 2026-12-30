@@ -1,6 +1,8 @@
 package org.tsl.yuiatlas.plugin
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Cooldown for superchunks whose live render keeps failing (typically an unreadable `.mca` entry, which fails
@@ -15,9 +17,9 @@ import java.util.concurrent.ConcurrentHashMap
  * streak is always queued, being rendered or parked, so nothing outlives the retry that finally succeeds.
  */
 internal class LiveRetryBackoff(private val clock: () -> Long) {
-    private class Parked(val since: Long, val delay: Long) {
-        @Volatile var marked = false
-        fun due(now: Long) = now - since >= if (marked) minOf(delay, MARKED_DELAY) else delay
+    private class Parked(since: Long, delay: Long) {
+        val expedited = since + minOf(delay, MARKED_DELAY)
+        @Volatile var due = since + delay
     }
 
     private class Streak(var failures: Int, var reason: String, var warnedAt: Long)
@@ -26,24 +28,45 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
     class Decision(val delayMillis: Long, val failures: Int, val warn: Boolean)
 
     private val parked = ConcurrentHashMap<DirtySuperChunkQueue.Key, Parked>()
+    private val byWorld = ConcurrentHashMap<String, AtomicInteger>()
+    private val nextDue = AtomicLong(Long.MAX_VALUE)
     private val streaks = ConcurrentHashMap<DirtySuperChunkQueue.Key, Streak>()
     private var closed = false
 
     val size: Int get() = parked.size
-    fun sizeOf(world: String): Int = if (parked.isEmpty()) 0 else parked.keys.count { it.world == world }
+    fun sizeOf(world: String): Int = byWorld[world]?.get() ?: 0
 
     /** Notes a new dirty mark; `false` when [key] is not waiting and belongs in the dirty queue. */
     fun mark(key: DirtySuperChunkQueue.Key): Boolean {
         val entry = parked[key] ?: return false
-        entry.marked = true
+        // Region threads never take the maintenance lock. Racing marks only move the same deadline earlier.
+        if (entry.due > entry.expedited) {
+            entry.due = entry.expedited
+            nextDue.accumulateAndGet(entry.expedited, ::minOf)
+        }
         return true
     }
 
     /** Removes and returns the keys whose wait is over. Their streak continues until [succeeded]. */
+    @Synchronized
     fun takeDue(): List<DirtySuperChunkQueue.Key> {
         if (parked.isEmpty()) return emptyList()
         val now = clock()
-        return parked.entries.filter { it.value.due(now) }.map { it.key }.onEach { parked.remove(it) }
+        if (now < nextDue.get()) return emptyList()
+        // Reset BEFORE scanning: a concurrent mark is either observed here or lowers the next wake-up.
+        nextDue.set(Long.MAX_VALUE)
+        var next = Long.MAX_VALUE
+        val ready = ArrayList<DirtySuperChunkQueue.Key>()
+        parked.forEach { key, entry ->
+            val due = entry.due
+            if (due <= now) ready += key else next = minOf(next, due)
+        }
+        for (key in ready) {
+            parked.remove(key)
+            byWorld.getValue(key.world).decrementAndGet()
+        }
+        nextDue.accumulateAndGet(next, ::minOf)
+        return ready
     }
 
     /** Records a failed attempt and parks [key] unless it may retry on the next flush; `null` once closed. */
@@ -58,7 +81,11 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
         // Every step of the ladder is logged once; at its end only a new reason or an hour of silence is.
         val warn = streak == null || failures <= DELAYS.size || reason != streak.reason || now - streak.warnedAt >= DELAYS.last()
         streaks[key] = Streak(failures, reason, if (warn) now else streak.warnedAt)
-        if (delay > 0) parked[key] = Parked(now, delay)
+        if (delay > 0) {
+            val entry = Parked(now, delay)
+            if (parked.put(key, entry) == null) byWorld.computeIfAbsent(key.world) { AtomicInteger() }.incrementAndGet()
+            nextDue.accumulateAndGet(entry.due, ::minOf)
+        }
         return Decision(delay, failures, warn)
     }
 
@@ -71,6 +98,7 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
     fun close() {
         closed = true
         parked.clear()
+        byWorld.clear()
         streaks.clear()
     }
 
