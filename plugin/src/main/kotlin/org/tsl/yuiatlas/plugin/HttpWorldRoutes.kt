@@ -30,8 +30,10 @@ internal class HttpWorldRoutes(
     private val limits: HttpLimits,
     private val running: () -> Boolean,
 ) : AutoCloseable {
-    /** 列式目录、LOD0 坐标、gzip 副本与小聚合的缓存：估算堆占用 ≤ [CACHE_BUDGET] 且条目数 ≤ [CACHE_ENTRIES] */
-    private val derived = HttpCache(CACHE_BUDGET, CACHE_ENTRIES)
+    /** 目录、LOD0 坐标等派生表示至多 [CACHE_ENTRIES] 条，与独立分片 gzip 缓存合计 ≤ [CACHE_BUDGET]。 */
+    private val derived = HttpCache(CACHE_BUDGET - SHARD_GZIP_BUDGET, CACHE_ENTRIES)
+    // A world sweep can revisit thousands of tiny gzip packets. Do not charge each against a directory slot.
+    private val shardGzip = HttpCache(SHARD_GZIP_BUDGET, SHARD_GZIP_ENTRIES)
     private class OverviewVersion(val etag: String, val empty: Boolean)
     private val overviewVersions = HttpCache(1L shl 20, 2048)
 
@@ -52,7 +54,8 @@ internal class HttpWorldRoutes(
 
     /** 派生表示缓存当前条目数、估算占用与上限（字节），供测试与诊断只读 */
     val derivedCacheEntries: Int get() = derived.size
-    val derivedCacheBytes: Long get() = derived.weight
+    val shardGzipEntries: Int get() = shardGzip.size
+    val derivedCacheBytes: Long get() = derived.weight + shardGzip.weight
     val derivedCacheBudget: Long get() = CACHE_BUDGET
 
     /**
@@ -87,6 +90,7 @@ internal class HttpWorldRoutes(
 
     override fun close() {
         derived.clear()
+        shardGzip.clear()
         macroCache.clear()
         frameCache.clear()
         overviewVersions.clear()
@@ -260,16 +264,22 @@ internal class HttpWorldRoutes(
 
     /**
      * 单个快照（旧单文件世界或一个分片）的 YCR1：只读目录 LOD0 前缀，坐标按槽缓存；
-     * identity 流式编码，gzip 按槽缓存。[shard] 非空时校验坐标都在该分片内。
+     * identity 流式编码，gzip 按槽缓存。[sharded] 时使用独立小包缓存，避免扫过一批分片后重复压缩。
      */
-    private fun sendCoords(ex: HttpExchange, slot: String, tag: String, v: Validator, load: () -> HttpShards.Coords) {
+    private fun sendCoords(
+        ex: HttpExchange, slot: String, tag: String, v: Validator, sharded: Boolean = false, load: () -> HttpShards.Coords,
+    ) {
         val key = "crd\u0000$slot"
         fun coords() = derived.getOrBuild(key, tag, { c: HttpShards.Coords -> c.weight }) { coldBuild(key, load) }
         val head = v.head(200).set("Content-Type", OCTET)
         if (ex.acceptsGzip()) {
-            val body = derived.getOrBuild("cgz\u0000$slot", tag, ::bytesWeight) {
+            val cache = if (sharded) shardGzip else derived
+            // Include a conservative allowance for the slot, validator and LRU node on tiny entries.
+            val body = cache.getOrBuild("cgz\u0000$slot", tag, { bytes: ByteArray -> bytes.size + 512L }) {
                 val c = coords()
-                HttpShards.encode(gzip = true, limits.chunkSize) { HttpShards.writeYcr(it, c, limits.chunkSize) }
+                // One shard contains at most 4096 pairs; don't allocate two 64 KiB buffers for a tiny gzip.
+                val buffer = if (sharded) 1024 else limits.chunkSize
+                HttpShards.encode(gzip = true, buffer) { HttpShards.writeYcr(it, c, limits.chunkSize) }
             }
             return ex.send(head.set("Content-Encoding", "gzip"), body)
         }
@@ -411,7 +421,7 @@ internal class HttpWorldRoutes(
                     return ex.conn.output.flush()
                 }
                 try {
-                    return sendCoords(ex, slot, meta.etag, v) {
+                    return sendCoords(ex, slot, meta.etag, v, sharded = true) {
                         store.shardSnapshot(sx, sz) { s ->
                             if (s.etag == meta.etag) HttpShards.readLod0(s, shard, limits.chunkSize) else null
                         } ?: throw StaleShard()
@@ -647,6 +657,8 @@ internal class HttpWorldRoutes(
         const val CACHE_BUDGET = 48L * 1024 * 1024
         /** 派生表示缓存的条目上限 */
         const val CACHE_ENTRIES = 64
+        const val SHARD_GZIP_BUDGET = 4L * 1024 * 1024
+        const val SHARD_GZIP_ENTRIES = 4096
         /** 聚合 YCR1 / 单个分片列 z 值的堆内上限，超过则走临时文件 */
         const val AGGREGATE_MEMORY_BYTES = 1L * 1024 * 1024
         /** 分片快照与世界视图不同代时的最大重取次数，超出回 503 */

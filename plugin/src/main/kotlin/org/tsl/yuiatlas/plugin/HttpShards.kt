@@ -1,8 +1,6 @@
 package org.tsl.yuiatlas.plugin
 
 import com.google.gson.Gson
-import com.google.gson.JsonArray
-import com.google.gson.JsonObject
 import org.tsl.yuiatlas.core.vmap.SHARD_SPAN
 import org.tsl.yuiatlas.core.vmap.ShardMeta
 import org.tsl.yuiatlas.core.vmap.VMAP_ENTRY_SIZE
@@ -11,6 +9,7 @@ import org.tsl.yuiatlas.core.vmap.WorldView
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.OutputStream
+import java.io.StringWriter
 import java.nio.ByteBuffer
 import java.nio.ByteOrder.LITTLE_ENDIAN
 import java.nio.channels.FileChannel
@@ -270,21 +269,25 @@ internal object HttpShards {
      * 分片按 (x, z) 升序；ETag 字段是含双引号的原样 HTTP 强 ETag，可直接放进 If-Match。
      */
     fun manifest(view: WorldView): String {
-        val shards = JsonArray(view.shards.size)
-        for ((key, m) in view.shards.entries.sortedWith(compareBy({ it.key.first }, { it.key.second }))) {
-            shards.add(JsonObject().apply {
-                addProperty("x", key.first)
-                addProperty("z", key.second)
-                addProperty("etag", m.etag)
-                addProperty("count", m.count)
-            })
+        // Stream into one buffer instead of retaining a tree of JSON objects for the entire world.
+        // Approx. 108 chars per row with a quoted SHA-256 tag; cap speculative allocation.
+        val out = StringWriter(256 + 108 * view.shards.size.coerceAtMost(65_536))
+        GSON.newJsonWriter(out).use { json ->
+            json.beginObject()
+            json.name("shardSpan").value(SHARD_SPAN.toLong())
+            json.name("worldEtag").value(view.etag)
+            json.name("paletteEtag").value(view.paletteEtag)
+            json.name("shards").beginArray()
+            for (m in view.shards.values.sortedWith(compareBy({ it.x }, { it.z }))) {
+                json.beginObject()
+                json.name("x").value(m.x.toLong())
+                json.name("z").value(m.z.toLong())
+                json.name("etag").value(m.etag)
+                json.name("count").value(m.count.toLong())
+                json.endObject()
+            }
+            json.endArray().endObject()
         }
-        val root = JsonObject().apply {
-            addProperty("shardSpan", SHARD_SPAN)
-            addProperty("worldEtag", view.etag)
-            addProperty("paletteEtag", view.paletteEtag)
-            add("shards", shards)
-        }
-        return GSON.toJson(root)
+        return out.toString()
     }
 }

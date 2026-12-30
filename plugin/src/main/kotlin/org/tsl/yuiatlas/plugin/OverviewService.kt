@@ -74,11 +74,14 @@ class OverviewService(
 
     private val images = HttpCache(IMAGE_BUDGET, 4096)
     private val rasters = HttpCache(RASTER_BUDGET, 2048)
+    // Emptiness is extra metadata, not part of the hash: existing YOV3 files keep their keys.
+    private class GridKey(val hash: String, val empty: Boolean = false)
     /** 四个象限、父级递归与预热共享一次目录读取和指纹计算。 */
-    private class Directory(val entries: Lod2, val prints: Array<String>)
+    private class Directory(val entries: Lod2, val prints: Array<GridKey>)
     private val directories = HttpCache(8L shl 20, 512)
     private val keys = HttpCache(4L shl 20, 8192)
     internal val directoryReads = AtomicLong()
+    internal val queuedJobs: Int get() = executor.queue.size
 
     // ---- 诊断与测试
     private val active = AtomicInteger()
@@ -157,23 +160,55 @@ class OverviewService(
      */
     fun warm(world: String, store: ShardedVmapStore) {
         val dir = root?.takeIf { safe(world) }?.resolve(world)?.resolve(OverviewTiles.MAX_LEVEL.toString()) ?: return
-        if (Files.isDirectory(dir) && Files.list(dir).use { it.findAny().isPresent }) return
-        val view = store.view()
-        for (level in 1..OverviewTiles.MAX_LEVEL) {
-            val tiles = view.shards.keys.map { (sx, sz) ->
-                if (level == 1) Tile(1, sx, sz) else Tile(level, Math.floorDiv(sx, 1 shl (level - 1)), Math.floorDiv(sz, 1 shl (level - 1)))
-            }.toSortedSet(compareBy({ it.x }, { it.z }))
-            for (t in tiles) try {
-                executor.execute(object : Job(1 + level) {
+        try {
+            executor.execute(object : Job(1) {
+                override fun run() {
+                    if (closed) return
+                    try {
+                        if (Files.isDirectory(dir) && Files.list(dir).use { it.findAny().isPresent }) return
+                        scheduleWarmup(world, store)
+                    } catch (e: Exception) {
+                        warn("YuiAtlas overview warm-up $world failed: ${e.javaClass.simpleName}")
+                    }
+                }
+            })
+        } catch (_: RejectedExecutionException) { /* closing */ }
+    }
+
+    /** Plan one level at a time; at most [threads] chains per world. Yield to requests after each tile. */
+    private fun scheduleWarmup(world: String, store: ShardedVmapStore) {
+        val order = compareBy<Tile>({ it.x }, { it.z })
+        val pending = sequence {
+            var level = store.view().shards.keys.mapTo(sortedSetOf(order)) { (x, z) -> Tile(1, x, z) }
+            while (level.isNotEmpty()) {
+                yieldAll(level)
+                if (level.first().level == OverviewTiles.MAX_LEVEL) break
+                level = level.mapTo(sortedSetOf(order)) { it.parent() }
+            }
+        }.iterator()
+        fun submitNext() {
+            if (closed) return
+            val t = synchronized(pending) { if (pending.hasNext()) pending.next() else return }
+            try {
+                executor.execute(object : Job(1 + t.level) {
                     override fun run() {
                         if (closed) return
-                        try { tracked(t) { val v = store.view(); raster(world, store, v, t, key(world, store, v, t)) } } catch (_: StaleView) {
+                        try {
+                            tracked(t) {
+                                val v = store.view()
+                                raster(world, store, v, t, key(world, store, v, t))
+                            }
+                        } catch (_: StaleView) {
                         } catch (_: Closed) {
-                        } catch (e: Exception) { warn("YuiAtlas overview warm-up $world $t failed: ${e.javaClass.simpleName}") }
+                        } catch (e: Exception) {
+                            warn("YuiAtlas overview warm-up $world $t failed: ${e.javaClass.simpleName}")
+                        }
+                        submitNext()
                     }
                 })
-            } catch (_: RejectedExecutionException) { return }
+            } catch (_: RejectedExecutionException) { /* closing */ }
         }
+        repeat(threads) { submitNext() }
     }
 
     private inline fun <T> tracked(tile: Tile, body: () -> T): T {
@@ -191,11 +226,11 @@ class OverviewService(
 
     private fun render(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, slot: String, etag: String, colors: Colors): Result {
         val gridKey = key(world, store, view, tile)
-        val imageKey = "${OverviewTiles.IMAGE_VERSION}:$gridKey:${colors.hash}"
+        val imageKey = "${OverviewTiles.IMAGE_VERSION}:${gridKey.hash}:${colors.hash}"
         val image = readImage(world, tile, imageKey) ?: run {
-            val packed = raster(world, store, view, tile, gridKey)
-            val argb = if (packed == null) IntArray(OverviewGrid.PX * OverviewGrid.PX)
-            else OverviewImage.render(OverviewGrid.unpack(packed), tile.level, colors.table, view.palette.blockStates, view.palette.biomes)
+            val grid = decoded(world, store, view, tile, gridKey)
+            val argb = if (grid == null) IntArray(OverviewGrid.PX * OverviewGrid.PX)
+            else OverviewImage.render(grid, tile.level, colors.table, view.palette.blockStates, view.palette.biomes)
             OverviewTiles.encode(argb).also { writeImage(world, tile, imageKey, it) }
         }
         images.put(slot, etag, image, image.bytes.size + 64L)
@@ -203,7 +238,7 @@ class OverviewService(
     }
 
     /** 栅格键；无所含分片为 [NONE] */
-    private fun key(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile): String {
+    private fun key(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile): GridKey {
         val members = OverviewTiles.members(view, tile)
         if (members.isEmpty()) return NONE
         val slot = slot(world, tile)
@@ -216,7 +251,7 @@ class OverviewService(
                 directory(world, store, m).prints[q]
             } else {
                 val kids = tile.children().map { key(world, store, view, it) }
-                if (kids.all { it == NONE }) NONE else sha("L${tile.level}:" + kids.joinToString(","))
+                GridKey(sha("L${tile.level}:" + kids.joinToString(",") { it.hash }), kids.all { it.empty })
             }
         }
     }
@@ -231,40 +266,64 @@ class OverviewService(
                 val palette = "p:${s.header.paletteRawSize}:${s.header.paletteCrc32}".toByteArray(Charsets.US_ASCII)
                 val digests = Array(4) { MessageDigest.getInstance("SHA-256").apply { update(palette) } }
                 val e = lod2Entries(s.header.indexOffset, s.header.indexCount, s::read)
+                val present = BooleanArray(4)
                 val b = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until e.count) {
                     val q = quadrant(e.x(i), e.z(i))
                     b.clear().putInt(e.x(i)).putInt(e.z(i)).putInt(e.csize(i)).putInt(e.usize(i)).putInt(e.crc(i))
+                    present[q] = true
                     digests[q].update(b.array())
                 }
-                Directory(e, Array(4) { HexFormat.of().formatHex(digests[it].digest()) })
+                Directory(e, Array(4) { GridKey(HexFormat.of().formatHex(digests[it].digest()), !present[it]) })
             } ?: throw StaleView()
         }
     }
 
     /** 栅格（zstd）；无数据为 null。内存 → 磁盘 → 构建（子瓦片递归，同一线程） */
-    private fun raster(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, key: String): OverviewGrid.Packed? {
-        if (key == NONE) return null
+    private fun raster(
+        world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, key: GridKey,
+        onBuilt: ((OverviewGrid) -> Unit)? = null,
+    ): OverviewGrid.Packed? {
+        if (key.empty) return null
         val slot = slot(world, tile)
-        return rasters.getOrBuild(slot, key, { p: OverviewGrid.Packed -> p.bytes.size + 64L }) {
-            readRaster(world, tile, key) ?: buildRaster(world, store, view, tile).also { writeRaster(world, tile, key, it) }
+        return rasters.getOrBuild(slot, key.hash, { p: OverviewGrid.Packed -> p.bytes.size + 64L }) {
+            readRaster(world, tile, key.hash) ?: run {
+                val grid = buildRaster(world, store, view, tile)
+                val packed = grid.pack()
+                writeRaster(world, tile, key.hash, packed)
+                onBuilt?.invoke(grid)
+                packed
+            }
         }
     }
 
-    private fun buildRaster(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile): OverviewGrid.Packed {
+    /** Only the single-flight owner can borrow its fresh grid. Never retain decoded grids in the cache. */
+    private fun decoded(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile, key: GridKey): OverviewGrid? {
+        var fresh: OverviewGrid? = null
+        val packed = raster(world, store, view, tile, key) { fresh = it } ?: return null
+        return fresh ?: OverviewGrid.unpack(packed)
+    }
+
+    private fun buildRaster(world: String, store: ShardedVmapStore, view: WorldView, tile: Tile): OverviewGrid {
         if (closed) throw Closed()
         rasterBuildCount.incrementAndGet()
         onRasterBuild?.invoke(tile.toString())
         if (tile.level > 0) {
-            // Keep siblings packed during recursion, then decode just one 3.5 MiB child at a time.
-            val kids = tile.children().map { c -> raster(world, store, view, c, key(world, store, view, c)) }
+            // Finish recursion before allocating a parent. At the bottom consume each fresh leaf
+            // directly, keeping at most a parent and one 3.5 MiB child decoded per worker.
+            val children = tile.children()
+            val packed = if (tile.level == 1) null else children.map { c ->
+                raster(world, store, view, c, key(world, store, view, c))
+            }
             val parent = OverviewGrid()
             val half = OverviewGrid.PX / 2
-            for ((i, kid) in kids.withIndex()) if (kid != null) {
+            for ((i, c) in children.withIndex()) {
                 if (closed) throw Closed()
-                parent.downsampleFrom(OverviewGrid.unpack(kid), (i and 1) * half, (i shr 1) * half)
+                val grid = if (packed == null) decoded(world, store, view, c, key(world, store, view, c))
+                    else packed[i]?.let { OverviewGrid.unpack(it) }
+                if (grid != null) parent.downsampleFrom(grid, (i and 1) * half, (i shr 1) * half)
             }
-            return parent.pack()
+            return parent
         }
         val m = OverviewTiles.members(view, tile).single()
         val air = view.palette.blockStates.indexOf("minecraft:air")
@@ -281,7 +340,7 @@ class OverviewService(
             }
             OverviewGrid.fromLod2(frames.asIterable(), air)
         } ?: throw StaleView()
-        return grid.pack()
+        return grid
     }
 
     private fun quadrant(scX: Int, scZ: Int): Int =
@@ -406,7 +465,7 @@ class OverviewService(
         const val IMAGE_BUDGET = 48L * 1024 * 1024
         const val RASTER_BUDGET = 64L * 1024 * 1024
         const val CLOSE_WAIT_MILLIS = 2_000L
-        private const val NONE = "-"
+        private val NONE = GridKey("-", empty = true)
         private const val FILE_MAGIC = 0x33564f59 // "YOV3"
 
         private val SAFE = Regex("[A-Za-z0-9_.-]{1,64}")

@@ -19,6 +19,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -184,7 +185,7 @@ class OverviewRouteTest {
 
     @Test fun `concurrent quadrant and parent requests share one directory per shard version`() {
         val st = store()
-        st.put(sc(0, 0, 64))
+        st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64), sc(0, 40, 64), sc(40, 40, 64)), 1)
         val (server, probe, service) = serve(st, OverviewService(null, threads = 2))
         server.worlds.overviewWaitMillis = 15_000
         val paths = listOf(path(0, 0, 0), path(0, 1, 0), path(1, 0, 0), path(0, 0, 0))
@@ -202,6 +203,70 @@ class OverviewRouteTest {
         assertEquals(200, probe.exchange("GET", paths.first()).statusCode())
         assertEquals(2L, service.directoryReads.get())
         assertEquals(6L, service.rasterBuildCount.get())
+    }
+
+    @Test fun `empty quadrants skip grid IO but still serve transparent PNGs until populated`() {
+        val st = store().also { it.put(sc(-1, -1, 64)) }
+        val (_, p, service) = serve(st)
+        val parent = path(1, -1, -1)
+        val empty = path(0, -2, -2)
+        val original = p.exchange("GET", parent)
+        assertEquals(200, original.statusCode())
+        assertEquals(2L, service.rasterBuildCount.get())
+        val transparent = p.exchange("GET", empty)
+        assertEquals(200, transparent.statusCode())
+        assertEquals("image/png", transparent.header("Content-Type"))
+        assertContentEquals(OverviewTiles.encode(IntArray(512 * 512)).bytes, transparent.body())
+        assertEquals(2L, service.rasterBuildCount.get())
+        assertTrue(Files.notExists(temp.resolve("overview/world/0/-2.-2.grid")))
+        val tag = transparent.header("ETag")
+        assertEquals(304, p.exchange("GET", empty, mapOf("If-None-Match" to tag)).statusCode())
+
+        st.put(sc(-64, -64, 80))
+        assertEquals(412, p.exchange("GET", empty, mapOf("If-Match" to tag)).statusCode())
+        val fresh = p.exchange("GET", parent, mapOf("If-None-Match" to original.header("ETag")))
+        assertEquals(200, fresh.statusCode())
+        assertEquals(140, ImageIO.read(fresh.body().inputStream()).getRGB(0, 0) ushr 24)
+        assertEquals(4L, service.rasterBuildCount.get(), "only the formerly empty tile and its parent changed")
+    }
+
+    @Test fun `bounded background warm-up yields to a requested tile and visits each ancestor once`() {
+        val st = store()
+        st.putAll(List(4) { sc(64 * it, 0, 64) }, 1)
+        val view = st.view()
+        val tile = OverviewTiles.Tile(0, 6, 0)
+        val etag = OverviewTiles.etag("res1", tile, OverviewTiles.members(view, tile))
+        val seen = java.util.concurrent.CopyOnWriteArrayList<OverviewTiles.Tile>()
+        val threads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val first = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val last = CountDownLatch(1)
+        OverviewService(temp.resolve("warm"), threads = 1).use { service ->
+            service.beforeJob = { thread, t ->
+                threads.add(thread)
+                seen += t
+                if (seen.size == 1) {
+                    first.countDown()
+                    resume.await(10, TimeUnit.SECONDS)
+                }
+                if (t.level == OverviewTiles.MAX_LEVEL) last.countDown()
+            }
+            try {
+                service.warm("w", st)
+                assertTrue(first.await(10, TimeUnit.SECONDS))
+                assertEquals(0, service.queuedJobs)
+                val result = service.image("w", st, view, tile, etag, OverviewService.Colors("res1", colors), 0)
+                assertEquals(OverviewService.Result.Busy, result)
+                assertEquals(1, service.queuedJobs)
+            } finally {
+                resume.countDown()
+            }
+            assertTrue(last.await(15, TimeUnit.SECONDS))
+            assertEquals(tile, seen[1])
+            assertEquals(listOf(1, 0, 1, 1, 1, 2, 2, 3, 4, 5, 6, 7), seen.map { it.level })
+            assertEquals(seen.size, seen.distinct().size)
+            assertTrue(threads.all { it.startsWith("YuiAtlas-overview-") })
+        }
     }
 
     @Test fun `a reload reuses the disk cache without rebuilding rasters`() {
@@ -277,7 +342,7 @@ class OverviewRouteTest {
 
     @Test fun `corrupt cache files are rebuilt instead of served`() {
         val st = store()
-        st.putAll(listOf(sc(0, 0, 64)), 1)
+        st.putAll(listOf(sc(0, 0, 64), sc(40, 0, 64), sc(0, 40, 64), sc(40, 40, 64)), 1)
         val (s1, p1, svc1) = serve(st)
         val good = p1.exchange("GET", path(1, 0, 0)).body()
         s1.close(); svc1.close()

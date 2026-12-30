@@ -10,6 +10,8 @@ import org.tsl.yuiatlas.plugin.TestRegions.chunkNbt
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.AfterTest
@@ -159,6 +161,37 @@ class MapPipelineBackoffTest {
         assertTrue(attempted())
         assertEquals(0, p.queueSize)
         assertTrue(!attempted())
+    }
+
+    @Test fun `expedited marks wake an idle queue and progress counts only parked keys per world`() {
+        val b = LiveRetryBackoff(now::get)
+        val keys = List(128) { DirtySuperChunkQueue.Key(if (it % 2 == 0) "a" else "b", it, 0) }
+        for (step in 0..3) {
+            for (key in keys) b.failed(key, "x")
+            if (step in 1..2) {
+                now.addAndGet(LiveRetryBackoff.DELAYS[step])
+                assertEquals(keys.toSet(), b.takeDue().toSet())
+            }
+        }
+        assertEquals(64, b.sizeOf("a"))
+        assertEquals(64, b.sizeOf("b"))
+        now.addAndGet(5 * minute - 1)
+        assertTrue(b.takeDue().isEmpty())
+        val busy = keys.filter { it.world == "a" }
+        Executors.newFixedThreadPool(4).use { pool ->
+            val jobs = List(4) { pool.submit { repeat(4) { for (key in busy) check(b.mark(key)) } } }
+            jobs.forEach { it.get(5, TimeUnit.SECONDS) }
+        }
+        assertTrue(b.takeDue().isEmpty())
+        now.incrementAndGet()
+        assertEquals(busy.toSet(), b.takeDue().toSet())
+        assertEquals(0, b.sizeOf("a"))
+        assertEquals(64, b.sizeOf("b"))
+        assertEquals(64, b.size)
+        now.addAndGet(10 * minute)
+        assertEquals(64, b.takeDue().size)
+        assertEquals(0, b.sizeOf("b"))
+        assertTrue(b.takeDue().isEmpty())
     }
 
     @Test fun `a flush that outlives close cannot bring cooldown state back`() {

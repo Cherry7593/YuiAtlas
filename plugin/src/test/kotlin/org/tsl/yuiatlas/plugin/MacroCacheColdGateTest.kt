@@ -95,6 +95,29 @@ class MacroCacheColdGateTest {
 
     // ------------------------------------------------------------ 小包缓存
 
+    @Test fun `in-place macro packing coalesces only adjacent records including overlapping moves`() {
+        val source = ByteArray(2048) { (it * 31).toByte() }
+        val q = MacroTiles.Query(2, 0, 0, 16)
+        val slices = listOf(300 to 1, 301 to 500, 801 to 2, 810 to 11, 128 to 37, 165 to 3)
+        val records = slices.mapIndexed { i, (offset, size) ->
+            val crc = CRC32().apply { update(source, offset, size) }.value.toInt()
+            MacroTiles.Record(0, i, offset.toLong(), size, size * 2, crc)
+        }
+        val reads = mutableListOf<Pair<Int, Int>>()
+        val actual = MacroTiles.encode(q, records) { at, dst, start, n ->
+            reads += at.toInt() to n
+            source.copyInto(dst, start, at.toInt(), at.toInt() + n)
+        }
+        assertEquals(listOf(300 to 503, 810 to 11, 128 to 40), reads)
+        val expected = ByteBuffer.allocate(actual.size).order(ByteOrder.LITTLE_ENDIAN)
+        expected.put(MacroTiles.header(q, records.size))
+        for (r in records) {
+            MacroTiles.recordHeader(r, expected)
+            expected.put(source, r.offset.toInt(), r.compressedSize)
+        }
+        assertContentEquals(expected.array(), actual)
+    }
+
     @Test fun `cached small packets are byte-identical to the streamed encoding`() {
         val (server, p) = serve(filledStore())
         val builds = AtomicInteger()
