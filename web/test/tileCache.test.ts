@@ -50,6 +50,13 @@ class MemStorage {
 const storage = (s: MemStorage) => s as unknown as CacheStorage;
 
 describe('immutableKey', () => {
+  it('does not confuse a final version with an earlier v= or a value suffix', () => {
+    expect(immutableKey('/w/coords?sx=2&v=g1&v=g2', ETAG)).toBeNull();
+    expect(immutableKey('/w/frame?key=v=g2', ETAG)).toBeNull();
+    expect(immutableKey('/w/frame?if-match=v&x=-1&v=g2', ETAG)).toBe('/w/frame?x=-1&v=g2');
+    expect(immutableKey('/w/frame?v=g2&x=-1', ETAG)).toBe('/w/frame?v=g2&x=-1');
+  });
+
   it('admits only the immutable routes pinned by v= to the given ETag', () => {
     for (const r of ['macro', 'frame', 'coords', 'palette']) expect(immutableKey(url(r), ETAG)).toBe(url(r));
     expect(immutableKey('/w/palette?v=g2', ETAG)).toBe('/w/palette?v=g2');

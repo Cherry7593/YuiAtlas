@@ -48,6 +48,9 @@ import { LAVA_RGB, tintColor } from './surface';
 const faces = new Faces();
 const random = new LegacyRandom();
 const chosen: number[] = [];
+// Like the face scratch, local to one synchronous worker. Zero means absent; store voxel index + 1.
+let dense = new Uint16Array(0);
+const MAX_GRID_CELLS = 128 * AREA; // at most 1 MiB per worker, allocated on demand
 
 interface Lod0Options {
   /** Sky light assumed for open cells (15 overworld/end, 0 nether). */
@@ -68,10 +71,8 @@ export function meshLod0(
   const qi = Q.i;
   const qf = Q.f;
 
-  // Index only recorded voxels. Use arithmetic, not 32-bit shifts, for signed world Y.
   const total = sections.reduce((sum, section) => sum + section.positions.length, 0);
   if (total === 0) return emptyMesh(scX, scZ, 0);
-  const grid = new Map<number, number>();
   const vx = new Uint8Array(total);
   const vy = new Int32Array(total);
   const vz = new Uint8Array(total);
@@ -80,9 +81,8 @@ export function meshLod0(
   const vBiome = new Uint32Array(total);
   const colTop = new Int32Array(AREA).fill(-2147483648);
   const colHasWater = new Uint8Array(AREA);
-  let anyPureWater = false;
+  let anyPureWater = false, hasBlockLight = false;
   const column = (x: number, z: number): number => z * WIDTH + x;
-  const key = (x: number, y: number, z: number): number => y * AREA + column(x, z);
   let n = 0, yLo = Infinity, yHi = -Infinity;
   for (const s of sections) {
     const ox = s.localCx * 16;
@@ -104,8 +104,9 @@ export function meshLod0(
       vz[n] = z;
       vBlock[n] = stateId;
       vLight[n] = s.lights[i]!;
+      if ((vLight[n]! & 15) > 1) hasBlockLight = true;
       vBiome[n] = s.biomes[((ly >> 2) * 4 + (lz >> 2)) * 4 + (lx >> 2)]!;
-      grid.set(key(x, y, z), n++);
+      n++;
       const c = column(x, z);
       if (y > colTop[c]!) colTop[c] = y;
       const blk = blocks[stateId];
@@ -114,6 +115,19 @@ export function meshLod0(
         anyPureWater = true;
       }
     }
+  }
+  // Neighbour and corner lighting probe this grid many times per face. Use direct addressing
+  // for ordinary relief; sparse towers and exotic signed heights never allocate across a gap.
+  const cells = (yHi - yLo + 1) * AREA;
+  const sparse = n > 0xffff || cells > Math.min(MAX_GRID_CELLS, n * 128) ? new Map<number, number>() : null;
+  if (!sparse) {
+    if (dense.length < cells) dense = new Uint16Array(2 ** Math.ceil(Math.log2(cells)));
+    else dense.fill(0, 0, cells);
+  }
+  for (let i = 0; i < n; i++) {
+    const key = (vy[i]! - yLo) * AREA + column(vx[i]!, vz[i]!);
+    if (sparse) sparse.set(key, i);
+    else dense[key] = i + 1;
   }
   const inside = (x: number, z: number): boolean => x >= 0 && x < WIDTH && z >= 0 && z < WIDTH;
   // For columns containing a pure water block, sort recorded voxels by Y so unrecorded interior
@@ -147,8 +161,13 @@ export function meshLod0(
     const above = blocks[vBlock[list[lo]!]!]!;
     return above.track === Track.FLUID && above.fluid === Fluid.WATER;
   };
-  const voxelAt = (x: number, y: number, z: number): number | undefined =>
-    inside(x, z) ? grid.get(key(x, y, z)) : undefined;
+  const voxelAt = (x: number, y: number, z: number): number | undefined => {
+    if (y < yLo || y > yHi || !inside(x, z)) return undefined;
+    const key = (y - yLo) * AREA + column(x, z);
+    if (sparse) return sparse.get(key);
+    const entry = dense[key]!;
+    return entry ? entry - 1 : undefined;
+  };
   const blockAt = (x: number, y: number, z: number): CompiledBlock | undefined => {
     const v = voxelAt(x, y, z);
     return v === undefined ? undefined : blocks[vBlock[v]!];
@@ -169,6 +188,8 @@ export function meshLod0(
     const cx = Math.max(0, Math.min(WIDTH - 1, x));
     const cz = Math.max(0, Math.min(WIDTH - 1, z));
     const sky = y > colTop[column(cx, cz)]! ? opts.skyDefault : 0;
+    // Missing cells receive at most a neighbour's block light minus one.
+    if (!hasBlockLight) return sky << 4;
     let block = 0;
     for (const [dx, dy, dz] of DIR_VEC) {
       const neighbour = voxelAt(x + dx, y + dy, z + dz);

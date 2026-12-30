@@ -84,9 +84,17 @@ export function immutableKey(url: string, etag: string | null | undefined): stri
   if (q < 0 || url.includes('#')) return null;
   const path = url.slice(0, q);
   if (!IMMUTABLE_ROUTE.test(path)) return null;
+  // versioned() appends v last. Accept only an exact, unique match; keep the general
+  // normalizer for precondition markers and hosts with a different parameter order.
+  const expected = `v=${encodeURIComponent(etag.replace(/"/g, ''))}`;
+  const first = url.startsWith('v=', q + 1) ? q : url.indexOf('&v=', q);
+  if (first < 0) return null;
+  if (first + 1 + expected.length === url.length && !url.includes('if-match=v', q)) {
+    return url.endsWith(expected) ? url : null;
+  }
   const params = url.slice(q + 1).split('&').filter(p => p !== 'if-match=v');
   const v = params.filter(p => p.startsWith('v='));
-  if (v.length !== 1 || v[0] !== `v=${encodeURIComponent(etag.replace(/"/g, ''))}`) return null;
+  if (v.length !== 1 || v[0] !== expected) return null;
   return `${path}?${params.join('&')}`;
 }
 

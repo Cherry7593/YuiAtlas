@@ -1,4 +1,4 @@
-import { LAYER_OFFSET, QUAD_BYTES, VERTEX_BYTES, type LayerMesh, type MeshResult } from '../../mesh/vertex';
+import { LAYER_OFFSET, QUAD_BYTES, translucentIndexBytes, VERTEX_BYTES, type LayerMesh, type MeshResult } from '../../mesh/vertex';
 import type { Vec3 } from '../math';
 import type { Materials } from './materials';
 
@@ -8,6 +8,7 @@ export interface LayerBuffer {
   vao: WebGLVertexArrayObject;
   vertices: WebGLBuffer;
   indices: WebGLBuffer | null;
+  indexBytes: number;
   quads: number;
   /** One run per texture page in use (never one per alternating quad). */
   runs: Run[];
@@ -42,7 +43,7 @@ export interface ChunkBuffer {
 
 let nextChunkId = 1;
 
-function indices(dst: Uint32Array, at: number, q: number): void {
+function indices(dst: Uint16Array | Uint32Array, at: number, q: number): void {
   const v = q * 4;
   dst[at] = v; dst[at + 1] = v + 1; dst[at + 2] = v + 2;
   dst[at + 3] = v; dst[at + 4] = v + 2; dst[at + 5] = v + 3;
@@ -97,7 +98,8 @@ export class Geometry {
     if (mesh.vertices.byteLength !== n * QUAD_BYTES) throw new Error('无效的四边形顶点缓冲');
     const gl = this.gl;
     const layerIds = new Uint16Array(mesh.vertices);
-    const pages = new Uint16Array(n);
+    // Defer both page bookkeeping and the per-quad array until a second page actually appears.
+    let pages: Uint16Array | undefined, firstPage = -1;
     const counts = new Map<number, number>();
     let remap = false;
     for (let i = 0; i < n; i++) {
@@ -105,10 +107,18 @@ export class Geometry {
       if (global >= m.pageOf.length) throw new Error('网格与材质版本不匹配');
       const page = m.pageOf[global]!;
       if (m.animated[global]) chunk.animated = true;
-      pages[i] = page;
       if (m.sliceOf[global] !== global) remap = true;
+      if (!i) firstPage = page;
+      if (!pages) {
+        if (page === firstPage) continue;
+        pages = new Uint16Array(n);
+        pages.fill(firstPage, 0, i);
+        counts.set(firstPage, i);
+      }
+      pages[i] = page;
       counts.set(page, (counts.get(page) ?? 0) + 1);
     }
+    if (!pages) counts.set(firstPage, n);
     const runs: Run[] = [];
     const cursors = new Map<number, number>();
     let at = 0;
@@ -125,9 +135,9 @@ export class Geometry {
     const local = new Uint16Array(data.buffer);
     const W = QUAD_BYTES / 4;
     for (let i = 0; (!direct || remap) && i < n; i++) {
-      const dst = direct ? i : cursors.get(pages[i]!)!;
+      const dst = direct ? i : cursors.get(pages![i]!)!;
       if (!direct) {
-        cursors.set(pages[i]!, dst + 1);
+        cursors.set(pages![i]!, dst + 1);
         for (let w = 0; w < W; w++) dst32[dst * W + w] = src32[i * W + w]!;
       }
       const slice = m.sliceOf[layerIds[(i * QUAD_BYTES + LAYER_OFFSET) / 2]!]!;
@@ -144,11 +154,12 @@ export class Geometry {
       gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynamic ?? this.shared);
-      if (dynamic) gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, n * 24, gl.DYNAMIC_DRAW);
+      const indexBytes = dynamic ? translucentIndexBytes(n) : 24;
+      if (dynamic) gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, n * indexBytes, gl.DYNAMIC_DRAW);
       bindVertexLayout(gl);
       gl.bindVertexArray(null);
-      const layer: LayerBuffer = { vao, vertices, indices: dynamic, quads: n, runs };
-      if (dynamic) layer.sort = makeSorter(gl, vao, data, pages, runs, this.sortScratch);
+      const layer: LayerBuffer = { vao, vertices, indices: dynamic, indexBytes, quads: n, runs };
+      if (dynamic) layer.sort = makeSorter(gl, vao, data, n, pages, runs, this.sortScratch);
       return layer;
     } catch (err) {
       // upload() owns completed layers only. Never delete the shared index buffer here.
@@ -224,7 +235,8 @@ export class SortScratch {
   depths = new Float32Array(0);
   bucketOf = new Uint16Array(0);
   order = new Uint32Array(0);
-  elements = new Uint32Array(0);
+  elements: Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer> = new Uint16Array(0);
+  private short = new Uint16Array(0);
   readonly counts = new Uint32Array(SORT_BUCKETS);
   cursor = new Uint32Array(0);
 
@@ -243,17 +255,28 @@ export class SortScratch {
       const cap = 2 ** Math.ceil(Math.log2(Math.max(256, quads)));
       this.depths = new Float32Array(cap);
       this.bucketOf = new Uint16Array(cap);
-      this.elements = new Uint32Array(cap * 6);
+    }
+    // Both widths share one backing store. A 16383-quad layer can already have capacity
+    // 16384, so widening must not depend on the other arrays growing.
+    const small = translucentIndexBytes(quads) === 12;
+    const size = this.capacity * 6;
+    if (this.elements.length < size || (!small && this.elements.BYTES_PER_ELEMENT === 2)) {
+      this.elements = small ? new Uint16Array(size) : new Uint32Array(size);
+      this.short = new Uint16Array(this.elements.buffer);
     }
     if (multiPage && this.order.length < this.depths.length) this.order = new Uint32Array(this.depths.length);
     if (pages > this.cursor.length) this.cursor = new Uint32Array(pages);
+  }
+
+  indices(quads: number): Uint16Array | Uint32Array {
+    return translucentIndexBytes(quads) === 12 ? this.short : this.elements;
   }
 
   release(): void {
     this.depths = new Float32Array(0);
     this.bucketOf = new Uint16Array(0);
     this.order = new Uint32Array(0);
-    this.elements = new Uint32Array(0);
+    this.elements = this.short = new Uint16Array(0);
     this.cursor = new Uint32Array(0);
   }
 }
@@ -267,16 +290,13 @@ export class SortScratch {
  * The layer itself only keeps its read-only quad centres (12 bytes per quad), plus one page id per quad when it
  * really spans several texture pages; every working array is borrowed from `scratch` for the duration of a sort.
  */
-function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages: Uint16Array, runs: Run[],
+function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, n: number, pageOf: Uint16Array | undefined, runs: Run[],
   scratch: SortScratch): (forward: Vec3, budget?: { left: number }) => void {
-  const n = pages.length;
   const centers = quadCenters(data, n);
   runs.sort((a, b) => a.page - b.page);
   const pageCount = runs[runs.length - 1]!.page + 1;
   let first = 0;
   for (const run of runs) { run.first = first; first += run.count; }
-  // A single-page layer (the normal case: water, ice and glass share one array page) needs no per-quad page id.
-  const pageOf = runs.length > 1 ? pages : null;
   let hasSorted = false;
   let lastFx = 0, lastFy = 0, lastFz = 0;
   return (f, budget) => {
@@ -288,8 +308,9 @@ function makeSorter(gl: GL, vao: WebGLVertexArrayObject, data: Uint8Array, pages
         budget.left--;
       }
     }
-    scratch.reserve(n, pageOf !== null, pageOf ? pageCount : 0);
-    const { depths, bucketOf, counts, elements } = scratch;
+    scratch.reserve(n, !!pageOf, pageOf ? pageCount : 0);
+    const { depths, bucketOf, counts } = scratch;
+    const elements = scratch.indices(n);
     let minD = Infinity, maxD = -Infinity;
     for (let i = 0; i < n; i++) {
       const d = centers[i * 3]! * f[0] + centers[i * 3 + 1]! * f[1] + centers[i * 3 + 2]! * f[2];

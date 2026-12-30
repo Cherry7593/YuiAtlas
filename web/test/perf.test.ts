@@ -4,6 +4,8 @@
  * tables and the allocation-free per-frame helpers.
  */
 import { serialize } from 'node:v8';
+import { packResources, unpackResources } from '../src/worker/resourceMessage';
+import { CoordIndex, MacroIndex } from '../src/stream/streamIndex';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { meshLodGrid, meshMacroLodN, MERGE_BLOCKS } from '../src/mesh/lodn';
 import { mapPalette, meshResources } from '../src/mesh/palette';
@@ -56,14 +58,15 @@ describe('shared translucent sort workspace', () => {
     m.translucent = { vertices: w.take(), quads: w.quads };
     return m;
   }
+  type IndexArray = Uint16Array | Uint32Array;
   /** A fake context that keeps a private copy of every index upload (the workspace itself is reused). */
   function recording() {
     const fake = fakeGl();
-    const uploads: Uint32Array[] = [];
+    const uploads: IndexArray[] = [];
     const gl = new Proxy(fake.gl, {
       get(target, prop) {
         if (prop === 'bufferSubData') {
-          return (_t: number, _at: number, data: Uint32Array, srcOffset = 0, length = data.length - srcOffset) => {
+          return (_t: number, _at: number, data: IndexArray, srcOffset = 0, length = data.length - srcOffset) => {
             uploads.push(data.slice(srcOffset, srcOffset + length));
           };
         }
@@ -73,7 +76,7 @@ describe('shared translucent sort workspace', () => {
     return { gl, uploads };
   }
   /** Quad ids of an index upload, in draw order. */
-  const drawOrder = (idx: Uint32Array) => {
+  const drawOrder = (idx: IndexArray) => {
     expect(idx.length % 6).toBe(0);
     const order: number[] = [];
     for (let i = 0; i < idx.length; i += 6) {
@@ -98,7 +101,7 @@ describe('shared translucent sort workspace', () => {
     const centers = meshes.map((x, i) => quadCenters(new Uint8Array(x.translucent.vertices.slice(0)), specs[i]!.n));
     const chunks = meshes.map(x => geo.upload(x, m));
     // Interleave: every view sorts every chunk before the next view, all through ONE workspace.
-    const got: Uint32Array[][] = specs.map(() => []);
+    const got: IndexArray[][] = specs.map(() => []);
     for (const f of views) {
       chunks.forEach((c, i) => {
         const before = uploads.length;
@@ -173,8 +176,8 @@ describe('shared translucent sort workspace', () => {
     const first = [geo.upload(translucent([water], N, 1), m)];
     sortAll(first);
     const one = geo.sortScratch.bytes;
-    // depths (4) + buckets (2) + index data (24) per quad of capacity, plus the 512 bucket counters and page cursors.
-    expect(one).toBe(cap * (4 + 2 + 24) + 512 * 4 + geo.sortScratch.cursor.byteLength);
+    // depths (4) + buckets (2) + index data (12) per quad of capacity, plus the 512 bucket counters and page cursors.
+    expect(one).toBe(cap * (4 + 2 + 12) + 512 * 4 + geo.sortScratch.cursor.byteLength);
     expect(geo.sortScratch.order.length).toBe(0); // single-page layers never need the placement array
     const many = Array.from({ length: 64 }, (_, i) => geo.upload(translucent([water], 200 + (i * 41) % (N - 200), i + 2), m));
     sortAll(many);
@@ -187,6 +190,26 @@ describe('shared translucent sort workspace', () => {
     geo.dispose();
     expect(geo.sortScratch.capacity).toBe(0);
     expect(geo.sortScratch.bytes).toBe(512 * 4);
+  });
+
+  it('widens at primitive restart without a capacity change and reuses storage for subsequent small sorts', () => {
+    const { gl, uploads } = recording();
+    const m = allocateMaterials(gl, pack()), geo = new Geometry(gl);
+    const layers = [m.resources.layerIds.indexOf(WATER), m.resources.layerIds.indexOf(BIG)];
+    for (const n of [16383, 16384, 16385, 127]) {
+      const mesh = translucent(layers, n, 1);
+      const layer = geo.upload(mesh, m).layers[2]!;
+      layer.sort!([0, 0, 1]);
+      const idx = uploads.at(-1)!;
+      const bytes = n < 16384 ? 12 : 24;
+      expect(idx.byteLength).toBe(n * bytes);
+      expect(layer.indexBytes).toBe(bytes);
+      expect(meshBytes(mesh)).toBe(mesh.translucent.vertices.byteLength + idx.byteLength);
+      let max = 0;
+      for (const v of idx) max = Math.max(max, v);
+      expect(max).toBe(n * 4 - 1);
+    }
+    expect(geo.sortScratch.indices(127).buffer).toBe(geo.sortScratch.indices(16385).buffer);
   });
 
   it('grows the workspace on demand and adds the placement array only for multi-page layers', () => {
@@ -651,8 +674,28 @@ describe('low-memory device budgets', () => {
     expect(meshBytes(m)).toBe(960);
     m.translucent = { vertices: new ArrayBuffer(400), quads: 5 };
     expect(TRANSLUCENT_INDEX_BYTES).toBe(24);
-    expect(meshBytes(m)).toBe(960 + 400 + 5 * 24);
+    expect(meshBytes(m)).toBe(960 + 400 + 5 * 12);
   });
+});
+
+it('preserves bucket iteration, macro children and membership across negative shard boundaries and replacements', () => {
+  const coords = new CoordIndex([[0, 0], [0, 0]]), macros = new MacroIndex();
+  const scan = () => {
+    const out: number[][] = [];
+    coords.forEach(-64, 0, -64, 0, (x, z) => out.push([x, z]));
+    return out;
+  };
+  const points = [[-64, -64], [-64, -1], [-63, -63], [-49, -49], [-1, -1]];
+  const shard = Int32Array.from(points.flat());
+  coords.replaceShard(-1, -1, shard); macros.replaceShard(-1, -1, shard);
+  expect(scan()).toEqual([[0, 0], points[0], points[2], points[3], points[1], points[4]]);
+  expect(macros.get('16:-4:-4')?.map(t => t.key)).toEqual(['8:-8:-8', '8:-7:-7']);
+  for (const [x, z] of points) expect(coords.has(`${x}:${z}`)).toBe(true);
+  coords.replaceShard(-1, -1, shard.slice(-2)); macros.replaceShard(-1, -1, shard.slice(-2));
+  expect(scan()).toEqual([[0, 0], [-1, -1]]);
+  expect(coords.has('-64:-1')).toBe(false);
+  expect(macros.has('8:-8:-8')).toBe(false);
+  expect(macros.has('8:-1:-1')).toBe(true);
 });
 
 // ------------------------------------------------------------------ far-field merge
@@ -932,13 +975,29 @@ describe('shared block tables for mesh workers', () => {
     expect(cloned.blocks[0]!.alts).not.toBe(compiled.blocks[0]!.alts);
   });
 
+  it('round-trips worker columns including aliases, fluid levels, multipart sharing and ordering', () => {
+    const json = pack();
+    json.blocks.alias = { state: 'minecraft:water[level=5]', t: 'fluid', fl: 'water' };
+    json.blocks.glass = { state: 'minecraft:glass', t: 'cube', o: 1 };
+    const res = compileResources(json);
+    const packed = packResources(res);
+    expect(serialize(packed).byteLength).toBeLessThan(serialize(res).byteLength * 0.75);
+    const copy = unpackResources(structuredClone(packed));
+    expect(copy.blocks).toEqual(res.blocks);
+    expect(copy.blocks[0]!.alts).toBe(copy.blocks[1]!.alts);
+    expect(copy.blocks[0]!.alts).not.toBe(res.blocks[0]!.alts);
+    const pal = mapPalette(meshResources(copy), ['alias', 'glass'], []);
+    expect(pal.blocks[0]).toMatchObject({ state: 'minecraft:water[level=5]', level: 5 });
+    expect(pal.blocks[1]).toMatchObject({ opaque: true, selfCull: true });
+  });
+
   it('picks the same quads for every state after sharing, in a worker copy and in-thread', () => {
     const json = pack();
     const compiled = compileResources(json);
     const table = new QuadTable(compiled.quadF, compiled.quadI, compiled.quadT, compiled.quadTileable, compiled.quadCount, compiled.quadAffine);
     const plain = Object.entries(json.blocks).map(([n, b]) => compileBlock(n, b, table));
     const names = Object.keys(json.blocks);
-    for (const source of [compiled, structuredClone(compiled)]) {
+    for (const source of [compiled, structuredClone(compiled), unpackResources(structuredClone(packResources(compiled)))]) {
       const res = meshResources(source);
       const pal = mapPalette(res, names, ['minecraft:plains']);
       const random = new LegacyRandom(), a: number[] = [], b: number[] = [];

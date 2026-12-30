@@ -9,10 +9,13 @@ export function macroKeyOf(span: number, scX: number, scZ: number): string {
 
 export const coordKey = (x: number, z: number) => `${x}:${z}`;
 
+/** Insertion-ordered local offsets, not a second string key per superchunk. */
+interface Bucket { x0: number; z0: number; cells: number[] }
+const localCell = (x: number, z: number) => (x & 15) * BUCKET + (z & 15);
+
 /** Superchunk coordinates bucketed in 16×16 cells so planning never scans the whole directory. */
 export class CoordIndex {
-  private readonly buckets = new Map<string, number[]>();
-  private readonly coords = new Set<string>();
+  private readonly buckets = new Map<string, Bucket>();
 
   /** Bounds only grow (removals keep them): they merely clip the scanned range. */
   private minX = Infinity; private maxX = -Infinity;
@@ -22,16 +25,21 @@ export class CoordIndex {
     for (const [x, z] of coords) this.add(x, z);
   }
 
+  private bucket(x: number, z: number): Bucket {
+    const bx = Math.floor(x / BUCKET), bz = Math.floor(z / BUCKET), key = coordKey(bx, bz);
+    let b = this.buckets.get(key);
+    if (!b) {
+      b = { x0: bx * BUCKET, z0: bz * BUCKET, cells: [] };
+      this.buckets.set(key, b);
+      this.minX = Math.min(this.minX, b.x0); this.maxX = Math.max(this.maxX, b.x0 + BUCKET - 1);
+      this.minZ = Math.min(this.minZ, b.z0); this.maxZ = Math.max(this.maxZ, b.z0 + BUCKET - 1);
+    }
+    return b;
+  }
+
   add(x: number, z: number): void {
-    const coord = coordKey(x, z);
-    if (this.coords.has(coord)) return;
-    this.minX = Math.min(this.minX, x); this.maxX = Math.max(this.maxX, x);
-    this.minZ = Math.min(this.minZ, z); this.maxZ = Math.max(this.maxZ, z);
-    this.coords.add(coord);
-    const k = `${Math.floor(x / BUCKET)}:${Math.floor(z / BUCKET)}`;
-    let b = this.buckets.get(k);
-    if (!b) this.buckets.set(k, b = []);
-    b.push(x, z);
+    const { cells } = this.bucket(x, z), cell = localCell(x, z);
+    if (!cells.includes(cell)) cells.push(cell);
   }
 
   /** Replaces the coordinates of shard `(sx, sz)` (interleaved, all inside it) in place: only its 4×4 buckets change. */
@@ -39,18 +47,24 @@ export class CoordIndex {
     const per = SHARD_SPAN / BUCKET;
     for (let bx = sx * per; bx < (sx + 1) * per; bx++) {
       for (let bz = sz * per; bz < (sz + 1) * per; bz++) {
-        const k = `${bx}:${bz}`;
-        const b = this.buckets.get(k);
-        if (!b) continue;
-        for (let i = 0; i < b.length; i += 2) this.coords.delete(coordKey(b[i]!, b[i + 1]!));
-        this.buckets.delete(k);
+        this.buckets.delete(coordKey(bx, bz));
       }
     }
-    for (let i = 0; i < coords.length; i += 2) this.add(coords[i]!, coords[i + 1]!);
+    // YCR1 already guarantees unique, in-shard coordinates. Preserve first-seen bucket and cell order.
+    const local: Bucket[] = [];
+    for (let i = 0; i < coords.length; i += 2) {
+      const x = coords[i]!, z = coords[i + 1]!;
+      const slot = Math.floor((x - sx * SHARD_SPAN) / BUCKET) * per + Math.floor((z - sz * SHARD_SPAN) / BUCKET);
+      const b = local[slot] ??= this.bucket(x, z);
+      b.cells.push(localCell(x, z));
+    }
   }
 
+  /** Only consulted for resident meshes on invalidations, never during the planning scan. */
   has(coord: string): boolean {
-    return this.coords.has(coord);
+    const colon = coord.indexOf(':'), x = Number(coord.slice(0, colon)), z = Number(coord.slice(colon + 1));
+    const b = this.buckets.get(coordKey(Math.floor(x / BUCKET), Math.floor(z / BUCKET)));
+    return b?.cells.includes(localCell(x, z)) ?? false;
   }
 
   forEach(minX: number, maxX: number, minZ: number, maxZ: number, fn: (x: number, z: number) => void): void {
@@ -59,9 +73,9 @@ export class CoordIndex {
     if (!(minX <= maxX && minZ <= maxZ)) return;
     const bx0 = Math.floor(minX / BUCKET), bx1 = Math.floor(maxX / BUCKET);
     const bz0 = Math.floor(minZ / BUCKET), bz1 = Math.floor(maxZ / BUCKET);
-    const visit = (b: number[]) => {
-      for (let i = 0; i < b.length; i += 2) {
-        const x = b[i]!, z = b[i + 1]!;
+    const visit = (b: Bucket) => {
+      for (const cell of b.cells) {
+        const x = b.x0 + (cell >> 4), z = b.z0 + (cell & 15);
         if (x >= minX && x <= maxX && z >= minZ && z <= maxZ) fn(x, z);
       }
     };
@@ -128,6 +142,13 @@ export class MacroIndex {
         this.tiles.delete(group);
       }
     }
-    for (let i = 0; i < coords.length; i += 2) this.add(coords[i]!, coords[i + 1]!);
+    // Up to 64 superchunks name the same span-8 tile. Only the first one needs string keys.
+    const side = SHARD_SPAN / 8, mask = SHARD_SPAN - 1;
+    const seen = new Uint8Array(side * side);
+    for (let i = 0; i < coords.length; i += 2) {
+      const x = coords[i]!, z = coords[i + 1]!;
+      const slot = ((x & mask) >> 3) * side + ((z & mask) >> 3);
+      if (!seen[slot]) { seen[slot] = 1; this.add(x, z); }
+    }
   }
 }

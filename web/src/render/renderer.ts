@@ -181,7 +181,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
             gl.bindTexture(gl.TEXTURE_2D_ARRAY, materials.pages[run.page]!.texture);
             boundPage = run.page;
           }
-          gl.drawElements(gl.TRIANGLES, run.count * 6, gl.UNSIGNED_INT, run.first * 24);
+          gl.drawElements(gl.TRIANGLES, run.count * 6, l.indexBytes === 12 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, run.first * l.indexBytes);
           stats.drawCalls++; stats.triangles += run.count * 2;
           if (shadowPass) stats.shadowDrawCalls++;
         }

@@ -168,7 +168,9 @@ export class VmapClient {
   // Only a second 412 on a *rebuilt* snapshot with the same ETag disables that packet route.
   private readonly packetRejected: Partial<Record<'macro' | 'frame', { etag: string; snapshot: number }>> = {};
   /** Armed first-view planner (one shot). */
-  private firstView: (() => PrefetchPlan | null) | null = null;
+  private firstView: ((opening?: AbortSignal) => PrefetchPlan | null) | null = null;
+  /** Only overview probes may see a manifest before its palette is pinned. */
+  private preview: { table?: ShardTable; abort: AbortController } | null = null;
 
   constructor(readonly url: string, private readonly fetchFn: FetchFn, opts: VmapClientOptions = {}) {
     this.concurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
@@ -246,12 +248,13 @@ export class VmapClient {
 
   /**
    * Version of the shard table (manifest + WebSocket deltas): changes whenever any shard ETag may have changed.
-   * Null while no sharded snapshot is pinned.
+   * For the overview only: includes the opening manifest while its palette is downloading.
    */
   get shardVersion(): string | null {
-    if (!this.table) return null;
-    if (this.versionSeq !== this.table.seq) {
-      this.versionSeq = this.table.seq;
+    const table = this.table ?? this.preview?.table;
+    if (!table) return null;
+    if (this.versionSeq !== table.seq) {
+      this.versionSeq = table.seq;
       this.versionKey = `${this.tableGen}:${this.versionSeq}`;
     }
     return this.versionKey;
@@ -259,12 +262,12 @@ export class VmapClient {
 
   hasOverview(level: number, x: number, z: number): boolean {
     const { sx, sz, n } = tileShards(level, x, z);
-    return this.table?.intersects(sx, sz, n) ?? false;
+    return (this.table ?? this.preview?.table)?.intersects(sx, sz, n) ?? false;
   }
 
   /** Shards (with their ETags) inside overview tile (level, x, z), in (x, z) order; null while not sharded. */
   overviewMembers(level: number, x: number, z: number): OverviewMember[] | null {
-    const table = this.table;
+    const table = this.table ?? this.preview?.table;
     if (!table) return null;
     const { sx, sz, n } = tileShards(level, x, z);
     const out: OverviewMember[] = [];
@@ -472,8 +475,6 @@ export class VmapClient {
       if (batch.kind !== 'partial' && this.shardsSupported !== false) {
         const manifest = await this.fetchManifest(signal);
         checked(signal);
-        // The manifest pins every shard: the centre coordinate lists and macro tiles load next to the palette.
-        if (manifest) this.startPrefetch(manifest);
         if (manifest && await this.openSharded(batch, manifest, signal)) return;
         checked(signal);
       }
@@ -519,7 +520,7 @@ export class VmapClient {
         this.state = err instanceof HttpError && err.status === 404 ? 'missing' : 'error';
         this.refresh = null;
         // The open failed after its manifest was read: nothing fetched ahead for it stays in flight or parked.
-        this.tiles.clearPrefetch();
+        this.discardPreview();
         this.failQueue(err);
       }
       batch.result.reject(err);
@@ -537,8 +538,15 @@ export class VmapClient {
     this.coords = NO_COORDS;
     this.palette = null;
     this.length = 0n;
-    this.tiles.clearPrefetch();
+    this.discardPreview();
     this.leaveShards();
+  }
+
+  private discardPreview(): void {
+    this.tiles.clearPrefetch();
+    const preview = this.preview;
+    this.preview = null;
+    preview?.abort.abort();
   }
 
   /** Forgets the sharded snapshot and cancels all of its IO (manifest, palette, coordinate loads). */
@@ -564,10 +572,10 @@ export class VmapClient {
   }
 
   /** `GET /palette` pinned to `tag`: 8-byte LE `[rawSize, crc32]` header plus one Zstd frame. 412 → StaleSnapshotError. */
-  private async fetchPalette(tag: string, signal: AbortSignal): Promise<VmapPalette> {
+  private async fetchPalette(tag: string, signal: AbortSignal, onAttempt?: () => void): Promise<VmapPalette> {
     this.stats.palette++;
     const url = versioned(this.paletteUrl!, tag);
-    const res = await this.tiles.getPinned(url, tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette');
+    const res = await this.tiles.getPinned(url, tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette', onAttempt);
     if (res.status === 412) throw new StaleSnapshotError('palette changed (412)');
     const body = res.bytes;
     if (!body || body.length <= 8) throw new HttpError(res.status, `palette: unusable ${res.status} response`);
@@ -577,30 +585,45 @@ export class VmapClient {
     return palette;
   }
 
+  private newShardTable(manifest: ShardManifest): ShardTable {
+    this.tableGen++;
+    this.versionSeq = -1;
+    return new ShardTable(manifest.shards);
+  }
+
   /** Pins a sharded snapshot: manifest + palette. Returns false when the world stopped being sharded meanwhile. */
   private async openSharded(batch: Refresh, first: ShardManifest, signal: AbortSignal): Promise<boolean> {
     let manifest = first;
     let palette!: VmapPalette;
     for (let attempt = 0; ; attempt++) {
       try {
-        palette = await this.fetchPalette(manifest.paletteEtag, signal);
+        // Overview bypasses TileCache. Don't let it take connection slots while the palette
+        // still waits for disk. A cache hit needs no preview; retries keep the same version.
+        if (!attempt && this.firstView && this.overviewSupported !== false) {
+          this.preview = { abort: new AbortController() };
+        }
+        const preview = this.preview;
+        const pending = this.fetchPalette(manifest.paletteEtag, signal, preview ? () => {
+          preview.table ??= this.newShardTable(manifest);
+        } : undefined);
+        if (!attempt && this.firstView) this.startPrefetch(manifest);
+        palette = await pending;
         checked(signal);
         break;
       } catch (e) {
         checked(signal);
         if (!(e instanceof StaleSnapshotError) || attempt >= 1) throw e;
         this.stats.stale++;
+        this.discardPreview();
         const next = await this.fetchManifest(signal);
         checked(signal);
-        // Prefetched against the manifest that just proved outdated: never carried over to the next one.
-        this.tiles.clearPrefetch();
         if (!next) return false;
         manifest = next;
       }
     }
-    this.table = new ShardTable(manifest.shards);
-    this.tableGen++;
-    this.versionSeq = -1;
+    // Keep overview tasks, bitmaps and negative probes when promoting a network preview.
+    this.table = this.preview?.table ?? this.newShardTable(manifest);
+    this.preview = null;
     this.etag = manifest.worldEtag;
     this.paletteEtag = manifest.paletteEtag;
     this.palette = palette;
@@ -996,7 +1019,7 @@ export class VmapClient {
    * URL under the same ETag then answers without the network; any other version can never match it. A shard whose
    * ETag moves, a retired snapshot, `cancelPrefetch` and `dispose` abort and drop it at once.
    */
-  setFirstView(plan: (() => PrefetchPlan | null) | null): void {
+  setFirstView(plan: ((opening?: AbortSignal) => PrefetchPlan | null) | null): void {
     this.firstView = plan;
   }
 
@@ -1017,7 +1040,7 @@ export class VmapClient {
     if (!planner || this.disposed) return;
     this.firstView = null;
     let plan: PrefetchPlan | null;
-    try { plan = planner(); } catch { return; }
+    try { plan = planner(this.preview?.abort.signal); } catch { return; }
     if (!plan || this.disposed) return;
     const source = manifest ?? (!this.table && this.etag ? { etag: this.etag, coords: this.coords } : null);
     if (source) this.tiles.startPrefetch(plan, source, this.macroSupported);

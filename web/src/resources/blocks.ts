@@ -98,7 +98,8 @@ export function compileBlock(name: string, b: BakedBlockJson, table: QuadTable, 
   const primary = alts ? alts.quads[0]! : parts!.flatMap((p) => p.quads[0]!);
   const lodTop = pickLodQuad(table, primary, Dir.UP);
   const lodSide = pickLodQuad(table, primary, Dir.NORTH);
-  const levelProp = propertyOf(b.state, 'level') ?? propertyOf(name, 'level');
+  // Parsing property strings is only needed for fluids, not every variant of every model.
+  const levelProp = track === Track.FLUID ? propertyOf(b.state, 'level') ?? propertyOf(name, 'level') : undefined;
   const opaque = !bubble && (b.o === 1 || (track === Track.CUBE && (id === 'minecraft:packed_ice' || id === 'minecraft:blue_ice')));
   let lodFlat = track !== Track.CUBE;
   if (lodTop >= 0 && table.i[lodTop * QI + QI_LAYER] !== Layer.SOLID) lodFlat = true;
@@ -110,7 +111,7 @@ export function compileBlock(name: string, b: BakedBlockJson, table: QuadTable, 
     track,
     opaque,
     fluid,
-    level: track === Track.FLUID && levelProp ? Number(levelProp) || 0 : 0,
+    level: levelProp ? Number(levelProp) || 0 : 0,
     alts,
     parts,
     selfCull: SELF_CULL.test(id),

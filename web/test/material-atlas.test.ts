@@ -233,6 +233,21 @@ describe('cancellation', () => {
     expect(fake.count('deleteTexture')).toBe(fake.count('createTexture'));
   });
 
+  it('can cancel during model compilation, before any GL storage or later block reads', async () => {
+    const e = env(), fake = fakeGl(), json = atlasJson(), abort = new AbortController();
+    for (let i = 0; i < 1200; i++) json.blocks[i] = { state: 'minecraft:stone', t: 'cube' };
+    const late = vi.fn(() => json.blocks[0]);
+    Object.defineProperty(json.blocks, '1199', { enumerable: true, get: late });
+    let now = 0;
+    vi.stubGlobal('performance', { now: () => now += 10 });
+    const done = decodeMaterials(fake.gl, json, null, () => !abort.signal.aborted, abort.signal);
+    abort.abort();
+    await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+    expect(late).not.toHaveBeenCalled();
+    expect(fake.count('createTexture')).toBe(0);
+    expect(e.signals.every(s => s.aborted)).toBe(true);
+  });
+
   it('aborts outstanding page fetches and closes every decoded page', async () => {
     const json = atlasJson();
     json.pngs = [btoa('A')];

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { cornerSampler } from '../src/mesh/lod0Lighting';
 import { meshLod0 } from '../src/mesh/lod0';
-import { meshLodGrid } from '../src/mesh/lodn';
+import { meshLodGrid, meshMacroLodN } from '../src/mesh/lodn';
 import { mapPalette, meshResources } from '../src/mesh/palette';
 import { decodeVertex, FLAG_EMISSIVE, FLAG_OPAQUE, FLAG_TILE, FLAG_WATER, QUAD_BYTES, VERTEX_BYTES, type LayerMesh } from '../src/mesh/vertex';
 import { compileResources, Dir, Layer, TintKind, unitFace, type BakedJson } from '../src/resources/baked';
@@ -150,6 +150,21 @@ describe('LOD0 mesh render tracks', () => {
     expect(normalY(top!)).toBeGreaterThan(0);
     for (const vertex of top!) {
       expect(vertex).toMatchObject({ tex: stoneLayer, rgb: grassTint, sky: 255, block: 0, ao: 255, flags: FLAG_TILE | Dir.UP });
+    }
+  });
+
+  it('reuses the dense grid without stale neighbours and matches sparse lookup byte for byte', () => {
+    const { pal, res } = resources();
+    const slope: Voxel[] = Array.from({ length: 256 }, (_, i) =>
+      [i & 15, (i & 15) >> 1, i >> 4, i % 7 ? STONE : WATER, i % 5 ? 0 : 0x0f]);
+    const s = section(slope, -1);
+    const mesh = (sections: Lod0Section[]) => meshLod0(0, 0, sections, pal, res, { skyDefault: 15 });
+    // A distant recorded air voxel forces the sparse index but cannot affect light on this slope.
+    const reference = mesh([s, { ...section([[0, 0, 0, AIR]], 30), localCx: 3, localCz: 3 }]);
+    mesh([section(slope.map(([x, y, z]) => [x, 7 - y, z, STONE]), -1)]);
+    const actual = mesh([s]);
+    for (const k of ['solid', 'cutout', 'translucent'] as const) {
+      expect(new Uint8Array(actual[k].vertices)).toEqual(new Uint8Array(reference[k].vertices));
     }
   });
 
@@ -421,6 +436,23 @@ describe('LOD1–4 floating underlay', () => {
   /** Side walls inside the superchunk (border skirts on the x/z = 0 / 64 planes excluded). */
   const walls = (quads: readonly Quad[]) => quads.filter((q) => q[0]!.dir >= 2
     && ![0, 2].some((axis) => [0, 64].some((p) => span(q, axis as 0 | 2).every((v) => v === p))));
+
+  it('matches per-cell styles across biome, light and underlay changes inside repeated runs', () => {
+    const { pal, res } = resources();
+    pal.biomes.push({ ...pal.biomes[0]!, water: 0x654321, grass: 0xff8040 });
+    const g = station();
+    for (let i = 0; i < g.states.length; i++) {
+      g.biomes[i] = ((i >> 2) + (i >> 5)) & 1;
+      g.lights[i] = i & 255;
+    }
+    for (const u of g.underlay!) u.groundBiome = 1 - g.biomes[u.cell]!;
+    g.states[g.underlay![0]!.cell] = AIR; // only this cell is replaced by its ground
+    const opts = { skyDefault: 15 };
+    const reference = meshLodGrid(0, 0, g, pal, res, opts);
+    const actual = meshMacroLodN(g.lod, 1, 0, 0, [g], pal, res, opts);
+    expect(actual.stats).toEqual(reference.stats);
+    expect(new Uint8Array(actual.solid.vertices)).toEqual(new Uint8Array(reference.solid.vertices));
+  });
 
   it('draws a wide floating station as [deckBottom, top] plus an underside and the real sea beneath', () => {
     const { pal, res } = resources();

@@ -1,4 +1,4 @@
-import type { MeshResult } from '../mesh/vertex';
+import { translucentIndexBytes, type MeshResult } from '../mesh/vertex';
 import { SHARD_SPAN, shardOf } from '../net/shards';
 import { coordKey } from './streamIndex';
 import { GPU_BUDGET_BYTES, MACRO_BUDGET_BYTES, type WorldStreamOptions } from './streamOptions';
@@ -26,12 +26,11 @@ export const RANGE_PRESSURE_SCALES: readonly number[] = [1, 0.8, 0.62, 0.48, 0.3
 /** Detail superchunks kept under any pressure: the 3×3 around the focus. */
 export const MIN_PRESSURE_DETAIL = 9;
 
-/** GPU index bytes per blended quad: only translucent layers own a (sortable) index buffer, 6 × uint32 a quad. */
-export const TRANSLUCENT_INDEX_BYTES = 24;
+export { TRANSLUCENT_INDEX_BYTES } from '../mesh/vertex';
 /** GPU memory a mesh occupies once uploaded: its vertex buffers plus the index buffer of its translucent layer. */
 export const meshBytes = (m: MeshResult): number =>
   m.solid.vertices.byteLength + m.cutout.vertices.byteLength + m.translucent.vertices.byteLength +
-  m.translucent.quads * TRANSLUCENT_INDEX_BYTES;
+  m.translucent.quads * translucentIndexBytes(m.translucent.quads);
 
 /**
  * Defers refinement in steps while the pinned bytes of a layer sit close to its budget, and gives the steps back

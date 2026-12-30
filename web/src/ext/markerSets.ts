@@ -258,6 +258,8 @@ export function markerDistance(m: MapMarker, eye: Vec3): number {
 }
 
 export function inRange(m: MapMarker, eye: Vec3): boolean {
+  // The default range covers every validated marker; skip the AABB and hypot on camera moves.
+  if (m.minDistance === 0 && m.maxDistance === Infinity) return true;
   const d = markerDistance(m, eye);
   return d >= m.minDistance && d <= m.maxDistance;
 }

@@ -92,3 +92,50 @@ None of this was measured on a physical integrated GPU or phone: frame-rate effe
 The measurements were one-off harnesses and are not in the tree. The regression tests in `web/test/perf.test.ts`
 pin the outcomes (workspace size, draw order, shadow sizes, anisotropy, budgets, merge equivalence, T-junction
 freedom, shared tables). `adaptive.test.ts` simulates refresh rates through 240 Hz; `overview.test.ts`, `viewerLifecycle.test.ts`, `pool.test.ts`, `ext.test.ts` and `hudStyle.test.ts` cover transitions, cleanup, overlay alpha and style contracts. These are not physical GPU measurements. For shader changes, compile and compare in a real WebGL2 context before trusting them.
+
+## T-831 C — loading and terrain (baseline `cb50e4a`)
+
+Local synthetic fixtures, macOS, Node 24.21.0. Medians of three paired runs (AB / BA / AB); each process reports
+the median of nine warmed **thread CPU** samples, not frame time. Heap deltas after GC exclude typed-array backing
+stores and input coordinates. The GL stand-in measures CPU setup, not GPU time. No production server or device FPS sample.
+
+| Fixture | Before → after | What changed |
+| --- | --- | --- |
+| 6,000-distance opening, two overview images, pack not ready | 3 → 2 HTTP waves, 4 requests either way | Start the palette first; overview alone may plan against the opening manifest. Promote in place or abort/drop on stale palette, reset or disposal. `firstView.test.ts` holds responses per wave; this is not a wall-clock speedup claim. |
+| 64 full 64² shards; replace four in both indexes | 17,323,008 → 3,906,376 heap B; 11.263 → 0.282 ms | Bucket-local offsets in arrival order; one visit per macro key. Only validated unique YCR1 lists skip deduplication. |
+| 512 L1 hits + re-admissions, 8 KiB each | 1.738 → 1.402 ms | Avoid splitting canonical versioned URLs. Still copy transferable bytes, reject duplicate versions and normalize preconditions. No change to L2 limits or concurrency. |
+| 30k states / 6k models, compile; four init sends; one clone + handler | 55.714 → 41.056; 62.617 → 17.465; 61.353 → 21.506 ms | Only parse fluid levels when needed. One column pack per broadcast, no detaching renderer tables. V8 serialized init 13,377,827 → 7,969,165 B (not HTTP bytes). |
+| LOD0, 4096 voxels: sun / zero light / water | 12.839 → 7.562 / 27.744 → 7.925 / 7.183 → 2.939 ms | Reuse a ≤1 MiB grid per worker, sparse fallback, exact numeric face groups; skip propagated block light only if no neighbour could contribute. |
+| LOD1 8×8 macro: terraces / ocean / rough | 23.380 → 20.074 / 11.410 → 8.216 / 44.211 → 44.219 ms | Reuse identical styles within a grid, not light or underlays. Rough is neutral. Quad counts and vertex CRCs matched on all six mesh fixtures. |
+| 70,254 opaque quads, single page; 8,192 translucent quads | 0.704 → 0.261 ms setup; 196,608 → 98,304 B per sorted upload, 247,808 → 149,504 B scratch | Defer page arrays. Use six u16 indices below 16,384 quads, u32 otherwise (primitive restart); budget actual bytes. Same sort and page runs. |
+| 10k vector distance checks, default unrestricted range | 0.175 → 0.071 ms | Skip the bounding-box distance for this case only. Not a DOM or total overlay timing. |
+
+- Headless Chrome 159.0.8154.113, ANGLE SwiftShader, DPR 1: programs compiled/linked, no GL errors, **0 / 2,764,800 pixels changed** (36 × 320×240, four views × three presets × terrain alpha 1 / 0.5 / 0; two texture pages and both index widths). All 36 centre picks matched; two shadow renders on each side.
+- Separate local Chrome timing, same 30k-state fixture plus one 16² PNG, one warm-up then nine runs. Measure from `loadResources` call to promise return / resolution: 29.9 → 5.2 / 34.4 → 30.6 ms. Visible compiles check a 5 ms deadline every 512 rows, not a hard cap. `setResources` to return / all four Blob workers acknowledging after `MeshHandler.handle(init)`: 47.4 → 14.8 / 65.4 → 23.0 ms. Trade-off: production app + worker JS together grew 1,711 B (Node gzip).
+- Dropped a shared macro writer: modest gains on rough land did not justify retaining worst-case buffers per worker. Heap / binary-insertion pin shortlists improved the dense case but regressed 200 descending markers (0.003 → 0.011 / 0.010 ms); keep the bounded stable sort. No further overlap for meta vs GL or atlas downloads vs compilation: already parallel.
+- Backend follow-ups only: profile a versioned, compact baked table to avoid large JSON parses (unchanged control ~29 ms), and measure cold `/overview` generation / 503 retries before considering server-side prewarming. No API, format or cache-header changes here.
+
+Reproduce from the repository root after installing the locked web dependencies. Use the same scripts with both source trees:
+
+```sh
+d=$(mktemp -d web/bench.XXXXXX)
+mkdir -p "$d/base/scripts"
+git archive cb50e4a:web src test/fakeGl.ts | tar xf - -C "$d/base"
+cp web/scripts/perf*.ts "$d/base/scripts/"
+for tree in "$d/base" web; do
+  web/node_modules/.bin/rolldown "$tree/scripts/perf.ts" --platform node -f esm -o "$d/run.mjs"
+  node --expose-gc "$d/run.mjs"
+  web/node_modules/.bin/rolldown "$tree/scripts/perf-gl.ts" --platform browser -f iife -o "$d/${tree##*/}.js"
+done
+```
+
+In one fresh local Chromium page (`--headless --use-angle=swiftshader --enable-unsafe-swiftshader`), evaluate
+`base.js`, await `window.compare()`, then evaluate `web.js` and await `window.compare()` again. Require
+`compared: true` on the second call. Delete the temporary directory afterwards. The separate Chrome worker
+timing used a one-off acknowledgement wrapper; the Node harness measures sender and receiver independently.
+
+### T-831 C review follow-up
+
+- The loop above shows **one** AB pair. For the reported Node medians we ran AB, BA, AB manually (reverse the two tree arguments for BA), then took the median of each tree's three outputs.
+- At the default 720 distance with a delayed CacheStorage open, `firstView.test.ts` reproduced 1 → 0 overview requests before the palette lookup finished. Gate the preview on the first palette network attempt, not its response; a cache hit uses the pinned table directly. This verifies request order, not network latency. The 3 → 2 wave result is for the separate 6,000-distance fixture only.
+- Final app + worker gzip delta after this fix: +1,721 B vs `cb50e4a`. Added byte comparisons for a nonempty resource pack through a structured-clone worker double vs inline, and for a multi-biome macro with underlays vs per-cell compilation.

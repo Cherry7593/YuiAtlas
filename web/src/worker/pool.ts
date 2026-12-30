@@ -6,6 +6,7 @@
  * (unit tests, exotic embeds).
  */
 import type { CompiledResources } from '../resources/baked';
+import { packResources } from './resourceMessage';
 import type { MeshResult } from '../mesh/vertex';
 import { CancelledError } from '../net/vmapProtocol';
 import { MeshHandler, type WorkerRequest, type WorkerResponse } from './handler';
@@ -223,7 +224,8 @@ export class MeshWorkerPool {
   setResources(res: CompiledResources): void {
     if (this.disposed) return;
     this.resources = res;
-    this.broadcast({ type: 'init', resources: res });
+    const inline = this.endpoints[0] instanceof InlineEndpoint;
+    this.broadcast({ type: 'init', resources: inline || !res.blocks.length ? res : packResources(res) });
   }
 
   hasPalette(key: string): boolean {
