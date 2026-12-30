@@ -74,8 +74,15 @@ internal class Palette(val states: StringTable = StringTable(true), val biomes: 
 
 internal object Payload {
     private val heights = (-32768 * 16)..(32768 * 16 - 1)
-    fun sections(list: List<SurfaceSection>, p: Palette): ByteArray = BoundedOutput(if (list.isEmpty()) 2 else 8192).apply {
-        require(list.size <= 65535); u16(list.size)
+    private fun sectionCapacity(list: List<SurfaceSection>): Int {
+        require(list.size <= 65535)
+        // Single-byte IDs: header + biome grid + at most 31 two-byte position deltas per section.
+        // Cap speculation for unusually large / invalid inputs; wider IDs grow on demand.
+        return minOf(1 shl 20, 2 + list.sumOf { 6 + 64 + 31 + 3 * minOf(4096, it.positions.size) })
+    }
+
+    fun sections(list: List<SurfaceSection>, p: Palette): ByteArray = BoundedOutput(sectionCapacity(list)).apply {
+        u16(list.size)
         val seen = HashSet<Int>()
         for (s in list) {
             require(s.localCx in 0..3 && s.localCz in 0..3 && s.sectionY in -32768..32767)

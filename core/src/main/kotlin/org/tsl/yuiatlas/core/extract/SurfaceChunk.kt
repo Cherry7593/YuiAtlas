@@ -17,13 +17,23 @@ internal class SurfaceChunk(
     private val minSec = chunk.minBlockSectionY ?: 0
     private val cache = arrayOfNulls<Decoded>(if (hasBlocks) chunk.maxBlockSectionY!! - minSec + 1 else 0)
 
-    private inner class Decoded(section: ChunkSection?) {
+    private inner class Decoded(private val section: ChunkSection?) {
         val palette: List<String> = section?.palette?.takeIf { it.isNotEmpty() } ?: listOf(BlockStates.AIR)
         val flags = IntArray(palette.size) { classify(palette[it]) }
-        val indices: ShortArray? = section?.decodeIndices()
-        val allAir = indices == null && flags[0] and AIR != 0
+        val allAir = section?.isUniform != false && flags[0] and AIR != 0
         val allOpaque = flags.all { it and OPAQUE != 0 }
-        fun index(i: Int) = indices?.get(i)?.toInt() ?: 0
+        // Solid subsurface sections often carry ore indices but never emit a single block.
+        private val nibbles = section?.nibbleIndices()
+        private var indices: ShortArray? = null
+        fun index(i: Int): Int {
+            if (nibbles != null) {
+                val value = nibbles.nibble(i)
+                return if (value < palette.size) value else 0
+            }
+            if (section == null || section.isUniform) return 0
+            val decoded = indices ?: section.decodeIndices()!!.also { indices = it }
+            return decoded[i].toInt()
+        }
     }
 
     private fun decoded(sy: Int): Decoded {
@@ -32,6 +42,29 @@ internal class SurfaceChunk(
     }
 
     fun sectionAllAir(sy: Int): Boolean = decoded(sy).allAir
+
+    fun sectionAllOpaque(sy: Int): Boolean = sy - minSec in cache.indices && decoded(sy).allOpaque
+
+    /** One bit per X, indexed by local YZ. Never treat a transparent solid as air. */
+    fun fillRows(sy: Int, occupied: IntArray, opaque: IntArray) {
+        val d = decoded(sy)
+        if (d.allOpaque) {
+            occupied.fill(0xffff)
+            opaque.fill(0xffff)
+            return
+        }
+        for (row in 0 until 256) {
+            var blocks = 0
+            var solid = 0
+            for (x in 0 until 16) {
+                val flags = d.flags[d.index(row * 16 + x)]
+                if (flags and AIR == 0) blocks = blocks or (1 shl x)
+                if (flags and OPAQUE != 0) solid = solid or (1 shl x)
+            }
+            occupied[row] = blocks
+            opaque[row] = solid
+        }
+    }
 
     /** First non-solid Y at or below top; the common solid rock section costs one lookup. */
     fun belowOpaqueRun(lx: Int, top: Int, lz: Int): Int {
@@ -56,6 +89,7 @@ internal class SurfaceChunk(
         if (y < minY) return if (config.dimension == Dimension.END) AIR else OPAQUE
         if (y > maxY) return AIR
         val d = decoded(y shr 4)
+        if (d.allOpaque) return OPAQUE
         return d.flags[d.index(ChunkSection.blockIndex(lx, y and 15, lz))]
     }
 

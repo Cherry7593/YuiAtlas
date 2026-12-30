@@ -45,9 +45,9 @@ fn section(
     Section {
         states: palette.iter().map(|s| Arc::from(*s)).collect(),
         indices: if palette.len() > 1 {
-            indices
+            BlockIndices::Expanded(indices)
         } else {
-            Vec::new()
+            BlockIndices::Uniform
         },
         biomes: biome.map(|b| vec![Arc::from(b)]).unwrap_or_default(),
         biome_indices: Vec::new(),
@@ -83,6 +83,52 @@ fn world(
         }
     }
     out
+}
+
+#[test]
+fn row_masks_match_scalar_faces_including_fluid_and_ceiling_edges() {
+    let chunks = world(0..=1, 0..=0, -1..=1, None, None, None, |x, y, z| {
+        if y < 0 || x >= 16 {
+            return STONE;
+        }
+        match (x * 17 + y * 11 + z * 7) % 31 {
+            0..=3 => AIR_S,
+            4..=9 => WATER_S,
+            10..=15 => "minecraft:lava[level=0]",
+            16 => "minecraft:glass",
+            _ => STONE,
+        }
+    });
+    for dim in [DIM_OVERWORLD, DIM_NETHER, DIM_END] {
+        for missing_chunk_is_air in [false, true] {
+            let config = Config {
+                include_deep_caves: true,
+                ceiling_cut_y: 23,
+                missing_chunk_is_air,
+                ..Config::new(dim)
+            };
+            let mut job = Job::new((0, 0), &config, &chunks);
+            job.compute_columns();
+            let mut expected = HashSet::new();
+            for y in -16..=31 {
+                for z in 0..16 {
+                    for x in 0..32 {
+                        let c = col(x, z);
+                        let f = job.effective_flags(c, y);
+                        if f & AIR == 0 && job.exposed(c, y, f) {
+                            expected.insert((x, y, z));
+                        }
+                    }
+                }
+            }
+            let out = extract_with((0, 0), &config, &chunks);
+            let actual: HashSet<_> = blocks((0, 0), &out)
+                .iter()
+                .map(|b| (b.x, b.y, b.z))
+                .collect();
+            assert_eq!(actual, expected, "{config:?}");
+        }
+    }
 }
 
 #[test]

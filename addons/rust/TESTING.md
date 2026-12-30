@@ -51,3 +51,24 @@ cargo test --release --locked --test cli_scan bench_cross_region_pipeline -- --i
 | 新版 2048 MiB | 0.630 s | 245.0 MiB | 9.43 |
 
 同一夹具下，2048 MiB 相对原版快 **5.50×**，相对新版默认预算快 **1.93×**。未在 128 核生产机或 2 TB 存档上验证。
+
+### 单 Region 分段与前后对照（macOS / Linux，Python 3.9+）
+
+仓库根目录执行。下例的 `target/t829/region` 须为新目录；只生成一次，两版复用同一个文件。对照历史版本时，使用相同基准代码（`perf_region.py`、`PipelineBenchmark.kt`、`vmap/tests.rs` 内的 `bench_region_stages` 函数），不要移植生产代码或其他新测试。另将旧版 `cargo build --release --locked` 的二进制保存为 `addons/rust/target/t829/before`。
+
+```sh
+python3 -B addons/rust/tests/fixtures/perf_region.py addons/rust/target/t829/region
+export YUIATLAS_BENCH_MCA="$PWD/addons/rust/target/t829/region/r.0.0.mca"
+./gradlew :core:test --tests '*PipelineBenchmark' --rerun --info
+(
+  cd addons/rust
+  cargo test --release --locked --bin yuiatlas-scan bench_region_stages -- --ignored --nocapture
+  cargo build --release --locked
+  python3 -B tests/fixtures/perf_region.py target/t829/region target/t829/before target/release/yuiatlas-scan
+)
+unset YUIATLAS_BENCH_MCA
+```
+
+- 合成主世界：1024 个 Zlib 区块、64 个超区块，含矿物、起伏地表、海水、洞穴、悬空平台、光照和待跳过的方块实体。非真实存档；四位索引占比高，不能外推到宽调色板、密集建筑或多 TB 扫描。
+- 分段计时单线程，预热 3 次，取 7 次中位数，不含上游阶段、结果销毁和额外校验。JVM 另报当前线程 CPU 时间、分配字节（不是存活堆大小），及三维度按顺序拼接未压缩帧和调色板的 SHA-256。压缩阶段以提取顺序赋 ID，统计 320 帧，不含目录和调色板；Rust 的 `pack` 还包含 CRC。分组试验仅在内存比较体积，绝不作为 v1 写入。
+- CLI 两版本交错，4 线程、默认 300 MiB、Zstd-3/19，使用真实扫描器的源调色板顺序。每次写入空目录，含进程启动、读取、提取、压缩、原子发布。首轮预热并执行 `verify`，比较调色板和仅消除时间戳及关联 CRC 差异后的分片。其后 5 轮报告耗时和进程 CPU 时间中位数、最大 RSS；体积含分片及全局调色板。峰值 RSS 对照仅以 macOS 为准：Linux 的 `wait4` 高水位可能包含 `exec` 前的 Python 进程内存。

@@ -5,7 +5,27 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, bail, ensure};
 
 use super::{HEIGHT_MAX, HEIGHT_MIN, MAX_BLOCK, Palette, Rd, put_v};
-use crate::model::{Grid, SurfaceSection};
+use crate::model::{Grid, Name, SurfaceSection};
+
+/// Columns frequently repeat the same section-local Arc. Resolve a run once, but
+/// still emit each unmodified global ID in first-encounter order.
+fn put_names(
+    out: &mut Vec<u8>,
+    names: &[Name],
+    mut id: impl FnMut(&Name) -> Result<u32>,
+) -> Result<()> {
+    for run in names.chunk_by(std::sync::Arc::ptr_eq) {
+        let value = id(&run[0])?;
+        if value < 128 {
+            out.resize(out.len() + run.len(), value as u8);
+        } else {
+            for _ in run {
+                put_v(out, value)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn encode_sections(list: &[SurfaceSection], p: &mut Palette) -> Result<Vec<u8>> {
     ensure!(list.len() <= 65535, "Too many sections");
@@ -39,13 +59,9 @@ pub(super) fn encode_sections(list: &[SurfaceSection], p: &mut Palette) -> Resul
             put_v(&mut out, u32::from(v - prev))?;
             prev = v;
         }
-        for st in &s.states {
-            put_v(&mut out, p.state_id(st)?)?;
-        }
+        put_names(&mut out, &s.states, |s| p.state_id(s))?;
         out.extend_from_slice(&s.lights);
-        for b in &s.biomes {
-            put_v(&mut out, p.biome_id(b)?)?;
-        }
+        put_names(&mut out, &s.biomes, |b| p.biome_id(b))?;
         ensure!(out.len() <= MAX_BLOCK, "LOD0 payload exceeds 64 MiB");
     }
     Ok(out)
@@ -72,12 +88,8 @@ pub(super) fn encode_grid(lod: usize, g: &Grid, p: &mut Palette) -> Result<Vec<u
         put_v(&mut out, ((d << 1) ^ (d >> 31)) as u32)?;
         prev = y;
     }
-    for s in &g.states {
-        put_v(&mut out, p.state_id(s)?)?;
-    }
-    for b in &g.biomes {
-        put_v(&mut out, p.biome_id(b)?)?;
-    }
+    put_names(&mut out, &g.states, |s| p.state_id(s))?;
+    put_names(&mut out, &g.biomes, |b| p.biome_id(b))?;
     out.extend_from_slice(&g.lights);
     if g.underlay.is_empty() {
         // Grounded grids stay byte-identical to the original layout.

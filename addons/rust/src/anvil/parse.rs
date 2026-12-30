@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Result, bail};
 
 use super::nbt::{self, COMPOUND, Doc, LongArray, STRING, Tag};
-use crate::model::{Chunk, Name, Section};
+use crate::model::{BlockIndices, Chunk, Name, Section};
 
 /// 1.13–1.17 wrapper compound around the chunk body.
 pub const LEVEL: &str = "Level";
@@ -158,9 +158,15 @@ fn parse_section(d: &Doc, s: Tag, pool: &mut Pool) -> Result<Option<(i16, Sectio
         bail!("section Y {y} outside the short range")
     };
 
-    let indices = unpack(BLOCKS, states.len(), 4, data)
-        .map(|v| v.map(|i| i as u16).collect())
-        .unwrap_or_default();
+    let indices = match data {
+        // Four bits divide 64 exactly, so legacy and modern words have identical layout.
+        Some(words) if (2..=16).contains(&states.len()) && words.len() == BLOCKS / 16 => {
+            BlockIndices::Nibbles(Box::new(std::array::from_fn(|i| words.get(i))))
+        }
+        _ => unpack(BLOCKS, states.len(), 4, data)
+            .map(|v| BlockIndices::Expanded(v.map(|i| i as u16).collect()))
+            .unwrap_or_default(),
+    };
     let biome_indices = unpack(BIOMES, biome_names.len(), 0, d.long_array(bio_data))
         .map(|v| v.map(|i| i as u8).collect())
         .unwrap_or_default();
@@ -442,11 +448,7 @@ mod tests {
         if s.states.is_empty() {
             return AIR;
         }
-        &s.states[if s.indices.is_empty() {
-            0
-        } else {
-            s.indices[i] as usize
-        }]
+        &s.states[s.indices.index(i, s.states.len())]
     }
 
     #[test]
@@ -549,7 +551,7 @@ mod tests {
                 "minecraft:chest[tags=nbtlist(tag_int, [nbtint(value=1)])]",
             ]
         );
-        assert!(chunk[&0].indices.is_empty(), "no data => uniform");
+        assert!(chunk[&0].indices.uniform(), "no data => uniform");
         // Bare-string palettes (list of TAG_String) and non-string/compound elements.
         let buf = modern(vec![section(vec![
             ("Y", T::Byte(1)),
@@ -603,7 +605,7 @@ mod tests {
             .into_iter()
             .map(|v| if v < 17 { v as u16 } else { 0 })
             .collect();
-        assert_eq!(chunk[&0].indices, expected);
+        assert_eq!(chunk[&0].decoded_indices(), expected);
     }
 
     #[test]
@@ -626,7 +628,10 @@ mod tests {
         let chunk = parse_chunk(&buf).unwrap().unwrap();
         let s = &chunk[&-4];
         assert_eq!(
-            s.indices.iter().map(|&v| v as u32).collect::<Vec<_>>(),
+            s.decoded_indices()
+                .iter()
+                .map(|&v| v as u32)
+                .collect::<Vec<_>>(),
             values
         );
         assert_eq!(state_at(s, 17), format!("minecraft:b{}", values[17]));
@@ -666,7 +671,7 @@ mod tests {
         let chunk = parse_chunk(&legacy).unwrap().unwrap();
         assert_eq!(
             chunk[&2]
-                .indices
+                .decoded_indices()
                 .iter()
                 .map(|&v| v as u32)
                 .collect::<Vec<_>>(),
@@ -721,7 +726,10 @@ mod tests {
         };
         let s = &parse_chunk(&sec(pack(&values, 6))).unwrap().unwrap()[&0];
         assert_eq!(
-            s.indices.iter().map(|&v| v as u32).collect::<Vec<_>>(),
+            s.decoded_indices()
+                .iter()
+                .map(|&v| v as u32)
+                .collect::<Vec<_>>(),
             values
         );
         assert_eq!(
@@ -733,14 +741,15 @@ mod tests {
         );
         // Invalid length: uniform view on entry 0.
         let s = &parse_chunk(&sec(vec![0x11; 7])).unwrap().unwrap()[&0];
-        assert!(s.indices.is_empty());
+        assert!(s.indices.uniform());
         assert_eq!(state_at(s, 5), "minecraft:a");
         // Out-of-range indices fall back to 0.
         let s = &parse_chunk(&sec(vec![0x1010_1010_1010_10F2u64 as i64; 256]))
             .unwrap()
             .unwrap()[&0];
+        assert_eq!(s.indices.heap_bytes(), 2048);
         assert_eq!(
-            &s.indices[..4],
+            &s.decoded_indices()[..4],
             &[0, 0, 0, 1],
             "nibbles 2 and F are out of range"
         );
@@ -754,7 +763,9 @@ mod tests {
             ("BlockStates", T::Longs(pack(&values, 4))),
         ])]);
         assert_eq!(
-            parse_chunk(&buf).unwrap().unwrap()[&0].indices.len(),
+            parse_chunk(&buf).unwrap().unwrap()[&0]
+                .decoded_indices()
+                .len(),
             BLOCKS
         );
         // Single-entry palette ignores data entirely.
@@ -768,7 +779,7 @@ mod tests {
                 ]),
             ),
         ])]);
-        assert!(parse_chunk(&buf).unwrap().unwrap()[&0].indices.is_empty());
+        assert!(parse_chunk(&buf).unwrap().unwrap()[&0].indices.uniform());
         assert_eq!(layout(BLOCKS, 2, 4, 0), None);
         assert_eq!(
             layout(BLOCKS, 20, 4, 320),

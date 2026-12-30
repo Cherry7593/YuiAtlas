@@ -41,6 +41,9 @@ class ChunkSection(
         return palette[paletteIndex(blockIndex(lx, ly, lz))]
     }
 
+    /** The common four-bit layout can be read in place, with no division or cross-word cases. */
+    internal fun nibbleIndices() = blockIndices?.takeIf { it.bits == 4 && it.size == BLOCKS }
+
     /** Expanded palette indices, or `null` for uniform sections. */
     fun decodeIndices(): ShortArray? {
         val p = blockIndices ?: return null

@@ -243,7 +243,7 @@ fn chunk_bytes(c: &Chunk) -> usize {
         .map(|s| {
             size_of::<Section>()
                 + 64
-                + s.indices.capacity() * 2
+                + s.indices.heap_bytes()
                 + s.biome_indices.capacity()
                 + (s.states.capacity() + s.biomes.capacity()) * NAME
                 + s.sky.as_ref().map_or(0, Vec::capacity)
@@ -559,7 +559,7 @@ mod tests {
         c.insert(
             0,
             Section {
-                indices: vec![0; 4096],
+                indices: crate::model::BlockIndices::Expanded(vec![0; 4096]),
                 sky: Some(vec![0; 2048]),
                 block: Some(vec![0; 2048]),
                 ..Default::default()
