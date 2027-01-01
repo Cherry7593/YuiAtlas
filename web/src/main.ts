@@ -363,7 +363,7 @@ async function start() {
   window.addEventListener('blur', onBlur, events);
 
   let last = performance.now(), lastLink = 0, lastStats = 0, lastMode = '';
-  const pose = new Float64Array(5);
+  const pose = new Float64Array(6);
   const ground: NonNullable<RenderSettings['overview']> = { keys: [], y: 64 };
   let lastMotionDraw = -Infinity;
   // What the last drawn frame looked like, field by field: comparing numbers every frame allocates nothing
@@ -462,9 +462,9 @@ async function start() {
     if (projectionChanged || overlay.needsUpdate) overlay.update(camera, renderer.clip, renderer.project, cw, ch);
     if (idle.shouldUpdateHud(now, drew, hud.needsUpdate)) hud.update(fps, hudStats, renderer.project, projectionChanged);
     if (drew && ext.listening('cameraMove') && (lastMode !== camera.mode || pose[0] !== eye[0] || pose[1] !== eye[1] ||
-        pose[2] !== eye[2] || pose[3] !== camera.yaw || pose[4] !== camera.pitch)) {
+        pose[2] !== eye[2] || pose[3] !== camera.yaw || pose[4] !== camera.pitch || pose[5] !== camera.ortho)) {
       lastMode = camera.mode;
-      pose.set(eye); pose[3] = camera.yaw; pose[4] = camera.pitch;
+      pose.set(eye); pose[3] = camera.yaw; pose[4] = camera.pitch; pose[5] = camera.ortho;
       ext.emit('cameraMove', ext.bridge.getCamera());
     }
     if (world && now - lastLink > 750) {

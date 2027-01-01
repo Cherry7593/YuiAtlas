@@ -1,10 +1,11 @@
 import { shardOf, type ShardView } from '../net/shards';
 import type { PrefetchTile } from '../net/vmapProtocol';
 import type { Camera } from '../render/camera';
+import { clamp } from '../render/math';
 import { coordKey, type CoordIndex, type MacroIndex } from './streamIndex';
 import type { StreamMemory } from './streamMemory';
 import {
-  DETAIL_RANGES, LOD_HYSTERESIS, LOD_RANGES, MACRO_LOD_RANGES, MACRO_MAX_RADIUS, MACRO_VIEW_DISTANCE,
+  DETAIL_RANGES, DIORAMA_MACRO_RADIUS, DIORAMA_MIN_RADIUS, LOD_HYSTERESIS, LOD_RANGES, MACRO_LOD_RANGES, MACRO_MAX_RADIUS, MACRO_VIEW_DISTANCE,
   MAX_DETAIL, MAX_RADIUS, RADIUS_HYSTERESIS, SUPER_CHUNK, VIEW_DISTANCE, type WorldStreamOptions,
 } from './streamOptions';
 
@@ -78,6 +79,22 @@ function viewOf(camera: Camera) {
   const eye = camera.eye(), focus = camera.focus(), fwd = camera.forward();
   const refY = camera.referenceY(eye[1]);
   return { eye, focus, fwd, refY, height: Math.max(0, eye[1] - refY), fl: Math.hypot(fwd[0], fwd[2]) };
+}
+
+/** Height the diorama's ground is assumed at (the flat 2D map's), and how far real relief may stray from it. */
+const DIORAMA_GROUND_Y = 64, DIORAMA_RELIEF = 96;
+
+/**
+ * Ground a parallel view covers: how far ahead of the focus its centre ray lands (a high focus looks far past
+ * itself) and the radius around that point reaching every screen corner.
+ */
+export function parallelFootprint(camera: Camera, aspect: number): { ahead: number; radius: number } {
+  const slope = Math.max(0.1, -Math.tan(camera.pitch)), half = camera.distance * Math.tan(camera.fov / 2);
+  const corner = half * Math.hypot(aspect, 1 / Math.sin(Math.atan(slope)));
+  return {
+    ahead: (camera.target[1] - DIORAMA_GROUND_Y) / slope,
+    radius: clamp(corner + DIORAMA_RELIEF / slope, DIORAMA_MIN_RADIUS, DIORAMA_MACRO_RADIUS),
+  };
 }
 
 /** One macro tile the opening view asks for. */
@@ -253,19 +270,24 @@ export class StreamPlanner {
   }
 
   /** Both the sharded client and the candidate scans use these same circles. */
-  view(camera: Camera, macro: boolean) {
+  view(camera: Camera, macro: boolean, aspect = 16 / 9) {
     const { eye, focus, fwd, refY, height, fl } = viewOf(camera);
-    const cx = focus[0], cz = focus[2];
-    const isFly = camera.mode === 'fly', parallel = camera.mode === 'diorama';
+    const isFly = camera.mode === 'fly', footprint = camera.mode === 'diorama' ? parallelFootprint(camera, aspect) : null;
+    const parallel = footprint !== null;
+    const cx = focus[0] + (footprint ? Math.sin(camera.yaw) * footprint.ahead : 0);
+    const cz = focus[2] - (footprint ? Math.cos(camera.yaw) * footprint.ahead : 0);
     // Anchor the detail circle on what the user is looking at (the screen-centre focus in orbit/top-down,
     // or just ahead of the lens in fly mode) rather than directly beneath the eye behind the view.
-    const dcx = isFly ? eye[0] + (fl > 1e-6 ? (fwd[0] / fl) * Math.min(height, 128) : 0) : cx;
-    const dcz = isFly ? eye[2] + (fl > 1e-6 ? (fwd[2] / fl) * Math.min(height, 128) : 0) : cz;
+    const dcx = isFly ? eye[0] + (fl > 1e-6 ? (fwd[0] / fl) * Math.min(height, 128) : 0) : focus[0];
+    const dcz = isFly ? eye[2] + (fl > 1e-6 ? (fwd[2] / fl) * Math.min(height, 128) : 0) : focus[2];
     const peakY = Math.max(refY, this.memory.topHeights.max);
-    const minTopH = Math.max(0, eye[1] - peakY);
+    // Everything in a parallel view has the same size on screen, and only detail casts and receives shadows: its
+    // detail follows the distance to the focus alone, or a wide steep view would lose both.
+    const minTopH = parallel ? 0 : Math.max(0, eye[1] - peakY);
     const reach = this.detailRanges[this.detailRanges.length - 1]! * (1 + LOD_HYSTERESIS);
     const detailRadius = macro && minTopH < reach ? Math.sqrt(reach * reach - minTopH * minTopH) : null;
-    const radius = macro ? Math.min(this.macroMaxRadius, this.macroViewDistance + 2 * height)
+    const radius = footprint ? Math.min(footprint.radius, macro ? this.macroMaxRadius : this.maxRadius)
+      : macro ? Math.min(this.macroMaxRadius, this.macroViewDistance + 2 * height)
       : Math.min(this.maxRadius, this.viewDistance + height);
     const outer = radius * (1 + RADIUS_HYSTERESIS);
     return { eye, fwd, refY, height, fl, cx, cz, dcx, dcz, isFly, parallel, macro, detailRadius, radius, outer };
@@ -303,9 +325,9 @@ export class StreamPlanner {
             const was = prev.get(coord);
             const resident = residents.get(coord);
             const topY = Math.max(refY, this.memory.topHeights.get(scX, scZ) ?? refY);
-            const topH = Math.max(0, eye[1] - topY);
+            const topH = parallel ? 0 : Math.max(0, eye[1] - topY);
             const focusD = superChunkDistance(dcx, dcz, topH, scX, scZ);
-            const d = isFly ? focusD : Math.max(focusD, superChunkDistance(eye[0], eye[2], topH, scX, scZ) * 0.55);
+            const d = isFly || parallel ? focusD : Math.max(focusD, superChunkDistance(eye[0], eye[2], topH, scX, scZ) * 0.55);
             const lod = pickLod(d, was?.lod ?? (resident && resident.lod < bands ? resident.lod : undefined), this.detailRanges);
             if (lod >= bands) return;
             near.push({ coord, scX, scZ, lod, priority: d });

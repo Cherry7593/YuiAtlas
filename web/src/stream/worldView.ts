@@ -3,13 +3,13 @@ import type { VmapClient } from '../net/vmapClient';
 import type { Camera } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import { OVERVIEW_ONLY_HEIGHT, OVERVIEW_PLANE_Y, terrainAlpha, type OverviewLayer } from './overviewLayer';
-import { MACRO_MAX_RADIUS, OVERVIEW_MACRO_RADIUS, OVERVIEW_MAX_MACRO_LOD, type WorldStreamOptions } from './streamOptions';
+import { DIORAMA_MACRO_RADIUS, MACRO_MAX_RADIUS, OVERVIEW_MACRO_RADIUS, OVERVIEW_MAX_MACRO_LOD, type WorldStreamOptions } from './streamOptions';
 import { firstViewMoved, firstViewPlan, type FirstViewPlan } from './streamPlanner';
 import type { WorldStream } from './worldStream';
 
 const overviewOptions = { macroMaxRadius: OVERVIEW_MACRO_RADIUS, maxMacroLod: OVERVIEW_MAX_MACRO_LOD };
-/** No horizon hides the flat 2D map in a parallel view: coarser 3D fills the screen where LOD1 ends. */
-const dioramaOptions = { macroMaxRadius: OVERVIEW_MACRO_RADIUS, maxMacroLod: undefined };
+/** No horizon hides the flat 2D map in a parallel view: 3D fills its whole footprint, coarser where LOD1 ends. */
+const dioramaOptions = { macroMaxRadius: DIORAMA_MACRO_RADIUS, maxMacroLod: undefined };
 const legacyOptions = { macroMaxRadius: MACRO_MAX_RADIUS, maxMacroLod: undefined };
 
 /** Coordinates the opening prefetch, 2D ground plane and 3D stream for one client lifetime. */
@@ -70,7 +70,7 @@ export class WorldView {
     if (this.alpha === 0 && this.prefetch) this.cancelPrefetch();
     // An empty mesh queue is not a settled view while the first atlas is still loading.
     if (!resourcesReady) return ov;
-    if (this.alpha > 0) stream.update(camera, now);
+    if (this.alpha > 0) stream.update(camera, now, width / Math.max(1, height));
 
     // An empty view settles too: a queued publication may add its very first shard.
     if (this.firstView && client.state === 'ready') {

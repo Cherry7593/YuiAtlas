@@ -256,12 +256,12 @@ export function createDrawLists(geo: Geometry, eye: Vec3, fwd: Vec3) {
     forgetChanges();
   }
 
-  function prepare(visible: Set<string>, vp: Mat4, now: number, addCaster: ((c: ChunkBuffer) => void) | null): boolean {
+  function prepare(visible: Set<string>, vp: Mat4, now: number, addCaster: ((c: ChunkBuffer) => void) | null, centre = eye): boolean {
     animated = false;
     frustumPlanes(vp, frustum);
     viewed.reset(); macros.reset();
     mask.fill(0); fadeMask.fill(0);
-    mox = Math.floor(eye[0] / 64) - MASK / 2; moz = Math.floor(eye[2] / 64) - MASK / 2;
+    mox = Math.floor(centre[0] / 64) - MASK / 2; moz = Math.floor(centre[2] / 64) - MASK / 2;
     updateFades(visible, now);
 
     for (const key of visible) {

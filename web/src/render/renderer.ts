@@ -254,7 +254,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
         shadowRadiusFor(camera.mode, focusDistance));
       const now = clock();
       // At altitude, let outstanding cross-fades release retired buffers, then skip all terrain traversal.
-      if (terrainSteps || lists.fading) animated = lists.prepare(visible, vp, now, addCaster) && terrainSteps > 0;
+      if (terrainSteps || lists.fading) animated = lists.prepare(visible, vp, now, addCaster, camera.mode === 'diorama' ? focus : e) && terrainSteps > 0;
       stats.chunks = viewed.n + macros.n;
       stats.macroChunks = macros.n;
       if (terrainSteps) {

@@ -12,10 +12,10 @@ import { blendedNear, blendedProjection, boxVisible, frustumPlanes, invert, mat4
 import { depthRange, initRenderer, type RenderSettings } from '../src/render/renderer';
 import { SHADOW_RADIUS, SHADOW_RADIUS_WIDE, shadowRadiusFor } from '../src/render/webgl2/lighting';
 import { OVERVIEW_BLEND_HEIGHT, OVERVIEW_MAX_TILES, planOverview, viewOfCamera, type OverviewLayer } from '../src/stream/overviewLayer';
-import { CoordIndex } from '../src/stream/streamIndex';
+import { CoordIndex, MacroIndex } from '../src/stream/streamIndex';
 import { StreamMemory } from '../src/stream/streamMemory';
-import { OVERVIEW_MACRO_RADIUS } from '../src/stream/streamOptions';
-import { StreamPlanner } from '../src/stream/streamPlanner';
+import { DIORAMA_MACRO_RADIUS, OVERVIEW_MACRO_RADIUS, STREAM_QUALITY_PRESETS } from '../src/stream/streamOptions';
+import { parallelFootprint, StreamPlanner } from '../src/stream/streamPlanner';
 import { WorldView } from '../src/stream/worldView';
 import type { WorldStream } from '../src/stream/worldStream';
 import { noteContextLoss, takeSavedPose } from '../src/ui/contextRecovery';
@@ -149,6 +149,36 @@ describe('diorama camera', () => {
     expect(c.pitch).toBeLessThanOrEqual(DIORAMA_PITCH_MAX);
   });
 
+  it('reaches its own pose when the compass, a hop or a world switch replaces the animation', () => {
+    const interrupts: [string, (c: Camera) => void][] = [
+      ['compass', c => c.resetNorth()], ['hop', c => c.flyTo([50, 64, 50])], ['double click', c => c.focusOn([50, 64, 50])],
+      ['world', c => c.jumpTo([9, 64, 9], START_DISTANCE)],
+    ];
+    for (const [name, act] of interrupts) for (const from of ['orbit', 'top', 'fly'] as const) {
+      const t = clock(), c = new Camera();
+      c.jumpTo([0, 64, 0], 3000);
+      if (from !== 'orbit') { c.setMode(from); t.run(c, 1200); }
+      if (from === 'fly') c.pitch = 30 * DEG; // looking up at the sky
+      c.setMode('diorama'); t.run(c, 200);
+      act(c); t.run(c, 1500);
+      expect(c.distance, `${name} ${from}`).toBeLessThanOrEqual(DIORAMA_MAX_DISTANCE);
+      expect(c.pitch, `${name} ${from}`).toBeCloseTo(DIORAMA_PITCH, 9);
+      expect([c.fov / DEG, c.ortho, c.moving].map(v => typeof v === 'number' ? +v.toFixed(6) : v)).toEqual([55, 1, false]);
+    }
+  });
+
+  it('keeps the scale on screen when a drag interrupts the fov change from 2D', () => {
+    const t = clock(), c = new Camera();
+    c.jumpTo([0, 64, 0], 400);
+    c.setMode('top'); t.run(c, 1200);
+    c.setMode('diorama'); t.run(c, 200);
+    const span = c.distance * Math.tan(c.fov / 2);
+    expect(c.fov).toBeLessThan(50 * DEG);
+    c.cancelAnimation();
+    expect(c.fov / DEG).toBeCloseTo(55, 9);
+    expect(c.distance * Math.tan(c.fov / 2)).toBeCloseTo(span, 6);
+  });
+
   it('survives a lost context and clamps a tampered pose', () => {
     const data = new Map<string, string>();
     const store = { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => { data.set(k, v); }, removeItem: (k: string) => { data.delete(k); } };
@@ -173,13 +203,14 @@ describe('diorama ground and rays', () => {
       r.draw(c, settings, new Set());
       for (const [px, py] of [[0, 0], [-790, 440], [790, -440], [300, 445]] as const) {
         const p = c.groundPoint(px, py, H);
-        if (!p) { expect(blend).toBeLessThan(1); continue; }
+        // Only a flat, still mostly perspective view has sky (or ground beyond reach) at its top edge.
+        if (!p) { expect([pitch, blend < 0.5, py < 0]).toEqual([-25, true, true]); continue; }
         expect(p[1]).toBe(64);
         const ray = r.ray(W / 2 + px, H / 2 + py)!, t = (64 - ray.o[1]) / ray.d[1];
         expect(ray.o[0] + ray.d[0] * t).toBeCloseTo(p[0], 1);
         expect(ray.o[2] + ray.d[2] * t).toBeCloseTo(p[2], 1);
-        const at = r.project(p);
-        if (!at) { expect(blend).toBeLessThan(1); continue; }
+        const at = r.project(p)!, clip = r.clip(p)!;
+        expect((clip[0] / clip[3] + 1) * W / 2).toBeCloseTo(at[0], 6);
         expect(at[0]).toBeCloseTo(W / 2 + px, 1);
         expect(at[1]).toBeCloseTo(H / 2 + py, 1);
       }
@@ -240,6 +271,49 @@ describe('diorama frame', () => {
     }
   });
 
+  it('centres the detail mask on the focus, so detail far ahead of the eye still hides the macro base', () => {
+    const { fake, r } = renderer(), c = diorama([32, 64, 32], DIORAMA_MAX_DISTANCE, 0, DIORAMA_PITCH_MAX);
+    const tile = (scale: number) => {
+      const w = new VertexWriter(4), v = w.beginQuad(), m = emptyMesh(0, 0, scale > 1 ? 1 : 0);
+      [[0, 0], [0, 64], [64, 64], [64, 0]].forEach(([a, b], k) => w.vertex(v + k, a!, 64, b!, 0, 0, -1, 0, 0xffffff, 255, 255, 0, 1, 0));
+      m.solid = { vertices: w.take(), quads: 1 }; m.minY = m.maxY = 64; m.unitScale = scale;
+      return m;
+    };
+    r.put('macro', tile(8));
+    r.draw(c, settings, new Set(['macro']));
+    const origin = fake.calls.filter(k => (k.args[0] as { name?: string } | null)?.name === 'uMaskOrigin').at(-1)!.args as number[];
+    expect([origin[1]! + c.eye()[0], origin[2]! + c.eye()[2]].map(v => Math.round(v / 64))).toEqual([-16, -16]);
+  });
+
+  it('picks real blocks, also behind the eye plane', () => {
+    const { fake, r } = renderer(), stored = new Map<object, Uint8Array>();
+    let bound: object = {};
+    const real = fake.gl, k = real as unknown as Record<string, number>;
+    const gl = new Proxy(real, { get: (target, key) =>
+      key === 'bindBuffer' ? (type: number, b: object) => { if (type === k.ARRAY_BUFFER) bound = b; }
+        : key === 'bufferData' ? (type: number, data: Uint8Array) => { if (type === k.ARRAY_BUFFER) stored.set(bound, data.slice()); }
+          : key === 'getBufferSubData' ? (_t: number, _at: number, out: Uint8Array) => { out.set(stored.get(bound)!); }
+            : Reflect.get(target, key) as unknown });
+    r.dispose();
+    const live = initRenderer({ width: 0, height: 0, clientWidth: W, clientHeight: H } as HTMLCanvasElement, gl, { now: () => 0 });
+    const roof = (scX: number, scZ: number, y: number) => {
+      const w = new VertexWriter(4), v = w.beginQuad(), m = emptyMesh(scX, scZ, 0);
+      [[0, 0], [0, 64], [64, 64], [64, 0]].forEach(([a, b], i) => w.vertex(v + i, a!, y, b!, 0, 0, -1, 0, 0xffffff, 255, 255, 0, 1, 0));
+      m.solid = { vertices: w.take(), quads: 1 }; m.minY = m.maxY = y;
+      return m;
+    };
+    live.put('ground', roof(0, 0, 64)); live.put('tower', roof(0, 4, 320));
+    const c = diorama([32, 64, 32], 200, 0);
+    live.draw(c, settings, new Set(['ground', 'tower']));
+    for (const p of [[32, 64, 32], [20, 64, 50], [32, 320, 300]] as Vec3[]) {
+      const [x, y] = live.project(p)!, hit = live.pick(x, y)!;
+      expect(hit.kind).toBe('exact');
+      hit.point.forEach((v, i) => expect(Math.abs(v - p[i]!)).toBeLessThan(0.05));
+    }
+    const eye = c.eye(), f = c.forward();
+    expect((32 - eye[0]) * f[0] + (320 - eye[1]) * f[1] + (300 - eye[2]) * f[2]).toBeLessThan(0);
+  });
+
   it('gives the sky the perspective directions of the same pose and the water one view direction', () => {
     const { fake, r } = renderer(), c = diorama();
     const uniform = (name: string) => fake.calls.filter(k => (k.args[0] as { name?: string } | null)?.name === name).at(-1)!.args;
@@ -278,6 +352,11 @@ describe('diorama frame', () => {
     expect([r.stats.shadowPasses, r.stats.shadowDrawCalls]).toEqual([2, 2]);
     r.draw(diorama([4, 64, 3], 500), lit, visible);
     expect(r.stats.shadowPasses).toBe(2);
+    // Same casters and anchor, at rest: the radius alone invalidates the map.
+    visible.delete('far'); r.draw(diorama([0, 64, 0], 150), lit, visible);
+    const passes = r.stats.shadowPasses;
+    r.draw(diorama([0, 64, 0], 400), lit, visible);
+    expect([r.stats.shadowPasses, r.stats.shadowDrawCalls]).toEqual([passes + 1, 1]);
   });
 });
 
@@ -295,11 +374,46 @@ describe('diorama streaming', () => {
     }
   });
 
-  it('stays below the 2D blend and inside the 3D radius at its widest, up to 21:9', () => {
+  it('covers the ground in every screen corner with 3D, from phones to 32:9 and from high focus points', () => {
     expect(DIORAMA_MAX_DISTANCE).toBeLessThan(OVERVIEW_BLEND_HEIGHT);
-    const c = diorama([0, 64, 0], DIORAMA_MAX_DISTANCE, 0, DIORAMA_PITCH_MAX);
-    const p = c.groundPoint(H * 21 / 9 / 2, -H / 2, H)!;
-    expect(Math.hypot(p[0], p[2])).toBeLessThan(OVERVIEW_MACRO_RADIUS);
+    const index = new MacroIndex();
+    for (let x = -640; x <= 640; x += 8) for (let z = -640; z <= 640; z += 8) index.add(x, z);
+    for (const quality of ['fast', 'fancy', 'ultra'] as const) {
+      const planner = new StreamPlanner({ ...STREAM_QUALITY_PRESETS[quality], macroMaxRadius: DIORAMA_MACRO_RADIUS, maxMacroLod: undefined }, new StreamMemory({}));
+      for (const aspect of [9 / 19.5, 16 / 9, 32 / 9]) for (const pitch of [-25, -35, -89]) for (const yaw of [0, 0.4, 0.785]) for (const y of [64, 320, 700]) {
+        const c = diorama([100, y, -100], DIORAMA_MAX_DISTANCE, yaw, pitch * DEG);
+        const tiles = [...planner.planMacro(planner.view(c, true, aspect), index, new Map(), new Map()).values()];
+        expect(tiles.length).toBeLessThan(90);
+        const ground = (x: number, up: number) => { // the same screen ray, on the plane y = 64
+          const p = c.groundPoint(x, up, H)!, f = c.forward(), t = (64 - y) / f[1];
+          return [p[0] + f[0] * t, p[2] + f[2] * t] as const;
+        };
+        for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+          const [x, z] = ground(sx * aspect * H / 2, sy * H / 2);
+          expect(tiles.some(w => { const s = w.span * 64; return x >= w.mx * s && x < (w.mx + 1) * s && z >= w.mz * s && z < (w.mz + 1) * s; }),
+            `${quality} ${aspect} ${pitch} ${yaw} ${y}`).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('keeps shadow-casting detail around the focus at every tilt, within the same cap as 3D', () => {
+    const index = new CoordIndex(Array.from({ length: 1600 }, (_, i) => [i % 40 - 20, Math.floor(i / 40) - 20] as const));
+    for (const quality of ['fancy', 'ultra'] as const) for (const pitch of [-25, -35, -89]) {
+      const preset = STREAM_QUALITY_PRESETS[quality], planner = new StreamPlanner(preset, new StreamMemory({}));
+      const wants = planner.planDetail(planner.view(diorama([32, 64, 32], DIORAMA_MAX_DISTANCE, 0, pitch * DEG), true), index, new Map(), new Map());
+      expect(wants.size).toBe(preset.maxDetail);
+      for (const w of wants.values()) expect(Math.hypot(w.scX, w.scZ)).toBeLessThan(9);
+    }
+  });
+
+  it('asks a server without /macro for the screen footprint only', () => {
+    const planner = new StreamPlanner({}, new StreamMemory({}));
+    const c = diorama([0, 64, 0], 200, 0, -89 * DEG), view = planner.view(c, false, 9 / 19.5);
+    expect(view.radius).toBe(parallelFootprint(c, 9 / 19.5).radius);
+    expect(view.radius).toBe(768);
+    const wide = diorama([0, 64, 0], DIORAMA_MAX_DISTANCE, 0, -89 * DEG);
+    expect(planner.view(wide, false).radius).toBeLessThan(800);
   });
 
   it('asks for the detail at the bottom edge, which lies behind the eye', () => {
@@ -321,7 +435,7 @@ describe('diorama streaming', () => {
     expect(setOptions.mock.lastCall![0]).toStrictEqual({ macroMaxRadius: OVERVIEW_MACRO_RADIUS, maxMacroLod: 1 });
     c.restore({ ...c.capture(), mode: 'diorama', distance: DIORAMA_MAX_DISTANCE, pitch: -89 * DEG });
     view.update(16, W, H, 'overworld'); view.update(32, W, H, 'overworld');
-    expect(setOptions.mock.lastCall![0]).toStrictEqual({ macroMaxRadius: OVERVIEW_MACRO_RADIUS, maxMacroLod: undefined });
+    expect(setOptions.mock.lastCall![0]).toStrictEqual({ macroMaxRadius: DIORAMA_MACRO_RADIUS, maxMacroLod: undefined });
     expect([setOptions.mock.calls.length, view.alpha]).toEqual([2, 1]);
     c.restore({ ...c.capture(), mode: 'orbit' });
     view.update(48, W, H, 'overworld');
@@ -340,12 +454,13 @@ describe('diorama wiring', () => {
     const press = (code: string) => {
       const e = Object.assign(new Event('keydown', { cancelable: true }), { code, key: code.at(-1), repeat: false });
       Object.defineProperty(e, 'target', { value: body });
+      set.mockClear();
       doc.dispatchEvent(e);
-      return set.mock.lastCall?.[0];
+      return set.mock.calls;
     };
     const buttons = [...html.matchAll(/data-mode="(\w+)"[^>]*aria-keyshortcuts="(\d)"/g)].map(m => [m[2], m[1]]);
     expect(buttons).toEqual([['1', 'orbit'], ['2', 'top'], ['3', 'fly'], ['4', 'diorama']]);
-    for (const [key, mode] of buttons) for (const row of ['Digit', 'Numpad']) expect(press(row + key)).toBe(mode);
+    for (const [key, mode] of buttons) for (const row of ['Digit', 'Numpad']) expect(press(row + key)).toEqual([[mode]]);
     abort.abort();
   });
 

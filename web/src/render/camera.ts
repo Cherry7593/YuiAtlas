@@ -62,8 +62,7 @@ export const DIORAMA_PITCH_MAX = -25 * DEG;
 export const DIORAMA_ENTRY_DISTANCE = 420;
 /**
  * Zoom ceiling of the diorama (it shows `2 · distance · tan(fov / 2)` blocks vertically). Even straight down the eye
- * stays below `OVERVIEW_BLEND_HEIGHT`, so 3D never dissolves into the flat 2D map, and at the flattest pitch the
- * corners of a 21:9 screen stay inside `OVERVIEW_MACRO_RADIUS`.
+ * stays below `OVERVIEW_BLEND_HEIGHT`, so 3D never dissolves into the flat 2D map.
  */
 export const DIORAMA_MAX_DISTANCE = 640;
 /** Duration of the perspective ↔ orthographic blend (s). */
@@ -264,6 +263,15 @@ export class Camera {
 
   private animateTo(to: Partial<Pose>, dur = 900): void {
     const from = this.pose();
+    if (this.mode === 'diorama') {
+      // A hop or compass click on the way in replaces that animation: take over where it was heading, within the
+      // diorama's range, or the view would rest at whatever far, flat or narrow pose it had reached.
+      const rest = this.anim?.to ?? from;
+      to = {
+        target: to.target, yaw: to.yaw ?? rest.yaw, fov: ORBIT_FOV,
+        pitch: Math.min(to.pitch ?? rest.pitch, DIORAMA_PITCH_MAX), distance: Math.min(to.distance ?? rest.distance, this.ceiling),
+      };
+    }
     let yaw = to.yaw ?? from.yaw;
     while (yaw - from.yaw > Math.PI) yaw -= 2 * Math.PI;
     while (yaw - from.yaw < -Math.PI) yaw += 2 * Math.PI;
@@ -281,9 +289,11 @@ export class Camera {
   cancelAnimation(): void {
     if (!this.anim) return;
     this.anim = null;
+    if (this.mode !== 'diorama') { this.settle(); return; }
+    // Interrupted on the way in: trade a leftover fov for distance (same scale on screen), then keep easing into range.
+    this.distance = Math.max(MIN_DISTANCE, this.distance * Math.tan(this.fov / 2) / Math.tan(ORBIT_FOV / 2));
+    this.fov = ORBIT_FOV;
     this.settle();
-    if (this.mode !== 'diorama') return;
-    // Interrupted on the way in from a far or flat view: keep easing into the diorama's own range.
     this.goal.distance = Math.min(this.goal.distance, this.ceiling);
     this.goal.pitch = Math.min(this.goal.pitch, DIORAMA_PITCH_MAX);
   }
@@ -367,6 +377,10 @@ export class Camera {
   }
 
   jumpTo(p: Vec3, distance = this.distance): void {
+    if (this.mode === 'diorama') {
+      this.pitch = Math.min(this.anim?.to.pitch ?? this.pitch, DIORAMA_PITCH_MAX);
+      this.fov = ORBIT_FOV;
+    }
     this.anim = null;
     this.groundY = p[1];
     this.target = [...p];
