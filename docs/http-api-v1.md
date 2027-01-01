@@ -770,7 +770,7 @@ atlas.putMarkerSet("world", "roads", MarkerSetSpec("roads", "道路", "yuiroad",
 | 成员 | 说明 |
 |---|---|
 | `getWorld(): string \| null` / `getWorlds(): WorldMeta[]` | 当前世界 id / 世界列表（同 `/meta` 的 `worlds`） |
-| `getCamera()` | `{ mode, x, y, z, yaw, pitch, distance }`：`mode` 为 `orbit` \| `top` \| `fly`；坐标为环绕焦点（飞行模式为眼点）；`yaw`、`pitch` 为角度（度），`yaw` 0 朝北（-Z）、顺时针为正 |
+| `getCamera()` | `{ mode, x, y, z, yaw, pitch, distance }`：`mode` 为 `orbit` \| `top` \| `fly` \| `diorama`；坐标为环绕焦点（飞行模式为眼点）；`yaw`、`pitch` 为角度（度），`yaw` 0 朝北（-Z）、顺时针为正 |
 | `flyTo(x, y, z, distance?)` | 平滑飞到某点；坐标非有限数抛 `TypeError` |
 | `selectWorld(worldId)` | 切换到已知世界，未知 id 忽略 |
 | `project(x, y, z): [number, number] \| null` | 世界坐标 → 视口 CSS 像素，不在画面内为 `null` |
