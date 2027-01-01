@@ -88,7 +88,7 @@
   --top: max(16px, env(safe-area-inset-top)); --bottom: max(16px, env(safe-area-inset-bottom));
   --bar: 48px; /* height of the top-left brand and the top-right tool bar */
   --dock-h: 48px; /* bottom-centre view-mode dock */
-  --dock-w: 390px; /* its widest footprint at this breakpoint; the telemetry strip stops short of it */
+  --dock-w: 484px; /* its widest footprint at this breakpoint; the telemetry strip stops short of it */
   --tele-h: 48px; /* bottom-left telemetry strip */
   --pad-h: 100px; /* touch flight pad (two 44px rows) */
   --reserve: 112px; /* bottom-right zoom: drawers end above it */

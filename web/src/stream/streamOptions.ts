@@ -29,6 +29,10 @@ export const MACRO_MAX_RADIUS = 9000;
 /** Let the 2D overview fill the far field instead of streaming coarse macro tiles. */
 export const OVERVIEW_MACRO_RADIUS = 1400;
 export const OVERVIEW_MAX_MACRO_LOD = 1;
+/** Candidate radius limit of the diorama, which asks for its screen footprint only: fits 32:9 at the widest, flattest view. */
+export const DIORAMA_MACRO_RADIUS = 1800;
+/** Smallest diorama radius, so panning a close view finds its surroundings loaded. */
+export const DIORAMA_MIN_RADIUS = 768;
 /** Concurrent macro tile tasks (fetch + mesh); HTTP/2 multiplexes the requests over one connection. */
 export const MAX_MACRO_TASKS = 12;
 export const MACRO_BUDGET_BYTES = 256 * 1024 * 1024;

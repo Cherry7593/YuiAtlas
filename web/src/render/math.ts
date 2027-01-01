@@ -36,6 +36,29 @@ export function perspective(out: Mat4, fovy: number, aspect: number, near: numbe
   return out;
 }
 
+/**
+ * Projection between `perspective` (`blend` 0) and orthographic (1). Every blend frames the same area at depth `focus`,
+ * so switching never changes the scale there: the viewpoint only retreats to infinity. Clip w is
+ * `(1 - blend) · depth + blend · focus`; at 1 this is `ortho` with half height `focus · tan(fovy / 2)`, times `focus`.
+ */
+export function blendedProjection(out: Mat4, fovy: number, aspect: number, near: number, far: number, focus: number, blend: number): Mat4 {
+  perspective(out, fovy, aspect, near, far);
+  if (!blend) return out;
+  const keep = 1 - blend, shift = blend * focus;
+  const wn = keep * near + shift, wf = keep * far + shift, k = (wf + wn) / (far - near);
+  out[10] = -k;
+  out[11] = -keep;
+  out[14] = -wn - k * near;
+  out[15] = shift;
+  return out;
+}
+
+/** Near plane for `blendedProjection`: follows the retreating viewpoint, at most `limit` blocks behind the eye. */
+export function blendedNear(near: number, focus: number, blend: number, limit: number): number {
+  if (!blend) return near;
+  return blend < 1 ? Math.max(-limit, near - 0.95 * focus * blend / (1 - blend)) : -limit;
+}
+
 export function ortho(out: Mat4, l: number, r: number, b: number, t: number, n: number, f: number): Mat4 {
   out.fill(0);
   out[0] = 2 / (r - l);

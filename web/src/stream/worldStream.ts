@@ -48,7 +48,7 @@ export class WorldStream {
   private index: CoordIndex | null = null;
   private bytes = 0;
   private lastPlan = -Infinity;
-  private readonly planned = { x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, distance: NaN, mode: '', macro: false, lx: 0, lz: 0 };
+  private readonly planned = { x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, distance: NaN, mode: '', macro: false, lx: 0, lz: 0, aspect: 0 };
   /** Set once `/macro` turned out unavailable: the detail layer alone streams every LOD from then on. */
   private macroOff = false;
   private macroIndex: MacroIndex | null = null;
@@ -215,7 +215,8 @@ export class WorldStream {
     return this.client.sharded ? this.client.dimension : this.client.header?.dimension ?? -1;
   }
 
-  update(camera: Camera, now: number): void {
+  /** `aspect`: viewport width / height; only the diorama's footprint depends on it. */
+  update(camera: Camera, now: number, aspect = 16 / 9): void {
     if (this.session.disposed) return;
     this.session.beginFrame(now);
     if (this.client.state === 'missing' &&
@@ -242,12 +243,12 @@ export class WorldStream {
       const [lx, lz] = this.lookahead;
       if (this.session.dirty || now >= this.session.replanAt || p.macro !== macro || p.mode !== camera.mode ||
           p.x !== pos[0] || p.y !== pos[1] || p.z !== pos[2] || p.yaw !== camera.yaw || p.pitch !== camera.pitch ||
-          p.distance !== camera.distance || p.lx !== lx || p.lz !== lz) {
+          p.distance !== camera.distance || p.lx !== lx || p.lz !== lz || (p.mode === 'diorama' && p.aspect !== aspect)) {
         this.session.dirty = false;
         this.session.replanAt = Infinity;
         p.x = pos[0]; p.y = pos[1]; p.z = pos[2]; p.yaw = camera.yaw; p.pitch = camera.pitch;
-        p.distance = camera.distance; p.mode = camera.mode; p.macro = macro; p.lx = lx; p.lz = lz;
-        this.plan(camera, now);
+        p.distance = camera.distance; p.mode = camera.mode; p.macro = macro; p.lx = lx; p.lz = lz; p.aspect = aspect;
+        this.plan(camera, now, aspect);
       } else if (this.client.sharded) this.client.tickShards?.(now);
       // Recovery and pressure timers must keep ticking even when the camera is at rest.
       if (this.memory.govern(now, macro, this.finished.bytes, this.macroFinished.bytes)) this.session.dirty = true;
@@ -415,9 +416,9 @@ export class WorldStream {
     for (const k of this.macro.residents.keys()) this.dropMacro(k);
   }
 
-  private plan(camera: Camera, now: number): void {
+  private plan(camera: Camera, now: number, aspect: number): void {
     const macro = this.macroActive;
-    const view = this.planner.view(camera, macro);
+    const view = this.planner.view(camera, macro, aspect);
     // Synchronous shard changes (e.g. evictions) must land in the indexes before candidate selection.
     if (this.client.sharded) this.client.planShards(this.planner.shardViews(view), now);
     const wants = this.planner.planDetail(view, this.index!, this.wants, this.detail.residents);

@@ -20,12 +20,12 @@
 
 /* ── Responsive ────────────────────────────────────────────────────────── */
 @media (max-width: 1280px) {
-  :root { --dock-w: 344px; }
+  :root { --dock-w: 432px; }
   .seg kbd { display: none; }
 }
 /* Dock keeps only the active mode's label, then goes icon-only. */
 @media (max-width: 1100px) {
-  :root { --dock-w: 220px; }
+  :root { --dock-w: 256px; }
   .seg button[aria-pressed=false] .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .seg button[aria-pressed=false] { padding-inline: 0; }
 }

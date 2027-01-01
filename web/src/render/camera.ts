@@ -1,5 +1,5 @@
 /**
- * Dual-mode camera (orbit / free-fly) plus a top-down preset.
+ * Dual-mode camera (orbit / free-fly) plus a top-down preset and an orthographic diorama.
  *
  * Orbit and top views are damped BlueMap-style: input edits a goal pose (`goal`) and `update()` eases the
  * rendered pose toward it with frame-rate independent exponential smoothing (`1 - exp(-k·dt)`). A released
@@ -8,7 +8,9 @@
  */
 import { clamp, copyVec3, length, lerp, type Vec3 } from './math';
 
-export type ViewMode = 'orbit' | 'top' | 'fly';
+const VIEW_MODES = ['orbit', 'top', 'fly', 'diorama'] as const;
+export type ViewMode = typeof VIEW_MODES[number];
+export const isViewMode = (v: unknown): v is ViewMode => (VIEW_MODES as readonly unknown[]).includes(v);
 
 interface Pose {
   target: Vec3;
@@ -51,6 +53,20 @@ export const LEGACY_MAX_DISTANCE = 6000;
 export const AUTO_TOP_START = 950;
 /** …to straight down (reached at this distance: the camera is then above the 2D-only height). */
 export const AUTO_TOP_END = 1500;
+/** Diorama: the classic isometric view (all three cube axes equally long on screen)… */
+export const DIORAMA_PITCH = -Math.atan(Math.SQRT1_2);
+export const DIORAMA_YAW = 45 * DEG;
+/** …never flatter than this: a parallel view toward the horizon has no end, and the 3D radius does. */
+export const DIORAMA_PITCH_MAX = -25 * DEG;
+/** Entering from farther away moves in to here, where LOD0 and the wide shadow map fill most of the screen. */
+export const DIORAMA_ENTRY_DISTANCE = 420;
+/**
+ * Zoom ceiling of the diorama (it shows `2 · distance · tan(fov / 2)` blocks vertically). Even straight down the eye
+ * stays below `OVERVIEW_BLEND_HEIGHT`, so 3D never dissolves into the flat 2D map.
+ */
+export const DIORAMA_MAX_DISTANCE = 640;
+/** Duration of the perspective ↔ orthographic blend (s). */
+const ORTHO_BLEND_S = 0.5;
 /** Smoothing rates (1/s): position + zoom, angles. */
 const K_MOVE = 13;
 const K_TURN = 16;
@@ -87,6 +103,8 @@ export class Camera {
   distance = START_DISTANCE;
   fov = ORBIT_FOV;
   flyPos: Vec3 = [0, 100, 0];
+  /** Rendered projection: 0 perspective, 1 orthographic (diorama), in between while switching; see `blendedProjection`. */
+  ortho = 0;
   near = 0.5;
   /** Current zoom ceiling: `MAX_DISTANCE`, or `LEGACY_MAX_DISTANCE` once the 2D overview turned out unavailable. */
   maxDistance = MAX_DISTANCE;
@@ -109,6 +127,20 @@ export class Camera {
   /** Reference plane for the HUD, terrain streaming and the overview blend. */
   referenceY(eyeY: number): number {
     return this.mode === 'fly' ? Math.min(eyeY, 64) : this.target[1];
+  }
+
+  /** Zoom ceiling of the current mode. */
+  private get ceiling(): number {
+    return this.mode === 'diorama' ? Math.min(DIORAMA_MAX_DISTANCE, this.maxDistance) : this.maxDistance;
+  }
+
+  /** Where `ortho` is heading. */
+  private get orthoGoal(): number {
+    return this.mode === 'diorama' ? 1 : 0;
+  }
+
+  private get flattestPitch(): number {
+    return this.mode === 'diorama' ? DIORAMA_PITCH_MAX : -2 * DEG;
   }
 
   /** Far plane: the whole view plus its fogged horizon (fog ends at 1.8 × distance + 2800). */
@@ -177,7 +209,7 @@ export class Camera {
 
   /** True while the damped pose, inertia or an animation is still moving. */
   get moving(): boolean {
-    if (this.anim) return true;
+    if (this.anim || this.ortho !== this.orthoGoal) return true;
     const g = this.goal;
     return Math.abs(g.distance - this.distance) > SETTLED * this.distance || Math.abs(wrap(g.yaw - this.yaw)) > SETTLED ||
       Math.abs(g.pitch - this.pitch) > SETTLED || Math.hypot(g.target[0] - this.target[0], g.target[1] - this.target[1], g.target[2] - this.target[2]) > SETTLED ||
@@ -212,14 +244,15 @@ export class Camera {
    */
   restore(p: CameraPose): boolean {
     const numbers = [...p.target, ...p.flyPos, p.distance, p.yaw, p.pitch, p.fov];
-    if (!['orbit', 'top', 'fly'].includes(p.mode) || numbers.length !== 10 || !numbers.every(Number.isFinite)) return false;
+    if (!isViewMode(p.mode) || numbers.length !== 10 || !numbers.every(Number.isFinite)) return false;
     this.anim = null;
     this.mode = p.mode;
+    this.ortho = this.orthoGoal;
     this.target = [p.target[0], p.target[1], p.target[2]];
     this.flyPos = [p.flyPos[0], p.flyPos[1], p.flyPos[2]];
-    this.distance = clamp(p.distance, MIN_DISTANCE, this.maxDistance);
+    this.distance = clamp(p.distance, MIN_DISTANCE, this.ceiling);
     this.yaw = wrap(p.yaw);
-    this.pitch = clamp(p.pitch, PITCH_MIN, PITCH_MAX);
+    this.pitch = clamp(p.pitch, PITCH_MIN, p.mode === 'diorama' ? DIORAMA_PITCH_MAX : PITCH_MAX);
     this.fov = clamp(p.fov, 10 * DEG, 120 * DEG);
     this.groundY = this.target[1];
     this.pitchFollowsZoom = false;
@@ -230,6 +263,15 @@ export class Camera {
 
   private animateTo(to: Partial<Pose>, dur = 900): void {
     const from = this.pose();
+    if (this.mode === 'diorama') {
+      // A hop or compass click on the way in replaces that animation: take over where it was heading, within the
+      // diorama's range, or the view would rest at whatever far, flat or narrow pose it had reached.
+      const rest = this.anim?.to ?? from;
+      to = {
+        target: to.target, yaw: to.yaw ?? rest.yaw, fov: ORBIT_FOV,
+        pitch: Math.min(to.pitch ?? rest.pitch, DIORAMA_PITCH_MAX), distance: Math.min(to.distance ?? rest.distance, this.ceiling),
+      };
+    }
     let yaw = to.yaw ?? from.yaw;
     while (yaw - from.yaw > Math.PI) yaw -= 2 * Math.PI;
     while (yaw - from.yaw < -Math.PI) yaw += 2 * Math.PI;
@@ -247,13 +289,22 @@ export class Camera {
   cancelAnimation(): void {
     if (!this.anim) return;
     this.anim = null;
+    if (this.mode !== 'diorama') { this.settle(); return; }
+    // Interrupted on the way in: trade a leftover fov for distance (same scale on screen), then keep easing into range.
+    this.distance = Math.max(MIN_DISTANCE, this.distance * Math.tan(this.fov / 2) / Math.tan(ORBIT_FOV / 2));
+    this.fov = ORBIT_FOV;
     this.settle();
+    this.goal.distance = Math.min(this.goal.distance, this.ceiling);
+    this.goal.pitch = Math.min(this.goal.pitch, DIORAMA_PITCH_MAX);
   }
 
   /** Advances animations, damping and inertia; returns true while moving. */
   update(now: number): boolean {
     const dt = this.lastUpdate < 0 ? 1 / 60 : clamp((now - this.lastUpdate) / 1000, 0, 0.1);
     this.lastUpdate = now;
+    // Independent of the pose animation, so a drag that interrupts it never leaves a half-blended projection.
+    const blending = this.ortho !== this.orthoGoal;
+    if (blending) this.ortho = clamp(this.ortho + (this.orthoGoal ? dt : -dt) / ORTHO_BLEND_S, 0, 1);
     if (this.anim) {
       const { from, to, t0, dur } = this.anim;
       const t = clamp((now - t0) / dur, 0, 1);
@@ -264,7 +315,8 @@ export class Camera {
       for (let i = 0; i < 3; i++) this.target[i] = lerp(from.target[i]!, to.target[i]!, e);
       this.yaw = lerp(from.yaw, to.yaw, e);
       this.pitch = lerp(from.pitch, to.pitch, e);
-      this.distance = Math.min(this.maxDistance, lerp(from.distance, to.distance, e) + lift);
+      // Entering the diorama from above its ceiling descends smoothly instead of snapping to it.
+      this.distance = Math.min(Math.max(this.ceiling, from.distance), lerp(from.distance, to.distance, e) + lift);
       this.fov = lerp(from.fov, to.fov, e);
       if (t >= 1) this.anim = null;
       this.settle();
@@ -274,7 +326,7 @@ export class Camera {
     const g = this.goal;
     if (this.yawVelocity === 0 && this.velocity[0] === 0 && this.velocity[2] === 0 &&
         this.yaw === g.yaw && this.pitch === g.pitch && this.distance === g.distance &&
-        this.target[0] === g.target[0] && this.target[1] === g.target[1] && this.target[2] === g.target[2]) return false;
+        this.target[0] === g.target[0] && this.target[1] === g.target[1] && this.target[2] === g.target[2]) return blending;
     // inertia keeps gliding the goal after a released drag
     const decay = Math.exp(-K_FLING * dt);
     if (length(this.velocity) > 0.01) {
@@ -313,7 +365,7 @@ export class Camera {
   flyTo(p: Vec3, distance = Math.min(this.distance, 140), topMin = 220): void {
     this.groundY = p[1];
     if (this.mode === 'fly') this.setMode('orbit');
-    const d = this.mode === 'top' ? Math.max(distance, topMin) : distance;
+    const d = Math.min(this.ceiling, this.mode === 'top' ? Math.max(distance, topMin) : distance);
     const pitch = this.mode === 'orbit' && this.pitchFollowsZoom ? autoPitch(d, this.autoTop) : undefined;
     this.animateTo({ target: [...p], distance: d, pitch });
   }
@@ -325,10 +377,14 @@ export class Camera {
   }
 
   jumpTo(p: Vec3, distance = this.distance): void {
+    if (this.mode === 'diorama') {
+      this.pitch = Math.min(this.anim?.to.pitch ?? this.pitch, DIORAMA_PITCH_MAX);
+      this.fov = ORBIT_FOV;
+    }
     this.anim = null;
     this.groundY = p[1];
     this.target = [...p];
-    this.distance = distance;
+    this.distance = Math.min(this.ceiling, distance);
     if (this.mode === 'orbit' && this.pitchFollowsZoom) this.pitch = autoPitch(distance, this.autoTop);
     if (this.mode === 'fly') this.flyPos = [...p];
     this.settle();
@@ -371,6 +427,7 @@ export class Camera {
     if (prev === 'orbit') this.orbitPose = { pitch: this.pitch, fov: this.fov };
     this.mode = mode;
     if (mode === 'fly') {
+      this.ortho = 0;
       const fovScale = Math.tan(prevFov / 2) / Math.tan(FLY_FOV / 2);
       const flyDist = clamp(this.distance * fovScale, MIN_DISTANCE, 600);
       this.fov = FLY_FOV;
@@ -386,11 +443,17 @@ export class Camera {
       const fovScale = Math.tan(prevFov / 2) / Math.tan(TOP_FOV / 2);
       const dist = clamp(Math.max(this.distance * fovScale, 260), MIN_DISTANCE, this.maxDistance);
       this.animateTo({ pitch: TOP_PITCH, fov: TOP_FOV, distance: dist }, 800);
+    } else if (mode === 'diorama') {
+      const fovScale = Math.tan(prevFov / 2) / Math.tan(ORBIT_FOV / 2);
+      const dist = clamp(this.distance * fovScale, MIN_DISTANCE, DIORAMA_ENTRY_DISTANCE);
+      this.animateTo({ yaw: DIORAMA_YAW, pitch: DIORAMA_PITCH, fov: ORBIT_FOV, distance: dist }, 800);
     } else {
       const nextFov = this.orbitPose.fov || ORBIT_FOV;
       const fovScale = Math.tan(prevFov / 2) / Math.tan(nextFov / 2);
-      const pitch = prev === 'top' ? Math.max(this.orbitPose.pitch, -70 * DEG) : this.pitch;
       const dist = clamp(this.distance * fovScale, MIN_DISTANCE, this.maxDistance);
+      // The diorama's tilt is its own: 3D comes back at the pitch it would have had.
+      const pitch = prev === 'diorama' && this.pitchFollowsZoom ? autoPitch(dist, this.autoTop)
+        : prev === 'fly' ? this.pitch : Math.max(this.orbitPose.pitch, -70 * DEG);
       this.animateTo({ pitch: Math.min(pitch, -12 * DEG), fov: nextFov, distance: dist }, 800);
     }
   }
@@ -407,8 +470,8 @@ export class Camera {
     }
     this.goal.yaw += dx * 0.005;
     if (this.mode !== 'top' && dy !== 0) {
-      this.goal.pitch = clamp(this.goal.pitch - dy * 0.005, PITCH_MIN, -2 * DEG);
-      this.pitchFollowsZoom = false;
+      this.goal.pitch = clamp(this.goal.pitch - dy * 0.005, PITCH_MIN, this.flattestPitch);
+      if (this.mode === 'orbit') this.pitchFollowsZoom = false;
     }
   }
 
@@ -453,7 +516,7 @@ export class Camera {
       return;
     }
     const g = this.goal;
-    const next = clamp(g.distance * factor, MIN_DISTANCE, this.maxDistance);
+    const next = clamp(g.distance * factor, MIN_DISTANCE, this.ceiling);
     const k = 1 - next / g.distance;
     if (toward) {
       for (let i = 0; i < 3; i++) g.target[i]! += (toward[i]! - g.target[i]!) * k;
@@ -467,24 +530,28 @@ export class Camera {
 
   /**
    * World point on the horizontal plane through the orbit target under a viewport position (pixels from
-   * the viewport centre, +y down). Null near or above the horizon.
+   * the viewport centre, +y down). Null near or above the horizon. Same ray as `Renderer.ray`: it leaves the eye plane
+   * `ortho · distance` off centre and fans out by the perspective remainder.
    */
   groundPoint(px: number, py: number, viewportH: number, out?: Vec3): Vec3 | null {
     const scale = 2 * Math.tan(this.fov / 2) / Math.max(1, viewportH);
     const u = px * scale, v = -py * scale;
-    // forward + u·right + v·up, expanded so a drag needs no temporary ray vectors.
+    const keep = 1 - this.ortho, shift = this.ortho * this.distance;
+    // forward + keep·(u·right + v·up), expanded so a drag needs no temporary ray vectors.
     const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
-    const dy = sp + cp * v;
+    const dy = sp + cp * v * keep;
     if (dy > -1e-4) return null;
     const eye = this.eye(out);
     const plane = this.mode === 'fly' ? Math.min(eye[1] - 1, 64) : this.target[1];
-    const t = (plane - eye[1]) / dy;
+    const t = (plane - eye[1] - shift * cp * v) / dy;
     const reach = Math.max(this.distance, 60) * 6;
-    if (!(t > 0) || t * t * (1 + u * u + v * v) > reach * reach) return null;
-    const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw), horizontal = cp - sp * v;
-    eye[0] += t * (sy * horizontal + cy * u);
+    // `spread` is clip w: how far one unit of u / v reaches sideways at depth t. Parallel rays may meet the ground behind the eye.
+    const spread = keep * t + shift;
+    if (!(spread > 0) || t * t * (1 + keep * keep * (u * u + v * v)) > reach * reach) return null;
+    const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw), ahead = t * cp - spread * sp * v, side = spread * u;
+    eye[0] += sy * ahead + cy * side;
     eye[1] = plane;
-    eye[2] += t * (-cy * horizontal + sy * u);
+    eye[2] += -cy * ahead + sy * side;
     return eye;
   }
 

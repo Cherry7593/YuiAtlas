@@ -1,6 +1,6 @@
 import type { WorldMeta, Player, Marker, WebFeatures } from '../net/api';
 import type { LiveStatus } from '../net/liveSocket';
-import type { Camera, ViewMode } from '../render/camera';
+import { isViewMode, type Camera, type ViewMode } from '../render/camera';
 import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
 import { copyText } from './clipboard';
@@ -124,7 +124,7 @@ export class Hud {
     }, signal);
     for (const button of this.modes) {
       const mode = button.dataset.mode;
-      if (mode === 'orbit' || mode === 'top' || mode === 'fly') button.addEventListener('click', () => this.setMode(mode), { signal });
+      if (isViewMode(mode)) button.addEventListener('click', () => this.setMode(mode), { signal });
     }
 
     // Category tabs: 查找 (default) / 图层 / 监控 (when enabled) / 显示. Each pane scrolls on its own.

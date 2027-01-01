@@ -15,7 +15,7 @@
  *
  * Everything degrades to the old behaviour when `sessionStorage` is unavailable (private mode, blocked storage).
  */
-import type { CameraPose } from '../render/camera';
+import { isViewMode, type CameraPose } from '../render/camera';
 
 /** A second context loss this soon after the previous one stops the automatic reloads. */
 export const CONTEXT_LOSS_WINDOW_MS = 60_000;
@@ -56,7 +56,7 @@ function parsePose(text: string | null): SavedPose | null {
   try { v = JSON.parse(text); } catch { return null; }
   if (v === null || typeof v !== 'object') return null;
   const p = v as Record<string, unknown>;
-  if (typeof p.world !== 'string' || !p.world || (p.mode !== 'orbit' && p.mode !== 'top' && p.mode !== 'fly') || !vec(p.target) || !vec(p.flyPos) ||
+  if (typeof p.world !== 'string' || !p.world || !isViewMode(p.mode) || !vec(p.target) || !vec(p.flyPos) ||
       !num(p.distance) || !num(p.yaw) || !num(p.pitch) || !num(p.fov) || !num(p.at)) return null;
   return { world: p.world, mode: p.mode, target: p.target, flyPos: p.flyPos, distance: p.distance, yaw: p.yaw, pitch: p.pitch, fov: p.fov, at: p.at };
 }

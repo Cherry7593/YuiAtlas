@@ -274,7 +274,7 @@ export class ExtOverlay {
       const t = (m.minY - ray.o[1]) / ray.d[1];
       if (!(t >= ray.near)) continue;
       const x = ray.o[0] + ray.d[0] * t, z = ray.o[2] + ray.d[2] * t;
-      if (shapeContains(m, x, z) && inRange(m, ray.o)) { this.show(key, m, [x, m.minY, z]); return; }
+      if (shapeContains(m, x, z) && inRange(m, this.eye)) { this.show(key, m, [x, m.minY, z]); return; }
     }
   }
 

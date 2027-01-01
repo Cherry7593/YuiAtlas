@@ -363,13 +363,13 @@ async function start() {
   window.addEventListener('blur', onBlur, events);
 
   let last = performance.now(), lastLink = 0, lastStats = 0, lastMode = '';
-  const pose = new Float64Array(5);
+  const pose = new Float64Array(6);
   const ground: NonNullable<RenderSettings['overview']> = { keys: [], y: 64 };
   let lastMotionDraw = -Infinity;
   // What the last drawn frame looked like, field by field: comparing numbers every frame allocates nothing
   // (a joined signature string was ~200 bytes of garbage per frame).
   const drawn = {
-    x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, fov: NaN, w: -1, h: -1, dpr: -1, time: NaN, dimension: '',
+    x: NaN, y: NaN, z: NaN, yaw: NaN, pitch: NaN, fov: NaN, ortho: NaN, w: -1, h: -1, dpr: -1, time: NaN, dimension: '',
     shadows: false, raining: false, quality: '', scale: NaN, visible: -1, overview: -1, alpha: NaN,
   };
   const eye: [number, number, number] = [0, 0, 0];
@@ -400,7 +400,7 @@ async function start() {
     const cw = viewport.width, ch = viewport.height, shown = stream?.visible.size ?? 0, tiles = ov?.version ?? -1;
     const d = drawn;
     const motion = d.w >= 0 && (eye[0] !== d.x || eye[1] !== d.y || eye[2] !== d.z || camera.yaw !== d.yaw ||
-      camera.pitch !== d.pitch || camera.fov !== d.fov);
+      camera.pitch !== d.pitch || camera.fov !== d.fov || camera.ortho !== d.ortho);
     const resized = cw !== d.w || ch !== d.h || window.devicePixelRatio !== d.dpr;
     const changed = drawTime !== d.time || drawDim !== d.dimension ||
       hud.shadows !== d.shadows || drawRain !== d.raining || hud.quality !== d.quality || guard.renderScale !== d.scale ||
@@ -416,7 +416,7 @@ async function start() {
     frameInput.powerSave = hud.powerSave;
     const drew = pacer.shouldDraw(now, frameInput);
     if (drew) {
-      d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov;
+      d.x = eye[0]; d.y = eye[1]; d.z = eye[2]; d.yaw = camera.yaw; d.pitch = camera.pitch; d.fov = camera.fov; d.ortho = camera.ortho;
       d.w = cw; d.h = ch; d.dpr = window.devicePixelRatio; d.time = drawTime; d.dimension = drawDim; d.shadows = hud.shadows; d.raining = drawRain;
       d.visible = shown; d.overview = tiles; d.alpha = alpha;
       // Only continuous camera draws measure performance, not deliberate loading/idle gaps.
@@ -462,9 +462,9 @@ async function start() {
     if (projectionChanged || overlay.needsUpdate) overlay.update(camera, renderer.clip, renderer.project, cw, ch);
     if (idle.shouldUpdateHud(now, drew, hud.needsUpdate)) hud.update(fps, hudStats, renderer.project, projectionChanged);
     if (drew && ext.listening('cameraMove') && (lastMode !== camera.mode || pose[0] !== eye[0] || pose[1] !== eye[1] ||
-        pose[2] !== eye[2] || pose[3] !== camera.yaw || pose[4] !== camera.pitch)) {
+        pose[2] !== eye[2] || pose[3] !== camera.yaw || pose[4] !== camera.pitch || pose[5] !== camera.ortho)) {
       lastMode = camera.mode;
-      pose.set(eye); pose[3] = camera.yaw; pose[4] = camera.pitch;
+      pose.set(eye); pose[3] = camera.yaw; pose[4] = camera.pitch; pose[5] = camera.ortho;
       ext.emit('cameraMove', ext.bridge.getCamera());
     }
     if (world && now - lastLink > 750) {
