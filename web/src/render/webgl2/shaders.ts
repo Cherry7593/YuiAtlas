@@ -117,6 +117,8 @@ uniform vec2 uMaskOrigin;
 uniform ivec2 uFadeSteps;
 /** Global 3D terrain opacity over the 2D overview, in Bayer steps (16 = opaque). */
 uniform int uTerrainSteps;
+/** Direction to the viewpoint from an eye-relative point p: normalize(xyz - w · p). Perspective: (0, 0, 0, 1). */
+uniform vec4 uViewpoint;
 /** Horizon mist emergence factor (0 = horizon mist, 1 = normal fog). */
 uniform float uFogEmerge;
 in vec2 vUV;
@@ -283,7 +285,7 @@ void main() {
   if (uPass == 2 && water) {
     alpha = mix(0.50, 0.78, clamp(tex.a, 0.0, 1.0));
     // subtle fresnel sky reflection (keeps a gentle sky sheen even in shaded water under bridges/stadiums)
-    vec3 v = normalize(-vRel);
+    vec3 v = normalize(uViewpoint.xyz - uViewpoint.w * vRel);
     float fres = pow(1.0 - max(dot(v, n), 0.0), 3.0);
     vec3 refl = mix(uAmbient * 0.55, uFogColor, sky);
     color = mix(color, refl, fres * 0.38);

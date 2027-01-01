@@ -8,10 +8,14 @@ import { firstViewMoved, firstViewPlan, type FirstViewPlan } from './streamPlann
 import type { WorldStream } from './worldStream';
 
 const overviewOptions = { macroMaxRadius: OVERVIEW_MACRO_RADIUS, maxMacroLod: OVERVIEW_MAX_MACRO_LOD };
+/** No horizon hides the flat 2D map in a parallel view: coarser 3D fills the screen where LOD1 ends. */
+const dioramaOptions = { macroMaxRadius: OVERVIEW_MACRO_RADIUS, maxMacroLod: undefined };
+const legacyOptions = { macroMaxRadius: MACRO_MAX_RADIUS, maxMacroLod: undefined };
 
 /** Coordinates the opening prefetch, 2D ground plane and 3D stream for one client lifetime. */
 export class WorldView {
   private mode: boolean | null = null;
+  private limits: WorldStreamOptions = legacyOptions;
   private prefetch: FirstViewPlan | null = null;
   private readonly eye: Vec3 = [0, 0, 0];
   firstView = true;
@@ -29,8 +33,12 @@ export class WorldView {
       // A failed/superseded handshake must also retire images installed before the palette arrived.
       opening?.addEventListener('abort', () => overview.reset(), { once: true });
       return this.height() < OVERVIEW_ONLY_HEIGHT
-        ? this.prefetch = firstViewPlan(camera, { ...preset(), ...overviewOptions }) : null;
+        ? this.prefetch = firstViewPlan(camera, { ...preset(), ...this.overviewLimits() }) : null;
     });
+  }
+
+  private overviewLimits(): WorldStreamOptions {
+    return this.camera.mode === 'diorama' ? dioramaOptions : overviewOptions;
   }
 
   private height(): number {
@@ -51,8 +59,9 @@ export class WorldView {
     if (mode !== this.mode) {
       this.mode = mode;
       camera.setOverview(mode !== false);
-      stream.setOptions(mode ? overviewOptions : { macroMaxRadius: MACRO_MAX_RADIUS, maxMacroLod: undefined });
     }
+    const limits = mode ? this.overviewLimits() : legacyOptions;
+    if (limits !== this.limits) stream.setOptions(this.limits = limits);
     this.alpha = ov ? terrainAlpha(this.height()) : 1;
     stream.uploads.beginFrame(now);
     ov?.updateCamera(camera, width, height, OVERVIEW_PLANE_Y[dimension] ?? 64, now);

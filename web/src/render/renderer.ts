@@ -3,11 +3,11 @@ import type { MeshResult } from '../mesh/vertex';
 import type { BakedJson, CompiledResources } from '../resources/baked';
 import { detectGpuRenderer, shouldUseAntialias, type Quality } from './adaptive';
 import type { Camera } from './camera';
-import { copyVec3, invert, mat4, multiply, perspective, transformPoint, viewRotation, type Mat4, type Vec3 } from './math';
+import { blendedNear, blendedProjection, copyVec3, invert, mat4, multiply, perspective, transformPoint, viewRotation, type Mat4, type Vec3 } from './math';
 import { boxEntry, raycastQuads, type Ray, type SurfaceHit } from './pick';
 import { createDrawLists, type ChunkList } from './webgl2/drawLists';
 import { Geometry, type LayerBuffer } from './webgl2/geometry';
-import { atmosphere, shadowSizeFor } from './webgl2/lighting';
+import { atmosphere, shadowRadiusFor, shadowSizeFor } from './webgl2/lighting';
 import { allocateMaterials, anisotropyFor, decodeMaterials } from './webgl2/materials';
 import { createOverviewTextures, program, resourceScope } from './webgl2/resources';
 import { MAIN_FS, MAIN_VS, OVERVIEW_FS, OVERVIEW_VS, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS } from './webgl2/shaders';
@@ -99,8 +99,15 @@ function nearPlane(near: number, d: number): number {
   return Math.max(near, d / 300);
 }
 
-export function depthRange(camera: Camera): [number, number] {
-  return [nearPlane(camera.near, camera.mode === 'fly' ? 0 : camera.distance), camera.far];
+/**
+ * An orthographic view has no lens for terrain to be in front of: towers near the bottom edge stand behind the eye plane
+ * and must not be cut open. Its depth is linear, so the range only covers what the steepest and flattest pitch can show.
+ */
+export function depthRange(camera: Camera, out: [number, number] = [0, 0]): [number, number] {
+  const d = camera.mode === 'fly' ? 0 : camera.distance;
+  out[0] = blendedNear(nearPlane(camera.near, d), d, camera.ortho, d * 0.5 + 2048);
+  out[1] = camera.ortho === 1 ? d * 3 + 2048 : camera.far;
+  return out;
 }
 
 interface RendererOptions {
@@ -127,7 +134,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
     let animated = false, hasEye = false;
     // Per-frame scratch, reused to keep the render loop free of garbage.
     const eye: Vec3 = [0, 0, 0], fwd: Vec3 = [0, 0, 0], focusAt: Vec3 = [0, 0, 0];
-    const proj = mat4(), view = mat4(), vp = mat4(), inv = mat4();
+    const proj = mat4(), view = mat4(), vp = mat4(), inv = mat4(), range: [number, number] = [0, 0];
     const lists = createDrawLists(geo, eye, fwd);
     const { viewed, macros, transparent, mask, fadeMask, sortBackToFront } = lists;
     own({ dispose: lists.resetChunks });
@@ -140,7 +147,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
     const sortBudget = { left: 0 }, noBudget = { left: 0 };
     let cssW = 0, cssH = 0;
     const overviewViewport = { width: 0, height: 0 };
-    let nearShown = 0, terrainShown = false, tilesShown: RenderSettings['overview'];
+    let nearShown = 0, orthoShown = 0, shiftShown = 0, terrainShown = false, tilesShown: RenderSettings['overview'];
     const stats: RenderStats = { drawCalls: 0, triangles: 0, shadowDrawCalls: 0, shadowPasses: 0, chunks: 0, macroChunks: 0, overviewTiles: 0 };
 
     const bindAffines = () => {
@@ -226,19 +233,25 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       hasEye = true;
       tilesShown = settings.overview;
       const focusDistance = camera.mode === 'fly' ? 0 : camera.distance;
-      const near = nearPlane(camera.near, focusDistance), far = camera.far;
-      multiply(vp, perspective(proj, camera.fov, w / h, near, far), viewRotation(view, f));
-      invert(inv, vp);
+      const [near, far] = depthRange(camera, range), ortho = camera.ortho;
+      viewRotation(view, f);
+      if (ortho) {
+        // Parallel rays would paint the whole sky in one colour: the backdrop keeps the perspective view of this pose.
+        invert(inv, multiply(inv, perspective(proj, camera.fov, w / h, camera.near, camera.far), view));
+      }
+      multiply(vp, blendedProjection(proj, camera.fov, w / h, near, far, focusDistance, ortho), view);
+      if (!ortho) invert(inv, vp);
       if (settings.time !== envTime || settings.dimension !== envDimension || settings.raining !== envRaining) {
         env = atmosphere(settings.time, settings.dimension, settings.raining);
         envTime = settings.time; envDimension = settings.dimension; envRaining = settings.raining;
       }
-      nearShown = near;
+      nearShown = near; orthoShown = ortho; shiftShown = ortho * focusDistance;
       // `fancy` shades from a 1024² map, `ultra` from 2048²; without shadows only the 1×1 placeholder stays.
       const terrainSteps = Math.max(0, Math.min(16, Math.round((settings.terrainAlpha ?? 1) * 16)));
       terrainShown = terrainSteps > 0;
       const wantShadows = settings.shadows && !fast && env.castsShadow && terrainSteps > 0;
-      const addCaster = shadow.begin(focus, env.sun, wantShadows ? shadowSizeFor(settings.quality) : 0, settings.moving);
+      const addCaster = shadow.begin(focus, env.sun, wantShadows ? shadowSizeFor(settings.quality) : 0, settings.moving,
+        shadowRadiusFor(camera.mode, focusDistance));
       const now = clock();
       // At altitude, let outstanding cross-fades release retired buffers, then skip all terrain traversal.
       if (terrainSteps || lists.fading) animated = lists.prepare(visible, vp, now, addCaster) && terrainSteps > 0;
@@ -282,7 +295,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       const tiles = settings.overview;
       // Both passes need the same fog at the seam, including in rain and skyless dimensions.
       const distance = tiles?.keys.length ? Math.max(focusDistance, e[1] - tiles.y) : focusDistance;
-      const farFog = Math.min(far, distance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
+      const farFog = Math.min(camera.far, distance * 1.8 + (env.skyless ? 520 : settings.raining ? 1100 : 2800));
       if (tiles && tiles.keys.length) {
         // The 2D map: painted before any mesh and without depth, so resident 3D terrain always covers it.
         ground.use();
@@ -336,6 +349,7 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       gl.uniform2f(main.u('uFog'), farFog * 0.66, farFog);
       gl.uniform1f(main.u('uShadowOn'), shadow.enabled ? (settings.quality === 'ultra' ? 2 : 1) : 0);
       gl.uniform1f(main.u('uShadowTexel'), 1 / shadow.size);
+      gl.uniform4f(main.u('uViewpoint'), -f[0] * shiftShown, -f[1] * shiftShown, -f[2] * shiftShown, 1 - ortho);
       gl.uniform1i(main.u('uTex'), 0);
       gl.uniform1i(main.u('uShadow'), 1);
       gl.uniform1i(main.u('uAffine'), 2);
@@ -392,8 +406,10 @@ export function initRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingConte
       if (!hasEye || dead) return null;
       const u = (2 * x / cssW - 1) / proj[0]!, v = (1 - 2 * y / cssH) / proj[5]!;
       // `d` has length 1 along the view axis, so `t` is the view depth and the near plane applies directly.
-      const d = fwd.map((f, i) => f + u * view[i * 4]! + v * view[i * 4 + 1]!) as Vec3;
-      return { o: [...eye], d, near: nearShown };
+      // Orthographic rays start beside the eye and run parallel (see `blendedProjection`).
+      const side = fwd.map((_, i) => u * view[i * 4]! + v * view[i * 4 + 1]!);
+      const d = fwd.map((f, i) => f + (1 - orthoShown) * side[i]!) as Vec3;
+      return { o: eye.map((e, i) => e + shiftShown * side[i]!) as Vec3, d, near: nearShown };
     }
 
     function pick(x: number, y: number): SurfaceHit | null {

@@ -22,7 +22,7 @@ import { HttpError } from '../net/api';
 import { OVERVIEW_MAX_LEVEL, OVERVIEW_PX, overviewEtag, tileBlocks, type OverviewMember } from '../net/overview';
 import type { OverviewTileBody } from '../net/vmapClient';
 import type { Camera } from '../render/camera';
-import { boxVisible, frustumPlanes, mat4, multiply, perspective, smoothstep, viewRotation } from '../render/math';
+import { blendedNear, blendedProjection, boxVisible, frustumPlanes, mat4, multiply, smoothstep, viewRotation } from '../render/math';
 
 /** Above this camera height only the 2D map is drawn (3D paused). */
 export const OVERVIEW_ONLY_HEIGHT = 1050;
@@ -67,6 +67,9 @@ interface OverviewView {
   width: number;
   height: number;
   planeY: number;
+  /** Projection blend (0 perspective, 1 orthographic) around the depth `focus`; see `blendedProjection`. */
+  ortho: number;
+  focus: number;
   /** Horizontal reach (fog end): nothing farther is planned. */
   reach: number;
 }
@@ -75,7 +78,7 @@ interface OverviewView {
 export function viewOfCamera(camera: Camera, width: number, height: number, planeY: number): OverviewView {
   const eye = camera.eye(), fwd = camera.forward();
   const d = camera.mode === 'fly' ? Math.max(0, eye[1] - planeY) : camera.distance;
-  return { eye, forward: fwd, fov: camera.fov, width, height, planeY, reach: Math.max(4096, d * 1.8 + 2800) };
+  return { eye, forward: fwd, fov: camera.fov, width, height, planeY, ortho: camera.ortho, focus: d, reach: Math.max(4096, d * 1.8 + 2800) };
 }
 
 /**
@@ -85,11 +88,11 @@ export function viewOfCamera(camera: Camera, width: number, height: number, plan
  */
 export function planOverview(view: OverviewView, exists: (level: number, x: number, z: number) => boolean,
   max = OVERVIEW_MAX_TILES): OverviewTile[] {
-  const { eye, planeY, reach } = view;
+  const { eye, planeY, reach, ortho, focus } = view;
   if (![...eye, planeY, reach].every(Number.isFinite)) return [];
   const vp = mat4(), proj = mat4(), rot = mat4();
   const aspect = Math.max(1e-3, view.width / Math.max(1, view.height));
-  multiply(vp, perspective(proj, view.fov, aspect, 1, reach * 4), viewRotation(rot, [view.forward[0], view.forward[1], view.forward[2]]));
+  multiply(vp, blendedProjection(proj, view.fov, aspect, blendedNear(1, focus, ortho, reach), reach * 4, focus, ortho), viewRotation(rot, [view.forward[0], view.forward[1], view.forward[2]]));
   const planes = frustumPlanes(vp);
   const dy = planeY - eye[1];
   const inView = (level: number, x: number, z: number) => {
@@ -119,7 +122,7 @@ export function planOverview(view: OverviewView, exists: (level: number, x: numb
     const t = heap[best]!;
     heap[best] = heap[heap.length - 1]!;
     heap.pop();
-    if (t.level > 0 && t.level > overviewLevel(t.priority, view.fov, view.height)) {
+    if (t.level > 0 && t.level > overviewLevel((1 - ortho) * t.priority + ortho * focus, view.fov, view.height)) {
       const before = heap.length;
       for (let q = 0; q < 4; q++) push(t.level - 1, 2 * t.x + (q & 1), 2 * t.z + (q >> 1));
       if (wanted.length + heap.length <= max || heap.length === before) continue;
@@ -152,7 +155,7 @@ interface Task {
 }
 
 function sameView(a: OverviewView, b: OverviewView): boolean {
-  return a.width === b.width && a.height === b.height && a.fov === b.fov && a.planeY === b.planeY && a.reach === b.reach &&
+  return a.width === b.width && a.height === b.height && a.fov === b.fov && a.planeY === b.planeY && a.reach === b.reach && a.ortho === b.ortho && a.focus === b.focus &&
     a.eye[0] === b.eye[0] && a.eye[1] === b.eye[1] && a.eye[2] === b.eye[2] &&
     a.forward[0] === b.forward[0] && a.forward[1] === b.forward[1] && a.forward[2] === b.forward[2];
 }

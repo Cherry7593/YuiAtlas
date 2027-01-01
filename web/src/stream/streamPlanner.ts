@@ -256,7 +256,7 @@ export class StreamPlanner {
   view(camera: Camera, macro: boolean) {
     const { eye, focus, fwd, refY, height, fl } = viewOf(camera);
     const cx = focus[0], cz = focus[2];
-    const isFly = camera.mode === 'fly';
+    const isFly = camera.mode === 'fly', parallel = camera.mode === 'diorama';
     // Anchor the detail circle on what the user is looking at (the screen-centre focus in orbit/top-down,
     // or just ahead of the lens in fly mode) rather than directly beneath the eye behind the view.
     const dcx = isFly ? eye[0] + (fl > 1e-6 ? (fwd[0] / fl) * Math.min(height, 128) : 0) : cx;
@@ -268,7 +268,7 @@ export class StreamPlanner {
     const radius = macro ? Math.min(this.macroMaxRadius, this.macroViewDistance + 2 * height)
       : Math.min(this.maxRadius, this.viewDistance + height);
     const outer = radius * (1 + RADIUS_HYSTERESIS);
-    return { eye, fwd, refY, height, fl, cx, cz, dcx, dcz, isFly, macro, detailRadius, radius, outer };
+    return { eye, fwd, refY, height, fl, cx, cz, dcx, dcz, isFly, parallel, macro, detailRadius, radius, outer };
   }
 
   shardViews({ dcx, dcz, cx, cz, detailRadius, outer }: PlanView): ShardView[] {
@@ -279,7 +279,7 @@ export class StreamPlanner {
   }
 
   planDetail(view: PlanView, index: CoordIndex, prev: LodMap, residents: LodMap): Map<string, Want> {
-    const { eye, fwd, refY, height, fl, cx, cz, dcx, dcz, isFly, macro, detailRadius: hr, radius, outer } = view;
+    const { eye, fwd, refY, height, fl, cx, cz, dcx, dcz, isFly, parallel, macro, detailRadius: hr, radius, outer } = view;
     const wants = new Map<string, Want>();
     if (macro) {
       // Detail centred on the viewed focus: LOD0 / LOD1 superchunks, capped, centre-outward first.
@@ -294,7 +294,8 @@ export class StreamPlanner {
           Math.floor((dcz - hr) / SUPER_CHUNK), Math.floor((dcz + hr) / SUPER_CHUNK),
           (scX, scZ) => {
             // Skip superchunks strictly behind the camera in tilted views so off-screen areas never steal detail slots.
-            if (fl > 0.2) {
+            // The bottom of a parallel view shows ground behind the eye, so there is nothing to skip.
+            if (fl > 0.2 && !parallel) {
               const ahead = (scX * SUPER_CHUNK + SUPER_CHUNK / 2 - eye[0]) * fx + (scZ * SUPER_CHUNK + SUPER_CHUNK / 2 - eye[2]) * fz;
               if (ahead < -SUPER_CHUNK) return;
             }

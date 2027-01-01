@@ -4,7 +4,7 @@ import { clamp, type Vec3 } from '../render/math';
 /**
  * BlueMap-style map controls.
  *
- * 3D / 2D: left drag pans (the ground stays under the cursor), right / middle / Shift / Ctrl drag rotates,
+ * 3D / 2D / diorama: left drag pans (the ground stays under the cursor), right / middle / Shift / Ctrl drag rotates,
  * the wheel zooms toward the cursor, a double click (double tap) flies to the point and closer, WASD / arrows
  * pan at a speed that scales with the view distance. Touch: one finger pans, two fingers pinch-zoom and
  * twist, a vertical two-finger swipe tilts. Free fly: left drag (or pointer lock) looks around.
@@ -191,7 +191,7 @@ export class Gestures {
         return;
       } else {
         const vertical = Math.sign(ma[1]!) === Math.sign(mb[1]!) && Math.abs(ma[1]! + mb[1]!) > 2 * Math.abs(ma[0]! + mb[0]!);
-        this.twoFinger = vertical && c.mode === 'orbit' ? 'tilt' : 'pinch';
+        this.twoFinger = vertical && c.mode !== 'top' ? 'tilt' : 'pinch';
       }
     }
     if (this.twoFinger === 'tilt') {
@@ -212,7 +212,8 @@ export class Gestures {
 /** Held-key movement: WASD / arrows move, Space rises, Shift descends (E / Q kept as aliases), Ctrl boosts. */
 const MOVE = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyE', 'KeyQ', 'Space', 'ShiftLeft', 'ShiftRight', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const SHIFT = ['ShiftLeft', 'ShiftRight'];
-const MODES: Record<string, ViewMode> = { Digit1: 'orbit', Digit2: 'top', Digit3: 'fly', Numpad1: 'orbit', Numpad2: 'top', Numpad3: 'fly' };
+const MODES: Record<string, ViewMode> = { Digit1: 'orbit', Digit2: 'top', Digit3: 'fly', Digit4: 'diorama',
+  Numpad1: 'orbit', Numpad2: 'top', Numpad3: 'fly', Numpad4: 'diorama' };
 const ZOOM_IN = new Set(['Equal', 'NumpadAdd']), ZOOM_OUT = new Set(['Minus', 'NumpadSubtract']);
 const BOOST = 3;
 

@@ -6,7 +6,7 @@ import { SHADOW_RADIUS, SHADOW_SIZE_FANCY, shadowMatrix } from './lighting';
 type GL = WebGL2RenderingContext;
 type DrawCasters = (casters: ChunkList, anchor: Vec3, light: Mat4) => void;
 
-/** Only near terrain casts sun shadows: LOD0 / LOD1 within this horizontal radius of the shadow anchor. */
+/** Only near terrain casts sun shadows: LOD0 / LOD1 within this horizontal radius of the shadow anchor (scaled with a wider map). */
 export const SHADOW_CASTER_RADIUS = 192;
 export const SHADOW_CASTER_MAX_LOD = 1;
 /** The shadow map follows the focus in steps of this many blocks (moves below it reuse the cached map). */
@@ -63,10 +63,11 @@ export function createShadowMap(gl: GL, clock: () => number) {
   let shadowPending: 'motion' | 'casters' | null = null;
   let light = mat4(), cachedLight = light;
   /** Inputs `light` was built from: an unchanged anchor, sun and map size reuse the matrix as is. */
-  const lightKey = { valid: false, ax: 0, ay: 0, az: 0, sx: 0, sy: 0, sz: 0, size: 0 };
+  const lightKey = { valid: false, ax: 0, ay: 0, az: 0, sx: 0, sy: 0, sz: 0, size: 0, radius: 0 };
   /** What the cached shadow map was rendered for. */
-  const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0, at: -Infinity };
+  const shadowKey = { valid: false, ax: 0, ay: 0, az: 0, radius: 0, sun: [0, 0, 0] as Vec3, count: 0, sum: 0, mix: 0, at: -Infinity };
   const anchor: Vec3 = [0, 0, 0];
+  let radius = SHADOW_RADIUS;
 
   /** Swaps the shadow map for one of `size`² texels; false when the driver cannot provide it. */
   const ensureShadow = (size: number): boolean => {
@@ -82,23 +83,24 @@ export function createShadowMap(gl: GL, clock: () => number) {
     return true;
   };
 
-  function begin(focus: Vec3, sun: Vec3, size: number, moving = false) {
+  function begin(focus: Vec3, sun: Vec3, size: number, moving = false, cover = SHADOW_RADIUS) {
+    radius = cover;
     // A driver that cannot provide the 2048² map still shades `ultra` from the 1024² one.
     shadows = size > 0 && (ensureShadow(size) || (size > SHADOW_SIZE_FANCY && ensureShadow(SHADOW_SIZE_FANCY)));
     if (!shadows) ensureShadow(1);
     anchor[0] = snap(focus[0]); anchor[1] = snap(focus[1]); anchor[2] = snap(focus[2]);
     const k = shadowKey;
     reuseShadow = shadows && moving && k.valid &&
-      Math.hypot(focus[0] - k.ax, focus[1] - k.ay, focus[2] - k.az) <= SHADOW_RADIUS * 0.4;
+      Math.hypot(focus[0] - k.ax, focus[1] - k.ay, focus[2] - k.az) <= k.radius * 0.4;
     if (shadows && !reuseShadow) {
       const lk = lightKey;
       if (!lk.valid || lk.ax !== anchor[0] || lk.ay !== anchor[1] || lk.az !== anchor[2] ||
-          lk.sx !== sun[0] || lk.sy !== sun[1] || lk.sz !== sun[2] || lk.size !== shadow.size) {
+          lk.sx !== sun[0] || lk.sy !== sun[1] || lk.sz !== sun[2] || lk.size !== shadow.size || lk.radius !== radius) {
         // A fresh matrix on purpose: `cachedLight` may still point at the one the stored map was rendered with.
-        light = shadowMatrix(anchor, anchor, sun, shadow.size);
+        light = shadowMatrix(anchor, anchor, sun, shadow.size, radius);
         frustumPlanes(light, lightFrustum);
         lk.valid = true; lk.ax = anchor[0]; lk.ay = anchor[1]; lk.az = anchor[2];
-        lk.sx = sun[0]; lk.sy = sun[1]; lk.sz = sun[2]; lk.size = shadow.size;
+        lk.sx = sun[0]; lk.sy = sun[1]; lk.sz = sun[2]; lk.size = shadow.size; lk.radius = radius;
       }
     }
     casters.reset();
@@ -110,7 +112,8 @@ export function createShadowMap(gl: GL, clock: () => number) {
     if (c.lod > SHADOW_CASTER_MAX_LOD) return;
     const ax = c.x - anchor[0], az = c.z - anchor[2];
     const dx = ax > 0 ? ax : ax + 64 < 0 ? -(ax + 64) : 0, dz = az > 0 ? az : az + 64 < 0 ? -(az + 64) : 0;
-    if (dx * dx + dz * dz > SHADOW_CASTER_RADIUS * SHADOW_CASTER_RADIUS) return;
+    const reach = SHADOW_CASTER_RADIUS * radius / SHADOW_RADIUS;
+    if (dx * dx + dz * dz > reach * reach) return;
     if (!boxVisible(lightFrustum, ax - 2, c.minY - anchor[1] - 2, az - 2, ax + 66, c.maxY - anchor[1] + 2, az + 66)) return;
     casters.push(c);
     sum = (sum + c.id) % 2147483647; mix = (mix ^ Math.imul(c.id, 2654435761)) >>> 0;
@@ -121,7 +124,7 @@ export function createShadowMap(gl: GL, clock: () => number) {
     const k = shadowKey, count = casters.n;
     if (shadows && !reuseShadow) {
       const turned = 1 - dot(k.sun, sun) > SUN_EPSILON;
-      const moved = k.ax !== anchor[0] || k.ay !== anchor[1] || k.az !== anchor[2];
+      const moved = k.ax !== anchor[0] || k.ay !== anchor[1] || k.az !== anchor[2] || k.radius !== radius;
       const castersChanged = k.count !== count || k.sum !== sum || k.mix !== mix;
       const t = castersChanged && k.valid && !turned && !moved ? clock() : 0;
       // Caster-only changes (tiles streaming in) are throttled; the stale map stays until the next allowed pass.
@@ -138,7 +141,7 @@ export function createShadowMap(gl: GL, clock: () => number) {
           throw err;
         }
         cachedLight = light;
-        k.ax = anchor[0]; k.ay = anchor[1]; k.az = anchor[2];
+        k.ax = anchor[0]; k.ay = anchor[1]; k.az = anchor[2]; k.radius = radius;
         k.count = count; k.sum = sum; k.mix = mix; k.at = clock();
         k.sun[0] = sun[0]; k.sun[1] = sun[1]; k.sun[2] = sun[2];
         k.valid = true;

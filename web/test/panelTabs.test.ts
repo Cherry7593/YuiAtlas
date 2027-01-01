@@ -142,7 +142,7 @@ describe('panel markup', () => {
     expect([...controls.matchAll(/<button id="([\w-]+)"/g)].map(m => m[1])).toEqual(['health-pill', 'panel-toggle']);
     expect(controls).not.toContain('data-mode');
     const dock = html.match(/<nav class="dock[\s\S]*?<\/nav>/)![0];
-    expect([...dock.matchAll(/data-mode="(\w+)"/g)].map(m => m[1])).toEqual(['orbit', 'top', 'fly']);
+    expect([...dock.matchAll(/data-mode="(\w+)"/g)].map(m => m[1])).toEqual(['orbit', 'top', 'fly', 'diorama']);
     const actions = html.match(/<div class="panel-actions"[\s\S]*?<\/div>/)![0];
     expect(section('panel')).toContain(actions);
     expect([...actions.matchAll(/<button id="([\w-]+)"/g)].map(m => m[1])).toEqual(['spawn', 'copy', 'theme-toggle', 'lang-toggle', 'hint-toggle']);

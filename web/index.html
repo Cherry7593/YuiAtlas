@@ -25,6 +25,7 @@
     <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></symbol>
     <symbol id="top" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/></symbol>
     <symbol id="fly" viewBox="0 0 24 24"><path d="m21 3-7 18-4-7-7-4zM10 14 21 3"/></symbol>
+    <symbol id="diorama" viewBox="0 0 24 24"><path d="m12 2.5 4 2.2v4.6l-4 2.2-4-2.2V4.7zM8 4.7l4 2.2 4-2.2m-4 2.2v4.6"/><path d="m5.5 11.8-3 1.7L12 19l9.5-5.5-3-1.7M2.5 13.5v2.8L12 21.8l9.5-5.5v-2.8M12 19v2.8"/></symbol>
     <symbol id="locate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
     <symbol id="link" viewBox="0 0 24 24"><path d="m10 14 4-4m-6.5 2-2 2a4.6 4.6 0 0 0 6.5 6.5l3-3m1.5-5.5 2-2A4.6 4.6 0 0 0 12 3.5l-3 3"/></symbol>
     <symbol id="check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
@@ -41,7 +42,7 @@
     <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
   </defs></svg>
   <main aria-label="YuiAtlas 3D 地图">
-    <canvas id="map" tabindex="0" data-i18n-aria="canvasLabel" data-i18n="canvasFallback" aria-label="三维地图，左键拖动平移，右键拖动旋转，滚轮缩放，双击聚焦，方向键或 WASD 移动，数字键 1 至 3 切换模式">你的浏览器无法显示三维地图</canvas>
+    <canvas id="map" tabindex="0" data-i18n-aria="canvasLabel" data-i18n="canvasFallback" aria-label="三维地图，左键拖动平移，右键拖动旋转，滚轮缩放，双击聚焦，方向键或 WASD 移动，数字键 1 至 4 切换模式">你的浏览器无法显示三维地图</canvas>
     <div id="pins" aria-hidden="true"></div>
     <div id="splash" class="splash" role="status" aria-live="polite" data-state="loading">
       <div class="splash-card">
@@ -164,12 +165,13 @@
         <button data-mode="orbit" aria-pressed="true" data-i18n-title="modeOrbit" title="3D 透视" aria-keyshortcuts="1"><svg aria-hidden="true"><use href="#cube"/></svg><span class="label" data-i18n="modeOrbit">3D 透视</span><kbd aria-hidden="true">1</kbd></button>
         <button data-mode="top" aria-pressed="false" data-i18n-title="modeTop" title="2D 俯视" aria-keyshortcuts="2"><svg aria-hidden="true"><use href="#top"/></svg><span class="label" data-i18n="modeTop">2D 俯视</span><kbd aria-hidden="true">2</kbd></button>
         <button data-mode="fly" aria-pressed="false" data-i18n-title="modeFly" title="自由飞行" aria-keyshortcuts="3"><svg aria-hidden="true"><use href="#fly"/></svg><span class="label" data-i18n="modeFly">自由飞行</span><kbd aria-hidden="true">3</kbd></button>
+        <button data-mode="diorama" aria-pressed="false" data-i18n-title="modeDiorama" title="3D 沙盘" aria-keyshortcuts="4"><svg aria-hidden="true"><use href="#diorama"/></svg><span class="label" data-i18n="modeDiorama">3D 沙盘</span><kbd aria-hidden="true">4</kbd></button>
       </div>
     </nav>
 
     <div id="hint" class="hint glass" role="note" hidden>
       <p id="hint-text">左键平移 · 右键旋转 · 滚轮拉近 · 双击聚焦</p>
-      <p id="hint-keys" class="hint-keys">1/2/3 切换视图 · / 搜索 · WASD 移动 · ? 说明</p>
+      <p id="hint-keys" class="hint-keys">1/2/3/4 切换视图 · / 搜索 · WASD 移动 · ? 说明</p>
       <button id="hint-close" class="close" type="button" data-i18n-aria="helpClose" data-i18n-title="helpClose" aria-label="收起" title="收起">×</button>
     </div>
 

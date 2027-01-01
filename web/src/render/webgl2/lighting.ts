@@ -1,3 +1,4 @@
+import type { ViewMode } from '../camera';
 import { clamp, lerp, mat4, multiply, normalize, ortho, smoothstep, viewRotation, type Mat4, type Vec3 } from '../math';
 
 /** Shadow map edge of the `ultra` preset (and the reference resolution of the depth bias). */
@@ -5,6 +6,14 @@ export const SHADOW_SIZE = 2048;
 /** `fancy` renders a quarter of the shadow texels: 75 % less shadow-pass fill and 12 MiB less depth storage. */
 export const SHADOW_SIZE_FANCY = 1024;
 export const SHADOW_RADIUS = 160;
+/** Diorama views wider than the normal map: twice the area edge, about as far as their LOD0 casters reach. */
+export const SHADOW_RADIUS_WIDE = 320;
+const WIDE_SHADOW_DISTANCE = 180;
+
+/** Half edge of the area the shadow map covers. Two fixed steps: zooming within one keeps the texel grid still. */
+export function shadowRadiusFor(mode: ViewMode, distance: number): number {
+  return mode === 'diorama' && distance > WIDE_SHADOW_DISTANCE ? SHADOW_RADIUS_WIDE : SHADOW_RADIUS;
+}
 
 /** Shadow map edge for a quality preset (`fast` never allocates one). */
 export function shadowSizeFor(quality: 'ultra' | 'fancy' | 'fast' | undefined): number {
@@ -62,8 +71,8 @@ export function atmosphere(time: number, dimension: string, raining: boolean) {
 /** Snap the *absolute* light-space XY to its texel grid. Subtract the camera in CPU doubles
  * before handing translations to GL, including at Minecraft's ±30M-block world border.
  * `size` is the shadow map edge: the snap step is one texel of that map, so any resolution stays shimmer-free. */
-export function shadowMatrix(eye: Vec3, focus: Vec3, sun: Vec3, size = SHADOW_SIZE): Mat4 {
-  const r = SHADOW_RADIUS, step = 2 * r / size;
+export function shadowMatrix(eye: Vec3, focus: Vec3, sun: Vec3, size = SHADOW_SIZE, r = SHADOW_RADIUS): Mat4 {
+  const step = 2 * r / size;
   const view = viewRotation(mat4(), [-sun[0], -sun[1], -sun[2]]);
   for (let i = 0; i < 3; i++) {
     const x = view[i]!, y = view[i + 4]!, z = view[i + 8]!;
