@@ -301,7 +301,9 @@ class PendingWorkTest {
         val valid = """{"format":"yuiatlas-pending","version":1,"worlds":{"World":{"scan":true,"dirty":[[1,2]]}}}"""
         for (text in listOf("", "{", "[]", valid.dropLast(9), valid.replace("[1,2]", "[1]"),
             valid.replace("[1,2]", "[1,2147483647]"), valid.replace("[1,2]", "[1,2,3]"),
-            valid.replace("[1,2]", "[1,4294967297]"), valid.replace("[1,2]", "[1,2.5]"), valid.replace("yuiatlas-pending", "other"))) {
+            valid.replace("[1,2]", "[1,4294967297]"), valid.replace("[1,2]", "[1,2.5]"), valid.replace("yuiatlas-pending", "other"),
+            valid.replace("[1,2]", "[\"1\",\"2\"]"), valid.replace("[1,2]", "[1,2],[3]"), valid.replace("\"version\":1", "\"version\":1.5"),
+            valid.replace("\"version\":1", "\"version\":\"1\""), valid.replace("true", "\"yes\""))) {
             warnings.clear()
             Files.writeString(file, text)
             val target = generation()
@@ -393,15 +395,120 @@ class PendingWorkTest {
             assertEquals(1, warnings.size)
             assertFalse(Files.exists(file))
         }
-        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (!Files.exists(file) && System.nanoTime() < end) Thread.sleep(5)
-        assertTrue("[1,1]" in Files.readString(file), "the late save still completes as a whole file")
+    }
 
-        warnings.clear()
+    @Test fun `a save in time is silent`() {
+        val work = work()
         work.dirty("World", 2, 2)
         work.saveWithin(5_000)
         assertTrue("[2,2]" in Files.readString(file))
         assertTrue(warnings.isEmpty(), warnings.toString())
+    }
+
+    @Test fun `an abandoned save neither replaces nor deletes nor sets aside what the next instance saved`() {
+        for (leftover in listOf(true, false)) {
+            val old = work()
+            old.handOver(generation()) // has read the file
+            if (leftover) old.dirty("World", 1, 1) // otherwise it would delete the file
+            synchronized(old) { old.saveWithin(50) }
+            val next = work()
+            next.dirty("World", 2, 2)
+            next.saveWithin(5_000)
+            val saved = Files.readString(file)
+            old.save() // after the stall: serialized behind the abandoned one
+            assertEquals(saved, Files.readString(file), "leftover=$leftover")
+            Files.delete(file)
+        }
+        val unread = work()
+        synchronized(unread) { unread.saveWithin(50) }
+        Files.writeString(file, "{")
+        unread.save()
+        assertEquals("{", Files.readString(file))
+        assertEquals(listOf("pending.json"), Files.list(root).use { s -> s.map { it.fileName.toString() }.toList() }, "no temporary files")
+    }
+
+    @Test fun `a stalled read of the file does not hold up the lifecycle`() {
+        Files.writeString(file, """{"format":"yuiatlas-pending","version":1,"worlds":{"World":{"scan":true,"dirty":[[1,2]]}}}""")
+        val text = Files.readString(file)
+        lateinit var lifecycle: GenerationLifecycle<PendingTarget>
+        val work = work { lifecycle.active }
+        lifecycle = GenerationLifecycle("test-pending") { old, _ -> work.retire(old) }
+        val reports = CopyOnWriteArrayList<Map<String, String>>()
+        synchronized(work) { // the handover thread is stuck in file IO
+            lifecycle.replace({ generation() }, { work.handOverLater(it, reports::add) }).get(5, TimeUnit.SECONDS)
+            work.dirty("World", 3, 4)
+            val stop = CompletableFuture.supplyAsync { lifecycle.shutdown(5) }
+            assertTrue(stop.get(5, TimeUnit.SECONDS))
+            work.saveWithin(50)
+        }
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (reports.isEmpty() && System.nanoTime() < end) Thread.sleep(5)
+        assertEquals(mapOf("World" to "world"), reports.single())
+        work.save()
+        assertEquals(text, Files.readString(file), "the unread file is left for the next start")
+    }
+
+    @Test fun `a late handover to a retired generation keeps the work for the next one`() {
+        Files.writeString(file, """{"format":"yuiatlas-pending","version":1,"worlds":{"World":{"scan":false,"dirty":[[1,2]]}}}""")
+        val work = work()
+        val retired = generation()
+        work.retire(retired)
+        work.handOver(retired)
+        val next = generation()
+        work.handOver(next)
+        assertEquals(setOf(DirtySuperChunkQueue.Key("world", 1, 2)), next.pipeline.unrendered())
+    }
+
+    @Test fun `a save that cannot wait for a stuck event says so`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val work = work()
+        work.dirty("World", 1, 1)
+        val event = thread { work.marking { entered.countDown(); release.await(20, TimeUnit.SECONDS) } }
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            work.save()
+            assertEquals(1, warnings.size, warnings.toString())
+            assertTrue("[1,1]" in Files.readString(file))
+        } finally {
+            release.countDown()
+            event.join(10_000)
+        }
+    }
+
+    @Test fun `a save never falls between the two halves of one event`() {
+        val between = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val work = work()
+        val w = bukkitWorld("World")
+        val states = object : AbstractList<BlockState>() { // read after the first half was marked
+            override val size: Int get() { between.countDown(); release.await(10, TimeUnit.SECONDS); return 1 }
+            override fun get(index: Int) = stub<BlockState>("getWorld" to w, "getX" to 96, "getZ" to 32)
+        }
+        val block = stub<Block>("getWorld" to w, "getX" to 32, "getZ" to 32)
+        val event = thread { PaperDirtyListener(work).onFertilize(BlockFertilizeEvent(block, null, states)) }
+        assertTrue(between.await(10, TimeUnit.SECONDS))
+        val saver = thread { work.save() }
+        saver.join(100)
+        assertTrue(saver.isAlive)
+        release.countDown()
+        event.join(10_000)
+        saver.join(10_000)
+        val saved = Files.readString(file)
+        assertTrue("[0,0]" in saved && "[1,0]" in saved, saved)
+    }
+
+    @Test fun `a damaged file that cannot be set aside is never replaced`() {
+        Files.writeString(file, "{")
+        Files.createDirectories(root.resolve("pending.json.corrupt/occupied"))
+        val target = generation()
+        val work = work()
+        repeat(2) {
+            assertTrue(work.handOver(target).isEmpty())
+            work.dirty("Unloaded", it, 0)
+            work.save()
+            assertEquals("{", Files.readString(file))
+        }
     }
 
     @Test fun `batch and piston events keep their marks with and without a generation`() {

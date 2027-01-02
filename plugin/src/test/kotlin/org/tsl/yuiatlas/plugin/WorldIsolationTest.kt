@@ -113,6 +113,17 @@ class WorldIsolationTest {
         assertContentEquals(cut, Files.readAllBytes(legacy))
     }
 
+    @Test fun `a failed migration does not claim untouched files`() {
+        seed()
+        val dir = AtlasPaths.shardDir(root, "bad_world")
+        dir.toFile().deleteRecursively()
+        val legacy = AtlasPaths.storePath(root, "bad_world")
+        Files.write(legacy, byteArrayOf(1))
+        Files.write(legacy.resolveSibling("bad_world.vmap.migrated"), byteArrayOf(2)) // refuses to migrate over it
+        assertEquals(setOf("good"), build().worlds.keys)
+        assertTrue("保持原样" !in severe.single() && dir.toString() in severe.single() && "bad_world.vmap.migrated" in severe.single(), severe.single())
+    }
+
     @Test fun `cancellation is never reported as a damaged world`() {
         seed()
         truncate(ShardedVmapStore.shardFileName(0, 0))

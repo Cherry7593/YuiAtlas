@@ -132,7 +132,7 @@ class PaperDirtyListener internal constructor(private val pending: PendingWork) 
     fun onFlow(e: BlockFromToEvent) = mark(e.toBlock)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onBlockExplode(e: BlockExplodeEvent) {
+    fun onBlockExplode(e: BlockExplodeEvent) = pending.marking { // one event: a save never sees half of it
         mark(e.block)
         markAll(e.blockList())
     }
@@ -151,12 +151,15 @@ class PaperDirtyListener internal constructor(private val pending: PendingWork) 
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onStructureGrow(e: StructureGrowEvent) {
-        mark(e.location.world ?: return, e.location.blockX, e.location.blockZ)
-        markStates(e.blocks)
+        val world = e.location.world ?: return
+        pending.marking {
+            mark(world, e.location.blockX, e.location.blockZ)
+            markStates(e.blocks)
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onFertilize(e: BlockFertilizeEvent) {
+    fun onFertilize(e: BlockFertilizeEvent) = pending.marking {
         mark(e.block)
         markStates(e.blocks)
     }

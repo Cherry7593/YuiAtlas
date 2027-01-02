@@ -1,6 +1,7 @@
 package org.tsl.yuiatlas.plugin
 
 import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.tsl.yuiatlas.plugin.DirtySuperChunkQueue.Key
@@ -13,6 +14,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The part of one generation [PendingWork] talks to. An enabled world whose store could not be opened is listed in
@@ -50,7 +52,11 @@ internal class PendingWork(
     private val inFlight = AtomicInteger()
     private var loaded = false
 
-    /** Runs the [mark] calls of one event against the generation active right now; [save] waits for it. */
+    /** Who decides about [file] at the end: the save that publishes it, or the disable that stopped waiting. */
+    private enum class Ending { OPEN, PUBLISHED, ABANDONED }
+    private val ending = AtomicReference(Ending.OPEN)
+
+    /** Runs the [mark] calls of one event against the generation active right now; [save] waits for it. May be nested. */
     inline fun marking(action: (PendingTarget?) -> Unit) {
         inFlight.incrementAndGet()
         try {
@@ -87,6 +93,17 @@ internal class PendingWork(
     }
 
     /**
+     * [handOver] on its own thread, then [report]. The lifecycle thread publishes under the lock a disable waits for
+     * without bound, so it must not read [file] itself. A late run is harmless: a retired [next] refuses the marks.
+     */
+    fun handOverLater(next: PendingTarget, report: (Map<String, String>) -> Unit) {
+        background { report(handOver(next)) }
+    }
+
+    private fun background(task: () -> Unit): Thread =
+        Thread.ofVirtual().inheritInheritableThreadLocals(false).name("YuiAtlas-pending").start(task)
+
+    /**
      * Queues the kept marks in the just published [next]. Returns its worlds (name -> map id) whose last full scan
      * was interrupted; they stay listed until a scan finishes.
      */
@@ -105,10 +122,11 @@ internal class PendingWork(
     /**
      * [save] off the calling server thread. The wait cannot be interrupted, so a replacement normally reads the
      * finished file, but it gives up after [millis]: a stalled disk must not hang the stop or a hot reload. The save
-     * then goes on in the background. It replaces the file atomically, so the worst case is losing these marks.
+     * is then abandoned and leaves the previous file alone, because a replacement may own it by now. Only a rename
+     * or delete that the system had already started can still land.
      */
     fun saveWithin(millis: Long) {
-        val saving = Thread.ofVirtual().inheritInheritableThreadLocals(false).name("YuiAtlas-pending").start(::save)
+        val saving = background(::save)
         val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
         var interrupted = false
         var saved: Boolean
@@ -122,7 +140,9 @@ internal class PendingWork(
             }
         }
         if (interrupted) Thread.currentThread().interrupt()
-        if (!saved) warn("待更新区块在 $millis 毫秒内没有保存完，不再等待；重启后部分位置可能显示旧画面")
+        if (saved) return
+        ending.compareAndSet(Ending.OPEN, Ending.ABANDONED)
+        warn("待更新区块在 $millis 毫秒内没有保存完，不再等待；重启后部分位置可能显示旧画面")
     }
 
     /** Replaces the file with the current state, or removes it when nothing is pending. Never throws. */
@@ -134,7 +154,7 @@ internal class PendingWork(
             if (!load()) return warn("待更新区块未保存，保留原有文件 $file")
             val byWorld = marks.snapshot().groupBy { it.world }
             if (byWorld.isEmpty() && scans.isEmpty()) {
-                Files.deleteIfExists(file)
+                if (publish()) Files.deleteIfExists(file)
                 return
             }
             val worlds = JsonObject()
@@ -150,16 +170,22 @@ internal class PendingWork(
                 add("worlds", worlds)
             }
             Files.createDirectories(file.toAbsolutePath().parent)
-            atomicWrite(file, root.toString().toByteArray())
+            atomicWrite(file, root.toString().toByteArray(), ::publish)
         } catch (t: Throwable) {
             warn("待更新区块保存失败，重启后这些位置可能显示旧画面：$t")
         }
     }
 
+    /** `false` once [saveWithin] gave up: [file] is no longer ours to change. */
+    private fun publish(): Boolean = ending.updateAndGet { if (it == Ending.ABANDONED) it else Ending.PUBLISHED } == Ending.PUBLISHED
+
     /** Lets a region thread that is already inside [marking] finish, so its marks are part of the snapshot. */
     private fun awaitMarking() {
         val end = System.nanoTime() + MARKING_WAIT_NANOS
-        while (inFlight.get() > 0 && System.nanoTime() < end) Thread.sleep(1)
+        while (inFlight.get() > 0) {
+            if (System.nanoTime() >= end) return warn("仍有方块变化没有登记完，先保存已登记的待更新区块；重启后个别位置可能显示旧画面")
+            Thread.sleep(1)
+        }
     }
 
     /** `false` while the file could be neither read nor set aside; the next call tries again. */
@@ -174,6 +200,7 @@ internal class PendingWork(
         if (bytes != null) try {
             parse(bytes)
         } catch (e: Exception) {
+            if (ending.get() == Ending.ABANDONED) return false
             val backup = file.resolveSibling("${file.fileName}.corrupt")
             try {
                 Files.move(file, backup, REPLACE_EXISTING)
@@ -190,20 +217,28 @@ internal class PendingWork(
     /** All or nothing: a damaged file contributes no work. */
     private fun parse(bytes: ByteArray) {
         val root = JsonParser.parseString(bytes.decodeToString(throwOnInvalidSequence = true)).asJsonObject
-        require(root["format"].asString == FORMAT && root["version"].asInt == 1) { "unknown format" }
+        require(root["format"].asString == FORMAT && root["version"].int() == 1) { "unknown format" }
         val keys = ArrayList<Key>()
         val interrupted = ArrayList<String>()
         for ((name, value) in root["worlds"].asJsonObject.entrySet()) {
             val world = value.asJsonObject
-            if (world["scan"].asBoolean) interrupted += name
+            val scan = world["scan"].asJsonPrimitive
+            require(scan.isBoolean) { "invalid scan flag $scan" } // asBoolean reads any other value as false
+            if (scan.asBoolean) interrupted += name
             for (at in world["dirty"].asJsonArray) {
-                val xz = at.asJsonArray.map { it.asString.toInt() } // asInt would truncate and wrap
+                val xz = at.asJsonArray.map { it.int() }
                 require(xz.size == 2 && xz.all { it in COORDS }) { "invalid superchunk $at" }
                 keys += Key(name, xz[0], xz[1])
             }
         }
         marks.addAll(keys)
         scans += interrupted
+    }
+
+    /** asInt would accept strings, truncate fractions and wrap large values. */
+    private fun JsonElement.int(): Int {
+        require(asJsonPrimitive.isNumber) { "not a number: $this" }
+        return asString.toInt()
     }
 
     private companion object {

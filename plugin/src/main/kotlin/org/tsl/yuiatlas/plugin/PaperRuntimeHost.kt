@@ -321,15 +321,16 @@ class PaperRuntimeHost(
         firstPublication = null
         val log = plugin.logger
         val keys = next.worlds.worlds.keys
-        val interrupted = pendingWork.handOver(next.pending)
-        if (serverStart && next.config.render.initialScanOnStart) {
+        val scanning = serverStart && next.config.render.initialScanOnStart
+        pendingWork.handOverLater(next.pending) { interrupted ->
+            for ((name, id) in interrupted) log.warning("世界 $name 的全量扫描上次没有完成，" +
+                if (scanning) "本次启动已自动重新扫描" else "执行 /yuiatlas render $id 重新扫描")
+        }
+        if (scanning) {
             for (id in keys) {
                 if (!next.runtime.pipeline.scan(id)) log.warning("YuiAtlas initial scan of $id was not started")
             }
             log.info("YuiAtlas initial scan started for $keys")
-            for (name in interrupted.keys) log.warning("世界 $name 的全量扫描上次没有完成，本次启动已自动重新扫描")
-        } else {
-            for ((name, id) in interrupted) log.warning("世界 $name 的全量扫描上次没有完成，执行 /yuiatlas render $id 重新扫描")
         }
         val web = next.config.web
         if (web.enabled) log.info("YuiAtlas web map listening on ${web.bind}:${next.runtime.localPort}, worlds: $keys")

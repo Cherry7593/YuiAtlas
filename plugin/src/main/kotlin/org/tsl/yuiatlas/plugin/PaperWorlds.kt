@@ -56,7 +56,7 @@ class PaperWorldSet(
          * off the server threads.
          *
          * A store that cannot be opened only takes its own world offline: it is reported through [severe] and
-         * skipped, and its files stay as they are. Cancellation of [token] always propagates.
+         * skipped; a damaged file stays as it is. Cancellation of [token] always propagates.
          */
         fun build(
             infos: List<PaperWorldInfo>, config: AtlasConfig, data: Path, warn: (String) -> Unit,
@@ -88,9 +88,12 @@ class PaperWorldSet(
                     throw e
                 } catch (e: Exception) {
                     token?.check("opening $id") // a failure during a disable or reload says nothing about the files
-                    val file = (e as? VmapOpenException)?.file ?: dir
-                    val reason = (e as? VmapOpenException)?.cause ?: e
-                    severe("世界 ${info.name} 的地图数据无法打开，已跳过该世界，其他世界不受影响；文件 $file 保持原样，" +
+                    val damaged = e as? VmapOpenException
+                    val reason = damaged?.cause ?: e
+                    // Anything else can come from a migration that had already renamed the legacy file.
+                    val where = if (damaged != null) "文件 ${damaged.file} 保持原样"
+                    else "请检查目录 $dir 以及旁边的 $id.vmap 和 $id.vmap.migrated"
+                    severe("世界 ${info.name} 的地图数据无法打开，已跳过该世界，其他世界不受影响；$where，" +
                         "原因：${reason.message ?: reason.javaClass.simpleName}。处理后执行 /yuiatlas reload 重新加载", e)
                     failed[info.uuid] = id
                     continue
