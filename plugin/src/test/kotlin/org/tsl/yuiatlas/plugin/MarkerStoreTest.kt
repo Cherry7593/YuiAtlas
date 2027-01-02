@@ -56,6 +56,17 @@ class MarkerStoreTest {
     }
 
     @Test
+    fun `command label limit preserves whole characters through persistence`() {
+        val prefix = "地".repeat(MAX_MARKER_LABEL - 1)
+        val pair = "\uD840\uDC00"
+        assertEquals(prefix, (prefix + pair).takeLabel(MAX_MARKER_LABEL))
+        val exact = prefix.dropLast(1) + pair
+        assertEquals(exact, (exact + "x").takeLabel(MAX_MARKER_LABEL))
+        val saved = store().add("w", exact, 0.0, 1.0, 2.0)
+        assertEquals(saved, store().list("w").single())
+    }
+
+    @Test
     fun `removal is persisted`() {
         val s = store()
         val m = s.add("w", "x", 0.0, 0.0, 0.0)
@@ -105,6 +116,29 @@ class MarkerStoreTest {
             "broken"]}}""",
         )
         assertEquals(listOf(Marker("id1", "good", 1.0, 2.0, 3.0)), store().list("w"))
+    }
+
+    @Test
+    fun `failed delete leaves order and notifications unchanged and retry commits once`() {
+        val s = store()
+        val before = (1..3).map { s.add("w", "m$it", 1.0, 2.0, 3.0) }
+        val other = s.add("nether", "fort", 1.0, 2.0, 3.0)
+        events.clear()
+        Files.move(file, file.resolveSibling("previous.json"))
+        Files.createDirectory(file)
+        assertNull(s.remove("w", "missing"), "a miss must not try to save the snapshot")
+        assertEquals(before, s.list("w"))
+        assertTrue(events.isEmpty())
+        assertFailsWith<IllegalStateException> { s.remove("w", before.first().id) }
+        assertEquals(before, s.list("w"))
+        assertEquals(listOf(other), s.list("nether"))
+        assertTrue(events.isEmpty())
+        Files.delete(file)
+        assertEquals(before.first(), s.remove("w", before.first().id))
+        assertEquals(listOf("w"), events)
+        val reloaded = store()
+        assertEquals(before.drop(1), reloaded.list("w"))
+        assertEquals(listOf(other), reloaded.list("nether"))
     }
 
     @Test

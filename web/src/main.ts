@@ -6,7 +6,7 @@ import { browserOnline, isAbort, retryTransient } from './net/retry';
 import { CancelledError, VmapClient } from './net/vmapClient';
 import { TileCache, tileCacheBytesFor, tileCachePendingBytesFor } from './net/tileCache';
 import { currentDeviceEnv, detectInitialQuality, FramePacer, PerformanceGuard } from './render/adaptive';
-import { Camera, START_DISTANCE } from './render/camera';
+import { Camera, focusHeight, START_DISTANCE } from './render/camera';
 import { exactSurface } from './render/pick';
 import { createRenderer, type Quality, type RenderSettings } from './render/renderer';
 import { streamPresetFor, WorldStream } from './stream/worldStream';
@@ -204,7 +204,7 @@ async function start() {
     const [x, y, z] = world.spawn;
     const linked = useLink && (link.x !== null || link.z !== null);
     // Open high above the spawn (a dozen macro tiles fill the view at once); deep links open closer.
-    const linkedY = link.y !== null ? Math.max(-128, Math.min(link.y, 700)) : y;
+    const linkedY = link.y !== null ? focusHeight(link.y) : y;
     camera.jumpTo(useLink ? [link.x ?? x, linkedY, link.z ?? z] : world.spawn, linked ? 160 : START_DISTANCE);
     // Reloaded after a lost graphics context: back to the exact view (mode, angles, distance), once.
     if (initial && restored?.world === world.id) camera.restore(restored);

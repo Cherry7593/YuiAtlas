@@ -12,6 +12,7 @@ import org.bukkit.command.ProxiedCommandSender
 import org.bukkit.command.TabExecutor
 import org.bukkit.entity.Entity
 import org.bukkit.entity.Player
+import org.bukkit.plugin.Plugin
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -28,7 +29,7 @@ import java.util.logging.Level
  *   they never write through a generation that a reload has already replaced (e.g. an old
  *   `markers.json` overwriting what the new generation loaded). Read-only `status` uses the async
  *   scheduler.
- * - Replies produced off the calling thread go through [reply], which hands them back to the thread
+ * - Replies produced off the calling thread go through [commandReply], which hands them back to the thread
  *   owning the sender (entity scheduler for players, region of the command block, directly for the
  *   console) and drops them when the sender is gone.
  *
@@ -45,26 +46,21 @@ class PaperCommands(
             error(sender, AtlasMessages.NO_PERMISSION)
             return true
         }
-        val sub = args.firstOrNull()?.lowercase(Locale.ROOT)
-        if (sub == "link") {
-            link(sender)
-            return true
-        }
-        if (sub !in ADMIN_SUBS) {
+        val sub = AtlasSubcommand.parse(args.firstOrNull())
+        if (sub == null) {
             help(sender)
             return true
         }
-        if (!sender.hasPermission(PERM_ADMIN)) {
+        if (sub.adminOnly && !sender.hasPermission(PERM_ADMIN)) {
             error(sender, AtlasMessages.NO_PERMISSION)
             return true
         }
-        val rest = args.drop(1)
         when (sub) {
-            "status" -> status(sender)
-            "reload" -> reload(sender)
-            "render" -> worldAction(sender, rest, render = true)
-            "compact" -> worldAction(sender, rest, render = false)
-            "marker" -> marker(sender, rest)
+            AtlasSubcommand.LINK -> link(sender)
+            AtlasSubcommand.STATUS -> status(sender)
+            AtlasSubcommand.RELOAD -> reload(sender)
+            AtlasSubcommand.RENDER, AtlasSubcommand.COMPACT -> worldAction(sender, args.drop(1), render = sub == AtlasSubcommand.RENDER)
+            AtlasSubcommand.MARKER -> marker(sender, args.drop(1))
         }
         return true
     }
@@ -108,11 +104,10 @@ class PaperCommands(
     }
 
     private fun status(sender: CommandSender) {
-        val fallbackPort = plugin.config.getInt("web.port", AtlasConfig.DEFAULT_PORT)
         async(sender) {
             val header = Component.text(AtlasMessages.STATUS_HEADER, NamedTextColor.AQUA)
             val active = host.active
-                ?: return@async listOf(header, infoLine(AtlasMessages.webStatus(running = false, port = fallbackPort, wsCount = 0, queueSize = 0)))
+                ?: return@async listOf(header, infoLine(AtlasMessages.webStatus(running = false, port = host.configuredPort, wsCount = 0, queueSize = 0)))
             val runtime = active.runtime
             val web = active.config.web
             val running = web.enabled && runtime.localPort > 0
@@ -133,6 +128,8 @@ class PaperCommands(
     }
 
     private fun reload(sender: CommandSender) {
+        val requester = try { sender.name } catch (_: Exception) { "<unknown>" }
+        val reply = commandReply(sender, plugin, host.pendingTasks)
         // World info must be read on the global region thread (Folia) / main thread (Paper).
         plugin.server.globalRegionScheduler.execute(plugin) {
             val future = try {
@@ -143,8 +140,8 @@ class PaperCommands(
             }
             // Completes on the lifecycle thread; reply() moves the message to the sender's thread.
             future.whenComplete { active, t ->
-                if (t == null && active != null) reply(sender, listOf(successLine(AtlasMessages.RELOADED)))
-                else plugin.logger.warning("YuiAtlas reload requested by ${sender.name} failed; see the error above")
+                if (t == null && active != null) reply(listOf(successLine(AtlasMessages.RELOADED)))
+                else plugin.logger.warning("YuiAtlas reload requested by $requester failed; see the error above")
             }
         }
     }
@@ -187,7 +184,7 @@ class PaperCommands(
             error(sender, AtlasMessages.PLAYER_ONLY)
             return
         }
-        val label = labelArgs.joinToString(" ").trim().take(MAX_LABEL).trim()
+        val label = labelArgs.joinToString(" ").trim().takeLabel(MAX_MARKER_LABEL).trimEnd()
         if (label.isEmpty()) {
             help(sender)
             return
@@ -248,15 +245,15 @@ class PaperCommands(
         val admin = sender.hasPermission(PERM_ADMIN)
         val active = host.active
         val worldIds = active?.worlds?.worlds?.keys?.toList().orEmpty()
-        val sub = args.getOrNull(0)?.lowercase(Locale.ROOT)
+        val sub = AtlasSubcommand.parse(args.firstOrNull())
         val action = args.getOrNull(1)?.lowercase(Locale.ROOT)
         val candidates: List<String> = when {
-            args.size == 1 -> if (admin) listOf("link") + ADMIN_SUBS else listOf("link")
+            args.size == 1 -> AtlasSubcommand.visible(admin).map { it.key }
             !admin -> emptyList()
-            args.size == 2 && (sub == "render" || sub == "compact") -> worldIds + ALL
-            args.size == 2 && sub == "marker" -> listOf("add", "remove", "list")
-            args.size == 3 && sub == "marker" && action == "list" -> worldIds
-            args.size == 3 && sub == "marker" && action == "remove" && active != null -> {
+            args.size == 2 && (sub == AtlasSubcommand.RENDER || sub == AtlasSubcommand.COMPACT) -> worldIds + ALL
+            args.size == 2 && sub == AtlasSubcommand.MARKER -> listOf("add", "remove", "list")
+            args.size == 3 && sub == AtlasSubcommand.MARKER && action == "list" -> worldIds
+            args.size == 3 && sub == AtlasSubcommand.MARKER && action == "remove" && active != null -> {
                 val world = (sender as? Player)?.let { active.worlds.id(it.world) }
                 if (world == null) emptyList() else markerIds(active, world)
             }
@@ -266,13 +263,9 @@ class PaperCommands(
         return candidates.filter { it.lowercase(Locale.ROOT).startsWith(prefix) }
     }
 
-    /** In-memory, lock-protected read; safe on the calling thread. */
+    /** Reads only the last committed snapshot, never the writer lock. */
     private fun markerIds(active: ActiveAtlas, world: String): List<String> =
-        try {
-            active.runtime.markerStore.list(world).map { it.id }.take(MAX_LIST)
-        } catch (e: Exception) {
-            emptyList()
-        }
+        active.runtime.markerStore.list(world).take(MAX_LIST).map { it.id }
 
     /**
      * A world named by the sender, captured on the calling thread: the raw [name] (map id or Bukkit world
@@ -325,38 +318,10 @@ class PaperCommands(
     }
 
     private fun deliver(sender: CommandSender, future: CompletableFuture<List<Component>>) {
+        val reply = commandReply(sender, plugin, host.pendingTasks)
         future.whenComplete { lines, t ->
             if (t != null) plugin.logger.log(Level.WARNING, "YuiAtlas command failed", t)
-            else reply(sender, lines)
-        }
-    }
-
-    /**
-     * Sends [lines] (in order, as one task) on the thread that owns [sender]. Players / entities use
-     * their entity scheduler (dropped if they left meanwhile), command blocks their region; the console
-     * and other non-world senders are thread-safe and receive the lines directly.
-     */
-    private fun reply(sender: CommandSender, lines: List<Component>) {
-        if (lines.isEmpty()) return
-        val send = Runnable { for (line in lines) sender.sendMessage(line) }
-        val owner = (sender as? ProxiedCommandSender)?.caller ?: sender
-        try {
-            when (owner) {
-                is Entity -> host.pendingTasks.schedule { done ->
-                    owner.scheduler.run(plugin, { if (done()) send.run() }, { done() })
-                }
-                is BlockCommandSender -> {
-                    val block = owner.block
-                    host.pendingTasks.schedule { done ->
-                        plugin.server.regionScheduler.run(plugin, block.world, block.x shr 4, block.z shr 4) {
-                            if (done()) send.run()
-                        }
-                    }
-                }
-                else -> send.run()
-            }
-        } catch (t: Throwable) {
-            // Plugin disabling or sender gone: the reply is dropped.
+            else reply(lines)
         }
     }
 
@@ -373,7 +338,33 @@ class PaperCommands(
         const val PERM_ADMIN = "yuiatlas.admin"
         private const val ALL = "all"
         private const val MAX_LIST = 50
-        private const val MAX_LABEL = 64
-        private val ADMIN_SUBS = listOf("status", "render", "marker", "compact", "reload")
     }
+}
+
+/** Capture sender-owned state on the calling thread, before installing any async completion. */
+internal fun commandReply(sender: CommandSender, plugin: Plugin, pending: PendingFoliaTasks): (List<Component>) -> Unit = try {
+    val owner = (sender as? ProxiedCommandSender)?.caller ?: sender
+    val entity = (owner as? Entity)?.scheduler
+    val region = (owner as? BlockCommandSender)?.block?.let { Triple(it.world, it.x shr 4, it.z shr 4) }
+    fun(lines: List<Component>) {
+        if (lines.isEmpty()) return
+        val send = Runnable { for (line in lines) sender.sendMessage(line) }
+        try {
+            when {
+                entity != null -> pending.schedule { done ->
+                    entity.run(plugin, { if (done()) send.run() }, { done() })
+                }
+                region != null -> pending.schedule { done ->
+                    val (world, cx, cz) = region
+                    plugin.server.regionScheduler.run(plugin, world, cx, cz) { if (done()) send.run() }
+                }
+                else -> send.run()
+            }
+        } catch (_: Throwable) {
+            // Plugin disabling or sender gone: drop the reply.
+        }
+    }
+} catch (_: Exception) {
+    // A sender can disappear during capture. Keep the command and its failure handler intact.
+    { _: List<Component> -> }
 }

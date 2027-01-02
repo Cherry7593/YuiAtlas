@@ -54,6 +54,17 @@ export class VmapTiles {
     this.cache?.put(url, etag, { status: 200, tag: etag, bytes });
   }
 
+  /**
+   * Decodes a pinned body and caches it only when that succeeds. A refused body may itself have come from the cache
+   * (damaged on disk): drop it, or every retry would replay the same bad copy.
+   */
+  admit<T>(url: string, etag: string, bytes: Uint8Array, decode: () => T): T {
+    let value: T;
+    try { value = decode(); } catch (e) { this.cache?.delete(url, etag); throw e; }
+    this.keep(url, etag, bytes);
+    return value;
+  }
+
   keepMacro(url: string, etag: string, body: Uint8Array, tile: PrefetchTile): void {
     if (this.cache) this.admitMacro(url, etag, body, tile);
   }

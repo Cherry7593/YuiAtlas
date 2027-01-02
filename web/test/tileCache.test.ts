@@ -4,49 +4,13 @@ import { TILE_CACHE_L1_BYTES, TILE_CACHE_L2_ENTRIES, TILE_CACHE_NAME, TileCache,
 import { DEFAULT_CONCURRENCY, DEFAULT_SHARD_CACHE, DEFAULT_SHARD_CONCURRENCY, VmapClient } from '../src/net/vmapClient';
 import { LOD_LEVELS } from '../src/vmap/format';
 import { MACRO_HEADER_SIZE, MACRO_MAGIC, MACRO_VERSION } from '../src/vmap/macro';
+import { MemStorage } from './memStorage';
 import { snapshot } from './vmapFixture';
 
 const ETAG = '"g2"';
 const url = (route: string, i = 0) => `/api/v1/worlds/world/${route}?lod=2&mx=${i}&mz=0&span=8&v=g2`;
 const ok = (n: number, fill = 7) => ({ status: 200, tag: ETAG, bytes: new Uint8Array(n).fill(fill) });
 
-/** In-memory CacheStorage double (insertion-ordered keys like the real Cache API). */
-class MemCache {
-  readonly entries = new Map<string, ArrayBuffer>();
-  failPut = false;
-  failMatch = false;
-  /** Slow disk: every put / delete waits this many ms. */
-  delay = 0;
-  async match(key: RequestInfo | URL): Promise<Response | undefined> {
-    if (this.failMatch) throw new DOMException('gone', 'InvalidStateError');
-    const buf = this.entries.get(String(key));
-    return buf ? new Response(buf.slice(0), { status: 200 }) : undefined;
-  }
-  async put(key: RequestInfo | URL, res: Response): Promise<void> {
-    if (this.failPut) throw new DOMException('quota', 'QuotaExceededError');
-    if (this.delay) await new Promise(r => setTimeout(r, this.delay));
-    const k = String(key);
-    this.entries.delete(k);
-    this.entries.set(k, await res.arrayBuffer());
-  }
-  async keys(): Promise<readonly Request[]> {
-    return [...this.entries.keys()].map(k => ({ url: k }) as Request);
-  }
-  async delete(req: RequestInfo | URL): Promise<boolean> {
-    if (this.delay) await new Promise(r => setTimeout(r, this.delay / 4));
-    return this.entries.delete(typeof req === 'object' && 'url' in req ? req.url : String(req));
-  }
-}
-class MemStorage {
-  readonly caches = new Map<string, MemCache>();
-  failOpen = false;
-  async open(name: string): Promise<Cache> {
-    if (this.failOpen) throw new DOMException('private mode', 'SecurityError');
-    let c = this.caches.get(name);
-    if (!c) this.caches.set(name, c = new MemCache());
-    return c as unknown as Cache;
-  }
-}
 const storage = (s: MemStorage) => s as unknown as CacheStorage;
 
 describe('immutableKey', () => {

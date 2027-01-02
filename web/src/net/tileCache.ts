@@ -130,6 +130,8 @@ export class TileCache {
   private readonly chains = new Map<string, Promise<void>>();
   /** Bumped by every `delete`: an L2 read overlapping one is not trusted. */
   private deletions = 0;
+  /** Deleted keys whose L2 copy may still be there (a storage can refuse the delete): not read until overwritten. */
+  private readonly refused = new Set<string>();
 
   constructor(options: TileCacheOptions = {}) {
     this.maxBytes = Math.max(0, options.maxBytes ?? TILE_CACHE_L1_BYTES);
@@ -213,7 +215,7 @@ export class TileCache {
         // Never read around a pending write/delete of this key.
         const chain = this.chains.get(key);
         if (chain) await chain;
-        const r = await cache.match(key);
+        const r = this.refused.has(key) ? undefined : await cache.match(key);
         if (r && r.status === 200) {
           const buf = await r.arrayBuffer();
           if (deletions !== this.deletions) {
@@ -293,10 +295,12 @@ export class TileCache {
     }
     this.deletions++;
     if (!this.storage) return;
+    this.refused.add(key);
     this.enqueue(key, async () => {
       try {
         const cache = await this.cache();
         const gone = cache !== null && await cache.delete(key);
+        this.refused.delete(key);
         this.sized(key, null);
         if (gone && this.l2Count !== null) this.l2Count = Math.max(0, this.l2Count - 1);
       } catch {
@@ -360,6 +364,7 @@ export class TileCache {
         headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(buf.byteLength) },
       }));
       this.stats.l2Writes++;
+      this.refused.delete(key);
       const fresh = !this.l2Sizes.has(key);
       this.sized(key, buf.byteLength);
       if (this.l2Count !== null && fresh) this.l2Count++;

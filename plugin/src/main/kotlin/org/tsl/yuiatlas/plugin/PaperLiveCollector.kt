@@ -10,9 +10,7 @@ import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.potion.PotionEffectType
 import java.lang.ref.WeakReference
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Real-time players, time and weather for the web map.
@@ -35,6 +33,7 @@ class PaperLiveCollector(
 ) : Listener {
     private val rounds = LiveRounds<Long>()
     private val owner = WeakReference(this)
+    @Volatile private var captures = PendingFoliaTasks()
 
     @Volatile
     private var task: ScheduledTask? = null
@@ -50,6 +49,7 @@ class PaperLiveCollector(
 
     fun start() {
         task?.cancel()
+        if (captures.isClosed) captures = PendingFoliaTasks()
         running = true
         task = plugin.server.globalRegionScheduler.runAtFixedRate(plugin, { tick() }, 20L, 1L)
     }
@@ -62,12 +62,17 @@ class PaperLiveCollector(
         } finally {
             task = null
             rounds.reset()
+            captures.close()
         }
     }
 
     private fun tick() {
         if (!running) return
-        val active = host.active ?: return
+        val active = host.active ?: run {
+            // A failed reload may leave the slot empty indefinitely. Retire the old batch once.
+            if (rounds.reset()) expireCaptures()
+            return
+        }
         val live = active.config.live
         if (++ticks < live.intervalTicks) return
         ticks = 0
@@ -80,7 +85,10 @@ class PaperLiveCollector(
         val online = if (active.config.web.ui.features.players) server.onlinePlayers.toList() else emptyList()
         val staleAfter = TimeUnit.MILLISECONDS.toNanos(maxOf(MIN_STALE_MS, live.playerUpdateIntervalMs * 4))
         val begun = rounds.begin(active.generation, worldStates, online.map { it.uniqueId }, System.nanoTime(), staleAfter)
-        begun.expired?.let(::publishAsync)
+        begun.expired?.let {
+            expireCaptures()
+            publishAsync(it)
+        }
         val round = begun.round ?: return // previous round still waiting for lagging regions
 
         val spec = CaptureSpec(active.worlds.idByUuid, live)
@@ -88,12 +96,20 @@ class PaperLiveCollector(
         if (round.seal()) publishAsync(round)
     }
 
+    private fun expireCaptures() {
+        try {
+            captures.expire()
+        } catch (e: Exception) {
+            plugin.logger.warning("YuiAtlas could not cancel expired captures: ${e.javaClass.simpleName}")
+        }
+    }
+
     /** Separate function so the one-shot callbacks cannot capture anything of [tick]'s scope (generation, player list). */
     private fun schedule(player: Player, round: LiveRounds.Round<Long>, spec: CaptureSpec) {
         val uuid = player.uniqueId
         val collector = owner
         val scheduled = try {
-            host.pendingTasks.schedule { done ->
+            captures.schedule { done ->
                 player.scheduler.run(
                     plugin,
                     {
@@ -163,8 +179,9 @@ class PaperLiveCollector(
     fun onQuit(e: PlayerQuitEvent) {
         if (!running) return
         val uuid = e.player.uniqueId
+        val through = rounds.latestRoundId
         try {
-            plugin.server.asyncScheduler.runNow(plugin) { rounds.quit(uuid, ::applyToRuntime) }
+            plugin.server.asyncScheduler.runNow(plugin) { rounds.quit(uuid, ::applyToRuntime, through) }
         } catch (t: Throwable) {
             // Plugin disabling.
         }
@@ -209,33 +226,42 @@ internal class LiveRounds<G : Any> {
         participants: Collection<UUID>,
         val startedAt: Long,
     ) {
-        private val pending: MutableSet<UUID> = ConcurrentHashMap.newKeySet<UUID>().apply {
-            addAll(participants)
-            add(SEAL)
-        }
-        private val results = ConcurrentHashMap<UUID, LivePlayer>()
-        private val finished = AtomicBoolean()
+        private val pending = participants.toHashSet()
+        private val results = HashMap<UUID, LivePlayer>()
+        private var sealed = false
+        @Volatile var isFinished = false
+            private set
 
-        val isFinished: Boolean get() = finished.get()
-
-        /** Records one participant; `true` exactly once, for the call that completed the round. */
-        fun report(uuid: UUID, player: LivePlayer?): Boolean {
-            if (player != null && uuid != SEAL && !finished.get() && uuid in pending) results[uuid] = player
-            return pending.remove(uuid) && pending.isEmpty() && finished.compareAndSet(false, true)
+        // Only bookkeeping is synchronized. Capture stays on the owning region, outside the lock.
+        @Synchronized fun report(uuid: UUID, player: LivePlayer?): Boolean {
+            if (isFinished || !pending.remove(uuid)) return false
+            if (player != null) results[uuid] = player
+            return sealed && pending.isEmpty() && finish()
         }
 
-        /** Called by the starter after every participant was scheduled; `true` if that completed the round. */
-        fun seal(): Boolean = report(SEAL, null)
+        @Synchronized fun seal(): Boolean {
+            sealed = true
+            return pending.isEmpty() && finish()
+        }
 
-        internal fun abandon(): Boolean = finished.compareAndSet(false, true)
+        @Synchronized internal fun finish(): Boolean {
+            if (isFinished) return false
+            isFinished = true
+            return true
+        }
 
-        internal fun results(): Map<UUID, LivePlayer> = HashMap(results)
+        /** The volatile finish flag publishes the now immutable results, even on expiry. */
+        internal fun results(): Map<UUID, LivePlayer> {
+            check(isFinished)
+            return results
+        }
     }
 
     private class Shown<G : Any>(val gen: G, val players: List<LivePlayer>)
 
     private val lock = Any()
-    private var seq = 0L
+    @Volatile var latestRoundId = 0L
+        private set
     private var lastPublished = 0L
     private var inFlight: Round<G>? = null
     private var shown: Shown<G>? = null
@@ -249,9 +275,9 @@ internal class LiveRounds<G : Any> {
             var expired: Round<G>? = null
             if (current != null && !current.isFinished) {
                 if (current.gen == gen && now - current.startedAt < staleAfterNanos) return Begin(null, null)
-                if (current.abandon()) expired = current
+                if (current.finish()) expired = current
             }
-            val round = Round(++seq, gen, worlds, participants, now)
+            val round = Round(++latestRoundId, gen, worlds, participants, now)
             inFlight = round
             Begin(round, expired)
         }
@@ -259,7 +285,7 @@ internal class LiveRounds<G : Any> {
     /** Hands [round]'s result to [sink] unless a newer round was already published. */
     fun publish(round: Round<G>, sink: (G, List<LiveWorldState>, List<LivePlayer>) -> Unit): Boolean =
         synchronized(lock) {
-            if (round.id <= lastPublished) return false
+            if (!round.isFinished || round.id <= lastPublished) return false
             lastPublished = round.id
             val players = round.results()
                 .filter { (uuid, _) -> (departed[uuid] ?: 0L) < round.id }
@@ -270,10 +296,11 @@ internal class LiveRounds<G : Any> {
             true
         }
 
-    /** Drops [uuid] from rounds still in flight and from the last published list. */
-    fun quit(uuid: UUID, sink: (G, List<LiveWorldState>, List<LivePlayer>) -> Unit): Boolean =
+    /** An async quit must not hide a reconnect sampled after the event. */
+    fun quit(uuid: UUID, sink: (G, List<LiveWorldState>, List<LivePlayer>) -> Unit, through: Long = latestRoundId): Boolean =
         synchronized(lock) {
-            if (seq > lastPublished) departed[uuid] = seq
+            if (lastPublished > through) return false
+            if (through > lastPublished) departed[uuid] = maxOf(departed[uuid] ?: 0L, through)
             val last = shown ?: return false
             val key = uuid.toString()
             if (last.players.none { it.uuid == key }) return false
@@ -283,16 +310,14 @@ internal class LiveRounds<G : Any> {
             true
         }
 
-    fun reset() = synchronized(lock) {
-        inFlight?.abandon()
+    /** True only on the transition from a sampled generation to idle. */
+    fun reset(): Boolean = synchronized(lock) {
+        val previous = inFlight ?: return false
+        previous.finish()
         inFlight = null
-        lastPublished = seq // late publications of rounds begun before the reset are dropped
+        lastPublished = latestRoundId // late publications of rounds begun before the reset are dropped
         shown = null
         departed.clear()
-    }
-
-    private companion object {
-        /** Starter's own slot; never a real player id. */
-        val SEAL = UUID(0L, 0L)
+        true
     }
 }

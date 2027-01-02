@@ -41,6 +41,20 @@ class AtlasMessagesTest {
     }
 
     @Test
+    fun `dispatch help and completion use the same command and permission table`() {
+        assertEquals(listOf("link"), AtlasSubcommand.visible(false).map { it.key })
+        val commands = AtlasSubcommand.visible(true)
+        assertEquals(listOf("link", "status", "render", "marker", "compact", "reload"), commands.map { it.key })
+        for (sub in commands) {
+            assertEquals(sub, AtlasSubcommand.parse(sub.key.uppercase()))
+            assertEquals(sub.key, sub.helpLine.split(' ')[1])
+            assertEquals(sub != AtlasSubcommand.LINK, sub.adminOnly)
+        }
+        assertEquals(null, AtlasSubcommand.parse(null))
+        assertEquals(null, AtlasSubcommand.parse("unknown"))
+    }
+
+    @Test
     fun `dynamic copy is formatted exactly`() {
         assertEquals(
             "网页服务 运行中｜监听端口 8125｜在线观看 3 人｜待更新超区块 12 个",
@@ -82,6 +96,8 @@ class AtlasMessagesTest {
         assertEquals("你没有权限执行该操作", cmd.getString("yuiatlas/permission-message"))
         val perms = yml.getConfigurationSection("permissions")!!
         assertEquals(setOf("yuiatlas.use", "yuiatlas.admin"), perms.getKeys(false))
+        assertEquals(PaperCommands.PERM_USE, cmd.getString("yuiatlas/permission"))
+        assertEquals(true, perms.getBoolean("${PaperCommands.PERM_ADMIN}/children/${PaperCommands.PERM_USE}"))
         assertEquals("true", perms.get("yuiatlas.use/default").toString())
         assertEquals("op", perms.getString("yuiatlas.admin/default"))
     }

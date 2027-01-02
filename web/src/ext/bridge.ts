@@ -3,6 +3,7 @@
  * scripts, plus the loader for server-registered extensions (`/api/v1/ext/manifest.json`).
  */
 import { apiUrl, type FetchFn, type WorldMeta } from '../net/api';
+import { finite } from '../net/guards';
 import { MIN_DISTANCE, type Camera, type ViewMode } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import type { LayerStore } from './layers';
@@ -67,21 +68,20 @@ export function createBridge(host: BridgeHost) {
   const call = (fn: Listener<BridgeEvent>, value: Events[BridgeEvent]) => {
     try { fn(value); } catch (err) { console.error('YuiAtlas extension listener failed', err); }
   };
-  const finite = (...v: unknown[]) => v.every(n => typeof n === 'number' && Number.isFinite(n));
   const bridge: YuiAtlasBridge = Object.freeze({
     version: 1 as const,
     getWorld: () => host.world(),
     getWorlds: () => Object.freeze([...host.worlds()]),
     getCamera: () => cameraState(host.camera),
     flyTo(x: number, y: number, z: number, distance?: number) {
-      if (!finite(x, y, z) || (distance !== undefined && !finite(distance))) throw new TypeError('yuiAtlas.flyTo: coordinates must be finite numbers');
+      if (![x, y, z].every(finite) || (distance !== undefined && !finite(distance))) throw new TypeError('yuiAtlas.flyTo: coordinates must be finite numbers');
       const d = distance === undefined ? undefined : Math.max(MIN_DISTANCE, Math.min(host.camera.maxDistance, distance));
       host.camera.flyTo([x, y, z], d);
     },
     selectWorld(worldId: string) {
       if (worldId !== host.world() && host.worlds().some(w => w.id === worldId)) host.select(worldId);
     },
-    project: (x: number, y: number, z: number) => finite(x, y, z) ? host.project([x, y, z]) : null,
+    project: (x: number, y: number, z: number) => [x, y, z].every(finite) ? host.project([x, y, z]) : null,
     addClientLayer: (id: string, spec: MarkerSetSpec) => host.layers.addClient(id, spec),
     removeClientLayer: (id: string) => host.layers.removeClient(id),
     on<K extends BridgeEvent>(event: K, callback: Listener<K>) {

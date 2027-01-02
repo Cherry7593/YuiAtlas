@@ -128,6 +128,32 @@ class MapPipelineBackoffTest {
         assertNotNull(world.store.readSuperChunk(0, 0))
     }
 
+    @Test fun `batch keys respect world and shutdown guards and wake a parked failure`() {
+        val key = DirtySuperChunkQueue.Key("world", 0, 0)
+        p.dirty(key.copy(world = "unknown"))
+        assertEquals(0, p.queueSize)
+        writeBroken()
+        p.dirty(key)
+        assertTrue(attempted())
+        assertTrue(attempted())
+        for (wait in listOf(1, 5)) { now.addAndGet(wait * minute); assertTrue(attempted()) }
+
+        // The fourth failure normally waits 15 minutes. A batch mark must wake it at five.
+        writeFixed()
+        now.addAndGet(5 * minute - 1)
+        assertTrue(!attempted())
+        PaperDirtyListener.DirtyBatch().mark("world", 1, 1) { p.dirty(it) }
+        assertEquals(1, p.queueSize)
+        assertTrue(!attempted())
+        now.incrementAndGet()
+        assertTrue(attempted())
+        assertEquals(0, p.queueSize)
+        assertNotNull(world.store.readSuperChunk(0, 0))
+        p.close()
+        p.dirty(key)
+        assertEquals(0, p.queueSize)
+    }
+
     @Test fun `a mark during the failing attempt stays parked and other superchunks are unaffected`() {
         writeBroken()
         p.dirty("world", 0, 0)

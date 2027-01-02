@@ -124,7 +124,17 @@ class MapPipeline(
     /** Marks superchunk ([scX], [scZ]) of [world] for a live re-render. Cheap and callable from any thread. */
     fun dirty(world: String, scX: Int, scZ: Int) {
         if (closing.get() || world !in states) return
-        if (!backoff.mark(DirtySuperChunkQueue.Key(world, scX, scZ))) queue.add(world, scX, scZ)
+        enqueueDirty(DirtySuperChunkQueue.Key(world, scX, scZ))
+    }
+
+    internal fun dirty(key: DirtySuperChunkQueue.Key) {
+        if (closing.get() || key.world !in states) return
+        enqueueDirty(key)
+    }
+
+    private fun enqueueDirty(key: DirtySuperChunkQueue.Key) {
+        // A mark can expedite a parked retry even when the key is also queued.
+        if (!backoff.mark(key)) queue.add(key)
     }
 
     /**

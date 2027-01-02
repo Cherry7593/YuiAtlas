@@ -8,6 +8,7 @@ import type { Camera } from '../render/camera';
 import type { Vec3 } from '../render/math';
 import type { Ray } from '../render/pick';
 import { copyText } from '../ui/clipboard';
+import { el as node } from '../ui/dom';
 import { localized, onLocale, t } from '../ui/i18n';
 import type { LayerStore } from './layers';
 import { anchorOf, inRange, poiInRange, safeLink, shapeContains, type MapMarker, type PoiMarker, type ShapeMarker, type VectorMarker } from './markerSets';
@@ -19,10 +20,6 @@ const MAX_PINS = 400;
 const DOT_ANCHOR = 7;
 /** Popup clearance: to its point, to the viewport sides, and to the HUD rows along the top and bottom. */
 const POPUP_GAP = 14, POPUP_SIDE = 8, POPUP_BAR = 72;
-
-function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
-  const n = document.createElement(tag); n.className = className; return n;
-}
 
 type Pin = { el: HTMLButtonElement; marker: PoiMarker; x: number; y: number; frame: number };
 type Project = (p: Vec3, out?: [number, number]) => [number, number] | null;

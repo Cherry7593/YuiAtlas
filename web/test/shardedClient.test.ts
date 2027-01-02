@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { FetchFn, ShardMeta } from '../src/net/api';
 import { ShardTable, parseManifest } from '../src/net/shards';
+import { TileCache } from '../src/net/tileCache';
 import { StaleSnapshotError, VmapClient, type SnapshotChange, type VmapClientOptions } from '../src/net/vmapClient';
+import { MemStorage } from './memStorage';
 import { coordsBytes, paletteBytes, packed, snapshot } from './vmapFixture';
 
 const BASE = '/api/v1/worlds/world';
@@ -502,6 +504,35 @@ describe('sharded VmapClient', () => {
     expect(client.etag).toBe(f.etag);
     expect(client.superChunks()).toEqual([[-2, 3]]);
     expect(changes.at(-1)).toMatchObject({ kind: 'reset', etag: f.etag });
+  });
+
+  // 0..8 bytes do not even hold the palette packet's header.
+  it.each([
+    [0, false], [7, false], [8, false], [24, false], [24, true],
+  ])('never replays a damaged %i-byte copy from the disk cache (delete refused: %s)', async (size, failDelete) => {
+    const disk = new MemStorage(), storage = disk as unknown as CacheStorage;
+    const earlier = new TileCache({ storage });
+    const bad = (tag: string) => ({ status: 200, tag, bytes: new Uint8Array(size).fill(7) });
+    expect(earlier.put(`${PALETTE}?v=p1`, '"p1"', bad('"p1"'))).toBe(true);
+    expect(earlier.put(`${COORDS}?sx=0&sz=0&v=a1`, '"a1"', bad('"a1"'))).toBe(true);
+    await earlier.idle();
+    const [cache] = disk.caches.values();
+    expect(cache!.entries.size).toBe(2);
+    cache!.failDelete = failDelete;
+
+    const { server, client, coordsCalls } = setup({ tileCache: new TileCache({ storage }) });
+    await expect(client.open()).rejects.toThrow();
+    expect(server.count(PALETTE)).toBe(0); // the cached copy answered
+    await client.open('reset');
+    expect(server.count(PALETTE)).toBe(1);
+    expect(client.state).toBe('ready');
+
+    client.planShards([A_VIEW], 0);
+    await until(() => !client.loadingShardCoords);
+    expect(coordsCalls()).toEqual([]);
+    client.planShards([A_VIEW], 5000);
+    await until(() => client.superChunks().length === 2);
+    expect(coordsCalls()).toEqual([['0:0', '"a1"']]);
   });
 
   it('dispose cancels shard loads and rejects waiting requests', async () => {

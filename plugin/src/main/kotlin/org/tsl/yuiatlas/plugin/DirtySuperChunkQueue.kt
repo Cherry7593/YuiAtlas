@@ -21,7 +21,7 @@ class DirtySuperChunkQueue {
     /** Producers never wait on the drain, metrics, or any map writer. */
     fun add(world: String, scX: Int, scZ: Int): Boolean = add(Key(world, scX, scZ))
 
-    private fun add(key: Key): Boolean {
+    internal fun add(key: Key): Boolean {
         val members = worlds.computeIfAbsent(key.world) { ConcurrentHashMap.newKeySet() }
         if (!members.add(key)) return false
         order.offer(Ticket(key, members))
@@ -49,39 +49,34 @@ class DirtySuperChunkQueue {
     fun sizeOf(world: String): Int = worlds[world]?.size ?: 0
 
     companion object {
-        /** Blocks per superchunk side. */
-        const val BLOCKS = 64
+        const val BLOCK_SHIFT = 6
+        const val CHUNK_SHIFT = 2
+        const val BLOCKS = 1 shl BLOCK_SHIFT
 
-        /** Superchunk containing a block / chunk coordinate (floor division, safe for negatives). */
-        fun superChunkOfBlock(block: Int): Int = block shr 6
-        fun superChunkOfChunk(chunk: Int): Int = chunk shr 2
+        /** Arithmetic shifts round down, including for negative coordinates. */
+        fun superChunkOfBlock(block: Int): Int = block shr BLOCK_SHIFT
+        fun superChunkOfChunk(chunk: Int): Int = chunk shr CHUNK_SHIFT
 
-        /**
-         * Superchunks whose render depends on the block column at ([x], [z]): its own superchunk plus the
-         * side neighbours whose culling halo contains it (blocks on a superchunk border). Culling only looks
-         * at the four side neighbours, so diagonal superchunks are never affected. 1 to 3 entries.
-         */
-        fun superChunksAroundBlock(x: Int, z: Int): List<Pair<Int, Int>> {
-            val sx = superChunkOfBlock(x); val sz = superChunkOfBlock(z)
-            val out = arrayListOf(sx to sz)
-            edge(x)?.let { out += (sx + it) to sz }
-            edge(z)?.let { out += sx to (sz + it) }
-            return out
+        /** Culling only needs side neighbours; Paper dirty events also mark the diagonal. */
+        fun superChunksAroundBlock(x: Int, z: Int): List<Pair<Int, Int>> = buildList {
+            visit(x, z, BLOCK_SHIFT, corners = false) { sx, sz -> add(sx to sz) }
         }
 
-        /** Superchunks affected by a whole chunk (e.g. chunk load / generation); 1 to 3 entries. */
-        fun superChunksAroundChunk(cx: Int, cz: Int): List<Pair<Int, Int>> {
-            val sx = superChunkOfChunk(cx); val sz = superChunkOfChunk(cz)
-            val out = arrayListOf(sx to sz)
-            when (cx and 3) { 0 -> out += (sx - 1) to sz; 3 -> out += (sx + 1) to sz }
-            when (cz and 3) { 0 -> out += sx to (sz - 1); 3 -> out += sx to (sz + 1) }
-            return out
+        fun superChunksAroundChunk(cx: Int, cz: Int): List<Pair<Int, Int>> = buildList {
+            visit(cx, cz, CHUNK_SHIFT, corners = false) { sx, sz -> add(sx to sz) }
         }
 
-        private fun edge(block: Int): Int? = when (block and (BLOCKS - 1)) {
-            0 -> -1
-            BLOCKS - 1 -> 1
-            else -> null
+        @PublishedApi
+        internal inline fun visit(x: Int, z: Int, shift: Int, corners: Boolean, dirty: (Int, Int) -> Unit) {
+            val sx = x shr shift
+            val sz = z shr shift
+            val mask = (1 shl shift) - 1
+            val dx = when (x and mask) { 0 -> -1; mask -> 1; else -> 0 }
+            val dz = when (z and mask) { 0 -> -1; mask -> 1; else -> 0 }
+            dirty(sx, sz)
+            if (dx != 0) dirty(sx + dx, sz)
+            if (dz != 0) dirty(sx, sz + dz)
+            if (corners && dx != 0 && dz != 0) dirty(sx + dx, sz + dz)
         }
     }
 }

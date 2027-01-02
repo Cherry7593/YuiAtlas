@@ -99,15 +99,10 @@ impl Checkpoint {
     /// Call only after publishing the corresponding shard.
     pub(super) fn save(mut self, path: &Path, shard: &Path) -> Result<()> {
         self.header = header_bytes(shard)?;
-        let dir = path.parent().unwrap();
-        let mut tmp = vmap::temp_in(dir)?;
+        let mut tmp = vmap::temp_for(path)?;
         serde_json::to_writer(&mut tmp, &self)?;
         tmp.flush()?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
-        #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
-        Ok(())
+        vmap::publish(tmp, path)
     }
 }
 

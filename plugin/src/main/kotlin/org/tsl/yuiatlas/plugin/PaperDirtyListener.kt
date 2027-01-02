@@ -28,6 +28,7 @@ import org.bukkit.event.player.PlayerBucketFillEvent
 import org.bukkit.event.world.ChunkPopulateEvent
 import org.bukkit.event.world.ChunkUnloadEvent
 import org.bukkit.event.world.StructureGrowEvent
+import org.tsl.yuiatlas.plugin.DirtySuperChunkQueue.Key
 
 /**
  * Marks superchunks dirty when visible blocks change. Handlers run on whichever thread owns the
@@ -45,34 +46,43 @@ class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
     }
 
     private fun mark(block: Block) = mark(block.world, block.x, block.z)
-    private fun mark(state: BlockState) = mark(state.world, state.x, state.z)
 
-    private fun markAll(blocks: Collection<Block>) {
-        if (blocks.isEmpty()) return
-        val active = host.active ?: return
-        val id = active.worlds.id(blocks.first().world) ?: return
-        val seen = HashSet<Long>()
-        for (b in blocks) markBlock(b.x, b.z) { scX, scZ ->
-            if (seen.add((scX.toLong() shl 32) or (scZ.toLong() and 0xFFFFFFFFL))) active.runtime.pipeline.dirty(id, scX, scZ)
-        }
-    }
+    private fun markAll(blocks: Collection<Block>) = markAll(blocks, Block::getWorld, Block::getX, Block::getZ)
+    private fun markStates(states: Collection<BlockState>) = markAll(states, BlockState::getWorld, BlockState::getX, BlockState::getZ)
 
-    private fun markStates(states: Collection<BlockState>) {
+    private inline fun <T> markAll(items: Collection<T>, world: (T) -> World, x: (T) -> Int, z: (T) -> Int) {
+        if (items.isEmpty()) return
         val active = host.active ?: return
-        val seen = HashSet<Long>()
-        for (s in states) {
-            val id = active.worlds.id(s.world) ?: continue
-            markBlock(s.x, s.z) { scX, scZ ->
-                if (seen.add((scX.toLong() shl 32) or (scZ.toLong() and 0xFFFFFFFFL))) active.runtime.pipeline.dirty(id, scX, scZ)
-            }
+        val batch = DirtyBatch()
+        for (item in items) {
+            val id = active.worlds.id(world(item)) ?: continue
+            batch.mark(id, x(item), z(item)) { active.runtime.pipeline.dirty(it) }
         }
     }
 
     private fun markPiston(piston: Block, blocks: List<Block>, direction: BlockFace) {
-        mark(piston)
-        mark(piston.getRelative(direction))
-        if (blocks.isEmpty()) return
-        markAll(blocks + blocks.map { it.getRelative(direction) })
+        val active = host.active ?: return
+        visitPiston(piston, blocks, direction, { active.worlds.id(it.world) }, Block::getX, Block::getZ) {
+            active.runtime.pipeline.dirty(it)
+        }
+    }
+
+    /** One invocation only. Most batches stay inside their first superchunk. */
+    internal class DirtyBatch {
+        private var first: Key? = null
+        private var seen: HashSet<Key>? = null
+
+        private fun newKey(world: String, scX: Int, scZ: Int): Key? {
+            val head = first ?: return Key(world, scX, scZ).also { first = it }
+            if (head.scX == scX && head.scZ == scZ && head.world == world) return null
+            val keys = seen ?: HashSet<Key>().also { it.add(head); seen = it }
+            val key = Key(world, scX, scZ)
+            return if (keys.add(key)) key else null
+        }
+
+        inline fun mark(world: String, x: Int, z: Int, dirty: (Key) -> Unit) {
+            markBlock(x, z) { sx, sz -> newKey(world, sx, sz)?.let(dirty) }
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -163,31 +173,51 @@ class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
     }
 
     companion object {
-        const val SUPERCHUNK_SHIFT = 6
-        const val EDGE = (1 shl SUPERCHUNK_SHIFT) - 1
+        const val SUPERCHUNK_SHIFT = DirtySuperChunkQueue.BLOCK_SHIFT
+        const val EDGE = DirtySuperChunkQueue.BLOCKS - 1
 
-        /** Superchunk containing the block, plus neighbours when the block sits on a superchunk edge. */
-        inline fun markBlock(blockX: Int, blockZ: Int, dirty: (Int, Int) -> Unit) {
-            val scX = blockX shr SUPERCHUNK_SHIFT
-            val scZ = blockZ shr SUPERCHUNK_SHIFT
-            val dx = when (blockX and EDGE) { 0 -> -1; EDGE -> 1; else -> 0 }
-            val dz = when (blockZ and EDGE) { 0 -> -1; EDGE -> 1; else -> 0 }
-            dirty(scX, scZ)
-            if (dx != 0) dirty(scX + dx, scZ)
-            if (dz != 0) dirty(scX, scZ + dz)
-            if (dx != 0 && dz != 0) dirty(scX + dx, scZ + dz)
+        internal inline fun <T> visitPiston(
+            piston: T, blocks: List<T>, direction: BlockFace,
+            worldId: (T) -> String?, x: (T) -> Int, z: (T) -> Int, dirty: (Key) -> Unit,
+        ) {
+            val dx = direction.modX
+            val dz = direction.modZ
+            // As before, the base and head are independent marks, even for an empty move.
+            worldId(piston)?.let { id ->
+                val px = x(piston)
+                val pz = z(piston)
+                markBlock(px, pz) { sx, sz -> dirty(Key(id, sx, sz)) }
+                markBlock(px + dx, pz + dz) { sx, sz -> dirty(Key(id, sx, sz)) }
+            }
+            if (blocks.isEmpty()) return
+
+            // Paper's list may materialize a Block on each read. Save only the projected targets
+            // so every source is emitted first. Vertical targets already match their sources.
+            val batch = DirtyBatch()
+            if (dx == 0 && dz == 0) {
+                for (block in blocks) batch.mark(worldId(block) ?: continue, x(block), z(block), dirty)
+                return
+            }
+            val coords = IntArray(2 * blocks.size)
+            val worlds = arrayOfNulls<String>(blocks.size)
+            for ((i, block) in blocks.withIndex()) {
+                val id = worldId(block) ?: continue
+                val bx = x(block)
+                val bz = z(block)
+                batch.mark(id, bx, bz, dirty)
+                coords[2 * i] = bx + dx
+                coords[2 * i + 1] = bz + dz
+                worlds[i] = id
+            }
+            for (i in worlds.indices) {
+                batch.mark(worlds[i] ?: continue, coords[2 * i], coords[2 * i + 1], dirty)
+            }
         }
 
-        /** Superchunk containing the chunk, plus neighbours when the chunk borders another superchunk. */
-        inline fun markChunk(chunkX: Int, chunkZ: Int, dirty: (Int, Int) -> Unit) {
-            val scX = chunkX shr 2
-            val scZ = chunkZ shr 2
-            val dx = when (chunkX and 3) { 0 -> -1; 3 -> 1; else -> 0 }
-            val dz = when (chunkZ and 3) { 0 -> -1; 3 -> 1; else -> 0 }
-            dirty(scX, scZ)
-            if (dx != 0) dirty(scX + dx, scZ)
-            if (dz != 0) dirty(scX, scZ + dz)
-            if (dx != 0 && dz != 0) dirty(scX + dx, scZ + dz)
-        }
+        inline fun markBlock(blockX: Int, blockZ: Int, dirty: (Int, Int) -> Unit) =
+            DirtySuperChunkQueue.visit(blockX, blockZ, SUPERCHUNK_SHIFT, corners = true, dirty)
+
+        inline fun markChunk(chunkX: Int, chunkZ: Int, dirty: (Int, Int) -> Unit) =
+            DirtySuperChunkQueue.visit(chunkX, chunkZ, DirtySuperChunkQueue.CHUNK_SHIFT, corners = true, dirty)
     }
 }

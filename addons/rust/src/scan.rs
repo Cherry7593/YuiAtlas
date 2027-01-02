@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -91,10 +92,19 @@ fn file_coords(name: &str, prefix: &str, suffix: &str) -> Option<Coord> {
     (name == format!("{prefix}{}.{}{suffix}", c.0, c.1)).then_some(c)
 }
 fn stat(e: &fs::DirEntry) -> Result<(u64, u32, u64)> {
-    let m = e.path().metadata()?;
-    ensure!(m.is_file(), "Not a regular file: {}", e.path().display());
-    let t = m.modified()?.duration_since(UNIX_EPOCH)?;
-    Ok((t.as_secs(), t.subsec_nanos(), m.len()))
+    let path = e.path();
+    let ctx = || format!("stat {}", path.display());
+    let m = path.metadata().with_context(ctx)?;
+    ensure!(m.is_file(), "Not a regular file: {}", path.display());
+    // Only equality matters. Restored archives can carry times before 1970: count those down from the top.
+    let (secs, nanos) = match m.modified().with_context(ctx)?.duration_since(UNIX_EPOCH) {
+        Ok(t) => (t.as_secs(), t.subsec_nanos()),
+        Err(before) => (
+            !before.duration().as_secs(),
+            before.duration().subsec_nanos(),
+        ),
+    };
+    Ok((secs, nanos, m.len()))
 }
 fn catalog(path: &Path) -> Result<Catalog> {
     let mut regions = Catalog::new();
@@ -345,7 +355,9 @@ pub fn run(s: Scan) -> Result<Summary> {
         cp.save(&checkpoint, &path)?;
         summary.shards_written += 1;
         if !s.json {
-            eprintln!(
+            // Unlike eprintln!, a closed terminal or pipe must not panic a scan that may run for hours.
+            let _ = writeln!(
+                std::io::stderr(),
                 "Committed {} ({} regions scanned, {} skipped)",
                 path.display(),
                 summary.regions_scanned,

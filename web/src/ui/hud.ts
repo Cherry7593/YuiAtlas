@@ -1,6 +1,6 @@
 import type { WorldMeta, Player, Marker, WebFeatures } from '../net/api';
 import type { LiveStatus } from '../net/liveSocket';
-import { isViewMode, type Camera, type ViewMode } from '../render/camera';
+import { focusHeight, isViewMode, type Camera, type ViewMode } from '../render/camera';
 import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
 import { copyText } from './clipboard';
@@ -259,7 +259,7 @@ export class Hud {
   private jump(c: Coords): void {
     if (compact()) this.setPanel(false);
     const y = c.y ?? this.camera.focus()[1];
-    this.camera.flyTo([c.x, Math.max(-128, Math.min(y, 700)), c.z]);
+    this.camera.flyTo([c.x, focusHeight(y), c.z]);
     this.toast(`${t('jumpedCoords')} ${formatCoords(c)}`);
   }
 

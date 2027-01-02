@@ -252,8 +252,9 @@ class ExtensionApiTest {
         api.registerWebScript("road", "a.js")
         assertEquals(1, pushed)
 
-        AtlasServices.unregister(services, plugin, api)
+        AtlasServices.unregister(plugin, api) { services }
         assertEquals(listOf("unregisterAll", plugin), calls.last())
+        assertTrue(api.worldIds().isEmpty())
         assertEquals(0, api.markerSets.size("world"))
         assertNull(api.web.asset("road", "a.js"))
         assertFailsWith<IllegalStateException> { api.putMarkerSet("world", "b", set("b")) }
@@ -262,6 +263,18 @@ class ExtensionApiTest {
         api.removeMarkerSet("world", "a")
         api.unregisterWebExtension("road")
         assertEquals(1, pushed, "listener released on disable")
+
+        var reads = 0
+        val stale = AtlasExtensions({ reads++; setOf("old") }, { reads++; "https://map.example" })
+        assertEquals(setOf("old"), stale.worldIds())
+        assertEquals("https://map.example", stale.publicUrl())
+        assertFailsWith<IllegalStateException> {
+            AtlasServices.unregister(plugin, stale) { error("services unavailable") }
+        }
+        assertTrue(stale.worldIds().isEmpty())
+        assertNull(stale.publicUrl())
+        assertEquals(2, reads, "stale handles no longer call into the plugin")
+        assertFailsWith<IllegalStateException> { stale.putMarkerSet("world", "a", set("a")) }
     }
 
     // ------------------------------------------------------------ HTTP + WebSocket

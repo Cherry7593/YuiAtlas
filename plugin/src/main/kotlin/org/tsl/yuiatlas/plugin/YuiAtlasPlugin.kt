@@ -30,8 +30,7 @@ class YuiAtlasPlugin : JavaPlugin() {
 
     override fun onEnable() {
         val epoch = gate.open()
-        // The public API outlives runtime generations (/yuiatlas reload) and is registered before
-        // dependent plugins enable, so they can find it in their own onEnable.
+        // The public API outlives runtime generations (/yuiatlas reload).
         val extensions = AtlasExtensions(
             worlds = { this.host?.active?.worlds?.worlds?.keys ?: emptySet() },
             url = { this.host?.active?.config?.web?.publicUrl },
@@ -124,8 +123,7 @@ class YuiAtlasPlugin : JavaPlugin() {
             listOf(
                 ShutdownSteps.Step("stop publishing generations") { host?.beginShutdown() },
                 ShutdownSteps.Step("stop bStats", ::stopMetrics),
-                ShutdownSteps.Step("unregister services") { server.servicesManager.unregisterAll(plugin) },
-                ShutdownSteps.Step("close extension API") { extensions?.close() },
+                ShutdownSteps.Step("unregister services") { AtlasServices.unregister(plugin, extensions) { server.servicesManager } },
                 ShutdownSteps.Step("stop live collector") { live?.stop() },
                 ShutdownSteps.Step("cancel global region tasks") { server.globalRegionScheduler.cancelTasks(plugin) },
                 ShutdownSteps.Step("cancel async tasks") { server.asyncScheduler.cancelTasks(plugin) },

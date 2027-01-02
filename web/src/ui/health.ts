@@ -1,5 +1,6 @@
 /** Server health report (docs/http-api-v1.md §4.6): validation, load levels and the region map layer. No DOM here. */
 import type { MarkerSetSpec } from '../ext/markerSets';
+import { finite, record } from '../net/guards';
 import { t } from './i18n';
 
 export interface RegionHealth {
@@ -24,8 +25,6 @@ export const MAX_REGION_ROWS = 24;
 /** Height the camera flies to when a region is picked. */
 export const REGION_Y = 96;
 
-const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
-const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const count = (v: unknown) => finite(v) && v > 0 ? v : 0;
 
 function parseRegion(v: unknown): RegionHealth | null {

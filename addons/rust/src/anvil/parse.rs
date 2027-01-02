@@ -1033,4 +1033,100 @@ mod tests {
         // Truncated NBT is an error.
         assert!(parse_chunk(&shared[..shared.len() - 1]).is_err());
     }
+
+    /// `levels` wrappers around a byte: lists, compounds, or compounds under the empty key.
+    fn nested(levels: usize, wrap: impl Fn(T) -> T) -> T {
+        (0..levels).fold(T::Byte(1), |inner, _| wrap(inner))
+    }
+
+    /// A stack overflow aborts the whole scan, so the depth limit must hold on a default 2 MiB worker.
+    #[test]
+    fn deepest_accepted_nesting_fits_a_worker_stack() {
+        let list = |t: T| {
+            let ty = match &t {
+                T::Byte(_) => BYTE,
+                _ => LIST,
+            };
+            T::List(ty, vec![t])
+        };
+        let property = |value| {
+            T::comp(vec![
+                ("Name", T::str("stone")),
+                ("Properties", T::comp(vec![("p", value)])),
+            ])
+        };
+        // Root, sections, section, block_states, palette and entry are six levels; Properties is the seventh.
+        let entries = [
+            property(nested(505, list)),
+            property(nested(505, |t| T::comp(vec![("", t)]))),
+            nested(507, |t| T::comp(vec![("", t)])),
+        ];
+        for entry in entries {
+            let states = T::comp(vec![("palette", T::List(COMPOUND, vec![entry]))]);
+            let doc = modern(vec![section(vec![
+                ("Y", T::Byte(0)),
+                ("block_states", states),
+            ])]);
+            let run = move || {
+                let limits = super::super::prune::Limits {
+                    retained: 1 << 20,
+                    streamed: 1 << 20,
+                };
+                let kept = super::super::prune::map_fields(&doc[..], limits).unwrap();
+                parse_chunk(&kept).unwrap().unwrap().len()
+            };
+            let worker = std::thread::Builder::new().stack_size(2 << 20);
+            assert_eq!(worker.spawn(run).unwrap().join().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn damaged_documents_are_errors_or_chunks_but_never_panics() {
+        let values: Vec<u32> = (0..4096).map(|i| i % 5).collect();
+        let names = ["air", "stone", "water", "oak_log[axis=y]", "x"];
+        let doc = modern(vec![section(vec![
+            ("Y", T::Byte(-4)),
+            (
+                "block_states",
+                T::comp(vec![
+                    (
+                        "palette",
+                        T::List(STRING, names.iter().map(|n| T::str(n)).collect()),
+                    ),
+                    ("data", T::Longs(pack(&values, 4))),
+                ]),
+            ),
+            (
+                "biomes",
+                T::comp(vec![("palette", T::List(STRING, vec![T::str("plains")]))]),
+            ),
+            ("SkyLight", T::Bytes(vec![0x5A; NIBBLES])),
+        ])]);
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let (mut ok, mut failed) = (0, 0);
+        for _ in 0..4000 {
+            let mut damaged = doc.clone();
+            for _ in 0..=random(3) {
+                // Mostly the structured head: the packed arrays accept any byte.
+                let range = if random(4) == 0 { doc.len() } else { 220 };
+                let at = random(range);
+                damaged[at] = random(256) as u8;
+            }
+            if random(8) == 0 {
+                let len = random(doc.len());
+                damaged.truncate(len);
+            }
+            match parse_chunk(&damaged) {
+                Ok(_) => ok += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        assert!(ok > 100 && failed > 100, "{ok} accepted, {failed} rejected");
+    }
 }

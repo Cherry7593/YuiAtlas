@@ -432,6 +432,85 @@ fn mismatched_committed_header_forces_rebuild_even_when_mtimes_match() {
     assert_eq!(counters(&p), (1, 2));
 }
 
+/// A plugin running as another user must still read what the scanner publishes, and an operator's
+/// chmod must survive the next incremental scan.
+#[cfg(unix)]
+#[test]
+fn published_files_use_ordinary_permissions_and_keep_changed_ones() {
+    use std::os::unix::fs::PermissionsExt;
+    let (cli, tmp) = setup();
+    let (world, out) = (tmp.path().join("world"), tmp.path().join("out"));
+    generate(&world, "v1");
+    ok(&cli.scan(&world, &out, false), "scan");
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // `scan.lock` is created the ordinary way, so it shows what this umask allows.
+    let ordinary = mode(&out.join("scan.lock"));
+    for name in files(&out).keys() {
+        assert_eq!(mode(&out.join(name)), ordinary, "{name}");
+    }
+    let shard = out.join("s.0.0.vmap");
+    let kept = if ordinary == 0o640 { 0o600 } else { 0o640 };
+    fs::set_permissions(&shard, fs::Permissions::from_mode(kept)).unwrap();
+    ok(&cli.scan(&world, &out, false), "rescan");
+    assert_eq!(mode(&shard), kept);
+    assert_eq!(mode(&out.join("s.-1.0.vmap")), ordinary);
+}
+
+#[test]
+fn modification_times_before_1970_scan_and_stay_incremental() {
+    let (cli, tmp) = setup();
+    let (world, out) = (tmp.path().join("world"), tmp.path().join("out"));
+    generate(&world, "v1");
+    let region = fs::File::options()
+        .write(true)
+        .open(world.join("region/r.0.0.mca"))
+        .unwrap();
+    let set = |secs| {
+        region
+            .set_modified(std::time::SystemTime::UNIX_EPOCH - Duration::from_secs(secs))
+            .unwrap()
+    };
+    set(86_400);
+    ok(&cli.scan(&world, &out, true), "scan");
+    let o = cli.scan(&world, &out, true);
+    ok(&o, "unchanged");
+    assert_eq!(counters(&o), (0, region_count(&world)));
+    set(2 * 86_400);
+    let o = cli.scan(&world, &out, true);
+    ok(&o, "changed");
+    assert!(counters(&o).0 > 0);
+}
+
+/// Progress goes to a terminal that may be gone (closed SSH session, `| head`) hours into a scan.
+#[test]
+fn losing_the_progress_reader_does_not_stop_the_scan() {
+    let (cli, tmp) = setup();
+    let (world, out) = (tmp.path().join("world"), tmp.path().join("out"));
+    generate(&world, "v1");
+    // The write end of a pipe whose reader has already exited.
+    let mut reader = Command::new(BIN)
+        .arg("--version")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let broken = reader.stdin.take().unwrap();
+    // `wait` would close a stdin still owned by the child; this end stays open.
+    assert!(reader.wait().unwrap().success());
+    let status = Command::new(BIN)
+        .args(["scan", "--dimension", "overworld", "--world-dir"])
+        .arg(&world)
+        .arg("--out-dir")
+        .arg(&out)
+        .stdout(Stdio::null())
+        .stderr(broken)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(shard_names(&out).len(), 6);
+    ok(&cli.verify(&out), "verify");
+}
+
 #[test]
 fn dimension_roots_and_negative_bounds() {
     let tmp = tempfile::tempdir().unwrap();

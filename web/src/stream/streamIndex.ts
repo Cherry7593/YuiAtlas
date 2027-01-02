@@ -1,4 +1,6 @@
-import { SHARD_SPAN } from '../net/shards';
+import { SHARD_SPAN, coordKey } from '../net/shards';
+
+export { coordKey };
 
 const BUCKET = 16;
 
@@ -6,8 +8,6 @@ const BUCKET = 16;
 export function macroKeyOf(span: number, scX: number, scZ: number): string {
   return `${span}:${Math.floor(scX / span)}:${Math.floor(scZ / span)}`;
 }
-
-export const coordKey = (x: number, z: number) => `${x}:${z}`;
 
 /** Insertion-ordered local offsets, not a second string key per superchunk. */
 interface Bucket { x0: number; z0: number; cells: number[] }
@@ -85,7 +85,7 @@ export class CoordIndex {
     }
     for (let bx = bx0; bx <= bx1; bx++) {
       for (let bz = bz0; bz <= bz1; bz++) {
-        const b = this.buckets.get(`${bx}:${bz}`);
+        const b = this.buckets.get(coordKey(bx, bz));
         if (b) visit(b);
       }
     }

@@ -1,6 +1,5 @@
 package org.tsl.yuiatlas.plugin
 
-import io.papermc.paper.threadedregions.scheduler.ScheduledTask
 import java.lang.reflect.InvocationTargetException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,8 +21,7 @@ internal class PaperHealthSource(
     private val warned = AtomicBoolean()
     /** At most one outstanding global task, however long the server thread stalls. */
     private val pending = AtomicBoolean()
-    @Volatile private var task: ScheduledTask? = null
-    @Volatile private var closed = false
+    private val tasks = PendingFoliaTasks()
     private val probe: FoliaRegionProbe? = plugin.server.javaClass.classLoader.let { loader ->
         if (!FoliaRegionProbe.isFolia(loader)) null
         else try {
@@ -36,7 +34,7 @@ internal class PaperHealthSource(
     }
 
     override fun sample(accept: (HealthSample) -> Unit) {
-        if (closed || !plugin.isEnabled) return
+        if (tasks.isClosed || !plugin.isEnabled) return
         accept(regions() ?: return sampleGlobal(accept))
     }
 
@@ -52,30 +50,25 @@ internal class PaperHealthSource(
         if (!pending.compareAndSet(false, true)) return
         var scheduled = false
         try {
-            val queued = plugin.server.globalRegionScheduler.run(plugin) {
-                try {
-                    if (closed) return@run
-                    val server = plugin.server
-                    val tps = server.tps.firstOrNull() ?: ServerHealth.IDLE.tps
-                    accept(HealthSample(false, 0, TickStats(tps, server.averageTickTime, 0.0), emptyList()))
-                } finally {
-                    pending.set(false)
+            scheduled = tasks.schedule { done ->
+                plugin.server.globalRegionScheduler.run(plugin) {
+                    if (!done()) return@run
+                    try {
+                        val server = plugin.server
+                        val tps = server.tps.firstOrNull() ?: ServerHealth.IDLE.tps
+                        accept(HealthSample(false, 0, TickStats(tps, server.averageTickTime, 0.0), emptyList()))
+                    } finally {
+                        pending.set(false)
+                    }
                 }
             }
-            scheduled = true
-            task = queued
-            if (closed) queued.cancel()
         } finally {
             if (!scheduled) pending.set(false)
         }
     }
 
     /** A reload must not leave a queued task behind that samples for, and pins, the retired generation. */
-    override fun close() {
-        closed = true
-        task?.cancel()
-        task = null
-    }
+    override fun close() = tasks.close()
 
     private fun degraded(t: Throwable) {
         if (!warned.compareAndSet(false, true)) return

@@ -5,7 +5,7 @@
  */
 import { HttpError, type FetchFn, type ShardMeta } from './api';
 import {
-  SHARD_MAX_COUNT, ShardTable, inShard, shardKey, shardOf,
+  SHARD_MAX_COUNT, ShardTable, coordKey, inShard, shardKey, shardOf,
   type ShardManifest, type ShardState, type ShardView,
 } from './shards';
 import {
@@ -15,12 +15,12 @@ import {
 import { MACRO_LODS, MACRO_MAX_BYTES, MACRO_SPANS } from '../vmap/macro';
 import { tileShards, type OverviewMember } from './overview';
 import type { TileCache } from './tileCache';
-import { retryDelay } from './retry';
+import { retryAfterMs, retryDelay } from './retry';
 import {
   CancelledError, StaleSnapshotError, abortable, checked, decodeCoords, deferred, frameData, frameUrl, macroUrl,
   shardCoordsUrl, versioned, type FrameCoords, type FrameData, type MacroData,
 } from './vmapProtocol';
-import { SnapshotReader, classify, coordKey, sameCoords, type Refresh, type Snapshot, type SnapshotChange } from './vmapSnapshot';
+import { SnapshotReader, classify, sameCoords, type Refresh, type Snapshot, type SnapshotChange } from './vmapSnapshot';
 import { VmapTiles, type PrefetchPlan } from './vmapTiles';
 import { RangeRejected, VmapTransport } from './vmapTransport';
 
@@ -294,8 +294,8 @@ export class VmapClient {
     if (signal) checked(signal);
     if (res.status === 404) { this.overviewSupported = false; return undefined; }
     if (res.status !== 200 && res.status !== 204) {
-      const retry = Number(res.headers.get('Retry-After'));
-      throw Object.assign(new HttpError(res.status, `overview ${res.status}`), Number.isFinite(retry) && retry > 0 ? { retryAfterMs: retry * 1000 } : {});
+      const wait = retryAfterMs(res.headers);
+      throw Object.assign(new HttpError(res.status, `overview ${res.status}`), wait === null ? {} : { retryAfterMs: wait });
     }
     this.overviewSupported = true;
     this.stats.overview++;
@@ -578,11 +578,13 @@ export class VmapClient {
     const res = await this.tiles.getPinned(url, tag, MAX_BLOCK + 8, signal, () => !this.disposed, 'palette', onAttempt);
     if (res.status === 412) throw new StaleSnapshotError('palette changed (412)');
     const body = res.bytes;
-    if (!body || body.length <= 8) throw new HttpError(res.status, `palette: unusable ${res.status} response`);
-    const v = new DataView(body.buffer, body.byteOffset, 8);
-    const palette = decodePalette(unpack(body.subarray(8), v.getUint32(4, true), v.getUint32(0, true)));
-    this.tiles.keep(url, tag, body);
-    return palette;
+    const unusable = () => new HttpError(res.status, `palette: unusable ${res.status} response`);
+    if (!body) throw unusable();
+    return this.tiles.admit(url, tag, body, () => {
+      if (body.length <= 8) throw unusable();
+      const v = new DataView(body.buffer, body.byteOffset, 8);
+      return decodePalette(unpack(body.subarray(8), v.getUint32(4, true), v.getUint32(0, true)));
+    });
   }
 
   private newShardTable(manifest: ShardManifest): ShardTable {
@@ -834,9 +836,14 @@ export class VmapClient {
           this.scheduleShards(); return;
         }
         if (res.status === 412 || res.status === 404) throw new StaleSnapshotError();
-        const coords = res.bytes && decodeCoords(res.bytes, s.count);
-        if (!coords || !inShard(coords, s.x, s.z)) throw new HttpError(res.status, `invalid coordinate list for shard ${s.key}`);
-        this.tiles.keep(url, etag, res.bytes!);
+        const invalid = () => new HttpError(res.status, `invalid coordinate list for shard ${s.key}`);
+        const { bytes } = res;
+        if (!bytes) throw invalid();
+        const coords = this.tiles.admit(url, etag, bytes, () => {
+          const list = decodeCoords(bytes, s.count);
+          if (!list || !inShard(list, s.x, s.z)) throw invalid();
+          return list;
+        });
         // New content may use palette ids that are still loading: the palette change is announced first.
         while (this.paletteLoad) await abortable(this.paletteLoad.promise.catch(() => {}), signal);
         checked(signal);

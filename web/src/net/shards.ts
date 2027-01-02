@@ -50,7 +50,9 @@ export function parseManifest(v: unknown): ShardManifest | null {
   return { worldEtag, paletteEtag, shards };
 }
 
-export const shardKey = (x: number, z: number) => `${x}:${z}`;
+/** Map key of an (x, z) pair: superchunks, shards and index buckets alike. */
+export const coordKey = (x: number, z: number) => `${x}:${z}`;
+export const shardKey = coordKey;
 export const shardOf = (sc: number) => Math.floor(sc / SHARD_SPAN);
 
 /** Every coordinate of a decoded YCR1 list lies inside shard (sx, sz). */

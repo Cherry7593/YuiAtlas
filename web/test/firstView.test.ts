@@ -660,5 +660,10 @@ describe('firstViewPlan', () => {
     expect(firstViewMoved(plan, camera)).toBe(true);
     expect(firstViewPlan(camera, STREAM_QUALITY_PRESETS.fancy).macro).toEqual([]); // nothing sensible to fetch
     expect(firstViewPlan(new Camera(), {}, 0).macro).toEqual([]);
+    // Finite, but beyond every superchunk: a tile counter would never advance there.
+    for (const p of [1e300, -1e300]) {
+      camera.jumpTo([p, 64, p], START_DISTANCE);
+      expect(firstViewPlan(camera, STREAM_QUALITY_PRESETS.fancy)).toEqual({ x: p, z: p, shards: [], macro: [] });
+    }
   });
 });

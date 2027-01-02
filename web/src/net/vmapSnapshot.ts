@@ -4,6 +4,7 @@ import {
   type VmapEntry, type VmapHeader, type VmapPalette,
 } from '../vmap/format';
 import { HttpError } from './api';
+import { coordKey } from './shards';
 import { StaleSnapshotError, checked, decodeCoords, versioned, type deferred } from './vmapProtocol';
 import { exactBody, type VmapTransport } from './vmapTransport';
 import type { VmapTiles } from './vmapTiles';
@@ -47,8 +48,6 @@ export interface Refresh {
   abort: AbortController;
   result: ReturnType<typeof deferred<void>>;
 }
-
-export const coordKey = (x: number, z: number) => `${x}:${z}`;
 
 function lod0Coords(directory: VmapEntry[]): Int32Array {
   const n = directory.length / LOD_LEVELS;

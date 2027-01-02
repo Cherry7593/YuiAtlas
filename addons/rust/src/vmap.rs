@@ -532,11 +532,32 @@ pub fn represented_regions(path: &Path) -> Result<BTreeSet<(i32, i32)>> {
         .collect())
 }
 
-pub fn temp_in(dir: &Path) -> Result<NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix(TMP_PREFIX)
-        .suffix(TMP_SUFFIX)
-        .rand_bytes(12)
+/// Unix mode of the file about to be replaced, through a symlink: what its readers and non-readers get today.
+#[cfg(unix)]
+fn old_permissions(target: &Path) -> Result<Option<fs::Permissions>> {
+    match fs::metadata(target) {
+        Ok(m) => Ok(Some(m.permissions())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("stat {}", target.display())),
+    }
+}
+
+/// Scanner-owned temp file next to `target`, for [`publish`].
+///
+/// It becomes the target by renaming, so a new one follows the umask like any other created file: the private 0600
+/// of a scratch file would lock out a plugin running as another user. While it is written it is never more open than
+/// the file it replaces.
+pub fn temp_for(target: &Path) -> Result<NamedTempFile> {
+    let dir = parent_dir(target);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(TMP_PREFIX).suffix(TMP_SUFFIX).rand_bytes(12);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = old_permissions(target)?.map_or(0o666, |p| p.mode() & 0o666 | 0o600);
+        builder.permissions(fs::Permissions::from_mode(mode));
+    }
+    builder
         .tempfile_in(dir)
         .with_context(|| format!("Cannot create a temp file in {}", dir.display()))
 }
@@ -558,8 +579,14 @@ fn write_headers(out: &mut NamedTempFile, h: &Header) -> Result<()> {
     Ok(())
 }
 
-/// fsync, atomic rename over `target`, directory fsync.
-fn publish(out: NamedTempFile, target: &Path) -> Result<()> {
+/// fsync, atomic rename over `target`, directory fsync. The Unix mode of a replaced file is kept (not owner or ACLs).
+pub fn publish(out: NamedTempFile, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(old) = old_permissions(target)? {
+        out.as_file()
+            .set_permissions(old)
+            .with_context(|| format!("Keep permissions of {}", target.display()))?;
+    }
     out.as_file().sync_all()?;
     out.persist(target)
         .map_err(|e| e.error)
@@ -612,7 +639,7 @@ pub fn save_global(dir: &Path, dimension: u8, p: &Palette, level: i32) -> Result
     }
     let raw = p.encode()?;
     let packed = pack(&raw, level)?;
-    let mut out = temp_in(dir)?;
+    let mut out = temp_for(&path)?;
     out.write_all(&[0; HEADER_SIZE as usize])?;
     out.write_all(&packed)?;
     let h = Header {
@@ -672,7 +699,7 @@ impl Writer {
             .with_context(|| format!("Not a shard file name: {}", path.display()))?;
         let dir = parent_dir(path);
         fs::create_dir_all(dir)?;
-        let mut out = BufWriter::with_capacity(WRITE_BUFFER, temp_in(dir)?);
+        let mut out = BufWriter::with_capacity(WRITE_BUFFER, temp_for(path)?);
         out.write_all(&[0; HEADER_SIZE as usize])?;
         let mut w = Writer {
             path: path.to_path_buf(),

@@ -1,8 +1,12 @@
 /** `/ws/v1/live`: accept a complete snapshot before applying deltas from each connection. */
 import type { LiveMessage, Marker, Player, ShardMeta, WorldState } from './api';
+import { finite, record } from './guards';
 import { strongTag, validMeta } from './shards';
 
 export type LiveStatus = 'connecting' | 'open' | 'closed';
+
+/** A connection must last this long before the next loss starts the back-off over. */
+export const STABLE_CONNECTION_MS = 30_000;
 
 interface LiveHandlers {
   status?: (s: LiveStatus) => void;
@@ -29,9 +33,7 @@ export interface SocketLike {
 
 type SocketFactory = (url: string) => SocketLike | WebSocket;
 
-const record = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x);
 const text = (x: unknown): x is string => typeof x === 'string' && x.length > 0;
-const finite = (x: unknown) => typeof x === 'number' && Number.isFinite(x);
 const int32 = (x: unknown) => typeof x === 'number' && (x | 0) === x;
 const coords = (v: Record<string, unknown>) => finite(v.x) && finite(v.y) && finite(v.z);
 const players = (v: unknown) => Array.isArray(v) && v.every((p: unknown) => record(p) && text(p.uuid) && text(p.name) &&
@@ -71,6 +73,8 @@ export class LiveSocket {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private gap = false;
+  /** When the current connection delivered its first snapshot; Infinity before that. */
+  private openedAt = Infinity;
 
   constructor(
     private readonly url: string,
@@ -89,6 +93,7 @@ export class LiveSocket {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
     if (this.status !== 'closed') this.gap = true;
+    this.ended();
     const ws = this.socket;
     this.socket = null;
     if (ws) {
@@ -102,6 +107,15 @@ export class LiveSocket {
   static backoff(attempt: number, rnd = Math.random()): number {
     const base = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
     return Math.round(base * (0.8 + 0.4 * rnd));
+  }
+
+  /**
+   * The back-off starts over only after a stable connection, not on its snapshot: a server dropping us right after
+   * that would otherwise be asked, and the whole map resynced, every second.
+   */
+  private ended(): void {
+    if (performance.now() - this.openedAt >= STABLE_CONNECTION_MS) this.attempt = 0;
+    this.openedAt = Infinity;
   }
 
   private setStatus(s: LiveStatus): void {
@@ -128,6 +142,7 @@ export class LiveSocket {
       this.socket = null;
       ws.onmessage = ws.onclose = ws.onerror = null;
       this.gap = true;
+      this.ended();
       this.setStatus('closed');
       this.schedule();
     };
@@ -176,7 +191,7 @@ export class LiveSocket {
       case 'snapshot': {
         const resync = this.gap || this.status === 'open';
         this.gap = false;
-        this.attempt = 0;
+        if (this.status !== 'open') this.openedAt = performance.now();
         this.players = msg.players;
         this.worlds.clear();
         for (const [k, v] of Object.entries(msg.worlds)) this.worlds.set(k, v);
