@@ -343,8 +343,8 @@ class BakedResourceManager(
     }
 }
 
-/** 先写同目录唯一临时文件并刷盘，再原子替换；失败时清理临时文件。 */
-internal fun atomicWrite(target: Path, bytes: ByteArray) {
+/** 先写同目录唯一临时文件并刷盘，再原子替换；失败或 [publish] 在替换前返回 `false` 时清理临时文件，目标不变。 */
+internal fun atomicWrite(target: Path, bytes: ByteArray, publish: () -> Boolean = { true }) {
     val dir = target.toAbsolutePath().parent
     val tmp = Files.createTempFile(dir, target.fileName.toString(), ".tmp")
     try {
@@ -353,7 +353,7 @@ internal fun atomicWrite(target: Path, bytes: ByteArray) {
             while (buf.hasRemaining()) ch.write(buf)
             ch.force(true)
         }
-        Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        if (publish()) Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     } finally {
         Files.deleteIfExists(tmp)
     }

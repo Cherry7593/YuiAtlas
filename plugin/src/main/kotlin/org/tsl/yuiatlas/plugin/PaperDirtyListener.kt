@@ -1,5 +1,6 @@
 package org.tsl.yuiatlas.plugin
 
+import org.bukkit.Chunk
 import org.bukkit.World
 import org.bukkit.block.Block
 import org.bukkit.block.BlockFace
@@ -32,17 +33,30 @@ import org.tsl.yuiatlas.plugin.DirtySuperChunkQueue.Key
 
 /**
  * Marks superchunks dirty when visible blocks change. Handlers run on whichever thread owns the
- * region (Folia) or the main thread (Paper) and only do integer math plus a pipeline enqueue.
+ * region (Folia) or the main thread (Paper) and only do integer math plus an enqueue. While no generation is
+ * active (startup, `/yuiatlas reload`) [pending] keeps the marks for the next one.
  *
  * A superchunk is 64×64 blocks (4×4 chunks). Extraction of a superchunk reads a one-block-deep
  * neighbour ring for face culling, so a change on a superchunk edge also dirties the neighbour.
  */
-class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
+class PaperDirtyListener internal constructor(private val pending: PendingWork) : Listener {
+
+    /** [Key.world] for marks of [world] in this event, see [PendingWork.mark]; `null` when the map ignores the world. */
+    private fun worldKey(target: PendingTarget?, world: World): String? =
+        if (target == null) world.name else target.idByUuid[world.uid]
 
     private fun mark(world: World, blockX: Int, blockZ: Int) {
-        val active = host.active ?: return
-        val id = active.worlds.id(world) ?: return
-        markBlock(blockX, blockZ) { scX, scZ -> active.runtime.pipeline.dirty(id, scX, scZ) }
+        pending.marking { target ->
+            val id = worldKey(target, world) ?: return
+            markBlock(blockX, blockZ) { scX, scZ -> pending.mark(target, Key(id, scX, scZ)) }
+        }
+    }
+
+    private fun markChunk(chunk: Chunk) {
+        pending.marking { target ->
+            val id = worldKey(target, chunk.world) ?: return
+            markChunk(chunk.x, chunk.z) { scX, scZ -> pending.mark(target, Key(id, scX, scZ)) }
+        }
     }
 
     private fun mark(block: Block) = mark(block.world, block.x, block.z)
@@ -52,18 +66,20 @@ class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
 
     private inline fun <T> markAll(items: Collection<T>, world: (T) -> World, x: (T) -> Int, z: (T) -> Int) {
         if (items.isEmpty()) return
-        val active = host.active ?: return
-        val batch = DirtyBatch()
-        for (item in items) {
-            val id = active.worlds.id(world(item)) ?: continue
-            batch.mark(id, x(item), z(item)) { active.runtime.pipeline.dirty(it) }
+        pending.marking { target ->
+            val batch = DirtyBatch()
+            for (item in items) {
+                val id = worldKey(target, world(item)) ?: continue
+                batch.mark(id, x(item), z(item)) { pending.mark(target, it) }
+            }
         }
     }
 
     private fun markPiston(piston: Block, blocks: List<Block>, direction: BlockFace) {
-        val active = host.active ?: return
-        visitPiston(piston, blocks, direction, { active.worlds.id(it.world) }, Block::getX, Block::getZ) {
-            active.runtime.pipeline.dirty(it)
+        pending.marking { target ->
+            visitPiston(piston, blocks, direction, { worldKey(target, it.world) }, Block::getX, Block::getZ) {
+                pending.mark(target, it)
+            }
         }
     }
 
@@ -116,7 +132,7 @@ class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
     fun onFlow(e: BlockFromToEvent) = mark(e.toBlock)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onBlockExplode(e: BlockExplodeEvent) {
+    fun onBlockExplode(e: BlockExplodeEvent) = pending.marking { // one event: a save never sees half of it
         mark(e.block)
         markAll(e.blockList())
     }
@@ -135,12 +151,15 @@ class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onStructureGrow(e: StructureGrowEvent) {
-        mark(e.location.world ?: return, e.location.blockX, e.location.blockZ)
-        markStates(e.blocks)
+        val world = e.location.world ?: return
+        pending.marking {
+            mark(world, e.location.blockX, e.location.blockZ)
+            markStates(e.blocks)
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onFertilize(e: BlockFertilizeEvent) {
+    fun onFertilize(e: BlockFertilizeEvent) = pending.marking {
         mark(e.block)
         markStates(e.blocks)
     }
@@ -153,11 +172,7 @@ class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
 
     /** Newly generated chunks: the whole chunk is new terrain. */
     @EventHandler(priority = EventPriority.MONITOR)
-    fun onPopulate(e: ChunkPopulateEvent) {
-        val active = host.active ?: return
-        val id = active.worlds.id(e.world) ?: return
-        markChunk(e.chunk.x, e.chunk.z) { scX, scZ -> active.runtime.pipeline.dirty(id, scX, scZ) }
-    }
+    fun onPopulate(e: ChunkPopulateEvent) = markChunk(e.chunk)
 
     /**
      * Catch-all for changes no block event reports (WorldEdit, `/fill`, structure blocks, plugins writing
@@ -166,10 +181,7 @@ class PaperDirtyListener(private val host: PaperRuntimeHost) : Listener {
      */
     @EventHandler(priority = EventPriority.MONITOR)
     fun onChunkUnload(e: ChunkUnloadEvent) {
-        if (!e.isSaveChunk) return
-        val active = host.active ?: return
-        val id = active.worlds.id(e.world) ?: return
-        markChunk(e.chunk.x, e.chunk.z) { scX, scZ -> active.runtime.pipeline.dirty(id, scX, scZ) }
+        if (e.isSaveChunk) markChunk(e.chunk)
     }
 
     companion object {

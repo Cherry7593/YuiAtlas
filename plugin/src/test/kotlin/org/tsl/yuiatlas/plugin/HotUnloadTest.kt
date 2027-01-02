@@ -98,6 +98,11 @@ object UnloadFixture {
             }
         } finally {
             drain.finish()
+            // The last step of a disable: its thread and timeout must not pin the loader either.
+            val pending = PendingWork(dir.resolve("pending.json"), { error(it) }) { null }
+            pending.mark(null, DirtySuperChunkQueue.Key("World", 0, 0))
+            pending.saveWithin(5_000)
+            check("[0,0]" in java.nio.file.Files.readString(dir.resolve("pending.json")))
         }
     }
 }

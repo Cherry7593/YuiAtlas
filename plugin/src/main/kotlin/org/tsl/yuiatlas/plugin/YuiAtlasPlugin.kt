@@ -45,7 +45,7 @@ class YuiAtlasPlugin : JavaPlugin() {
             command = it
         } ?: logger.warning("Command 'yuiatlas' missing from plugin.yml")
 
-        server.pluginManager.registerEvents(PaperDirtyListener(host), this)
+        server.pluginManager.registerEvents(PaperDirtyListener(host.pendingWork), this)
         val live = PaperLiveCollector(this, host).also { this.live = it }
         server.pluginManager.registerEvents(live, this)
         live.start()

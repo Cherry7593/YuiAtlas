@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong
  * may mean that the chunk is readable again, so it shortens the wait to [MARKED_DELAY] after the last attempt,
  * but it never resets the streak: a busy farm next to a broken chunk must not bring back a retry per flush.
  *
- * [mark] and the sizes may be used from any thread, everything else only from the flush thread. A key with a
+ * [mark], [snapshot] and the sizes may be used from any thread, everything else only from the flush thread. A key with a
  * streak is always queued, being rendered or parked, so nothing outlives the retry that finally succeeds.
  */
 internal class LiveRetryBackoff(private val clock: () -> Long) {
@@ -35,6 +35,9 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
 
     val size: Int get() = parked.size
     fun sizeOf(world: String): Int = byWorld[world]?.get() ?: 0
+
+    /** Waiting keys without releasing them. */
+    fun snapshot(): Set<DirtySuperChunkQueue.Key> = parked.keys.toSet()
 
     /** Notes a new dirty mark; `false` when [key] is not waiting and belongs in the dirty queue. */
     fun mark(key: DirtySuperChunkQueue.Key): Boolean {
@@ -93,13 +96,18 @@ internal class LiveRetryBackoff(private val clock: () -> Long) {
         streaks.remove(key)
     }
 
-    /** Drops all state for good: a flush that outlives the bounded shutdown wait cannot add any again. */
+    /**
+     * Drops all state for good and returns the keys that were still waiting: a flush that outlives the bounded
+     * shutdown wait cannot add any again.
+     */
     @Synchronized
-    fun close() {
+    fun close(): Set<DirtySuperChunkQueue.Key> {
         closed = true
+        val waiting = snapshot()
         parked.clear()
         byWorld.clear()
         streaks.clear()
+        return waiting
     }
 
     companion object {
