@@ -52,7 +52,7 @@ internal fun pipelineRootMessage(t: Throwable): String {
  * end of the scan). Automatic compaction is skipped while a world is scanning and runs at most once when the scan ends.
  *
  * Shutdown never starts new IO: the running write transaction finishes (threads are never interrupted),
- * unstarted dirty marks are dropped with a warning and picked up by the next scan. Every store transaction
+ * unstarted dirty marks stay available through [unrendered] for the next generation. Every store transaction
  * (`putAll`, shard / legacy compaction) runs under the shared gate in [PipelineStores] and re-checks [closing] there;
  * [close] sets [closing] and then waits for the exclusive side, so after [close] returns no write is running and
  * none can start, and the next generation may open the same files.
@@ -102,6 +102,10 @@ class MapPipeline(
     private val states = worlds.mapValues { WorldState(it.value) }
     private val queue = DirtySuperChunkQueue()
     private val backoff = LiveRetryBackoff(retryClock)
+    /** Taken from [queue] by the running flush and not settled yet; guarded by itself. Never taken by [dirty]. */
+    private val rendering = HashSet<DirtySuperChunkQueue.Key>()
+    /** Keys that were cooling down when [close] dropped the [backoff]; guarded by [rendering]. */
+    private var parkedAtClose: Set<DirtySuperChunkQueue.Key> = emptySet()
     private val workers: ExecutorService = Executors.newFixedThreadPool(threads, daemon("YuiAtlas-map-worker"))
     private val maintenance: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(daemon("YuiAtlas-map-flush"))
     private val scanners: ExecutorService = Executors.newCachedThreadPool(daemon("YuiAtlas-map-scan"))
@@ -121,20 +125,36 @@ class MapPipeline(
         )
     }
 
-    /** Marks superchunk ([scX], [scZ]) of [world] for a live re-render. Cheap and callable from any thread. */
-    fun dirty(world: String, scX: Int, scZ: Int) {
-        if (closing.get() || world !in states) return
-        enqueueDirty(DirtySuperChunkQueue.Key(world, scX, scZ))
+    /** Ids of the worlds this pipeline renders. */
+    internal val worldIds: Set<String> get() = states.keys
+
+    /**
+     * Marks superchunk ([scX], [scZ]) of [world] for a live re-render. Cheap and callable from any thread.
+     * `false` when the world is unknown or the pipeline is closing: the caller has to keep the mark.
+     */
+    fun dirty(world: String, scX: Int, scZ: Int): Boolean {
+        if (closing.get() || world !in states) return false
+        return enqueueDirty(DirtySuperChunkQueue.Key(world, scX, scZ))
     }
 
-    internal fun dirty(key: DirtySuperChunkQueue.Key) {
-        if (closing.get() || key.world !in states) return
-        enqueueDirty(key)
+    internal fun dirty(key: DirtySuperChunkQueue.Key): Boolean {
+        if (closing.get() || key.world !in states) return false
+        return enqueueDirty(key)
     }
 
-    private fun enqueueDirty(key: DirtySuperChunkQueue.Key) {
+    /** [closing] is read again after queueing: an accepted mark is always rendered or part of [unrendered]. */
+    private fun enqueueDirty(key: DirtySuperChunkQueue.Key): Boolean {
         // A mark can expedite a parked retry even when the key is also queued.
         if (!backoff.mark(key)) queue.add(key)
+        return !closing.get()
+    }
+
+    /**
+     * Marks without a finished render: queued, cooling down after failures, or held by a flush that outlived the
+     * bounded waits of [close]. Complete once [close] returned.
+     */
+    internal fun unrendered(): Set<DirtySuperChunkQueue.Key> = synchronized(rendering) {
+        queue.snapshot() + rendering + backoff.snapshot() + parkedAtClose
     }
 
     /**
@@ -180,9 +200,9 @@ class MapPipeline(
 
     /**
      * Stops the periodic flush and scans without starting new IO: write transactions already running are
-     * allowed to finish (never interrupted), still-queued dirty marks are dropped with a warning (the next
-     * scan repairs them). Idempotent. Waits without bound (and uninterruptibly) only for store transactions
-     * that are already running, never for chunk captures; every other wait is bounded.
+     * allowed to finish (never interrupted), still-queued dirty marks are kept for [unrendered]. Idempotent.
+     * Waits without bound (and uninterruptibly) only for store transactions that are already running, never for
+     * chunk captures; every other wait is bounded.
      *
      * Every pool is always shut down, even when the waits are interrupted: an idle fixed-pool thread never
      * exits on its own and would pin the plugin class loader after an unload. An interrupted wait stops
@@ -195,8 +215,8 @@ class MapPipeline(
             stores.awaitIdle()
             if (!maintenance.awaitTermination(15, TimeUnit.SECONDS)) warn("YuiAtlas map: a flush/compaction is still running at shutdown; not interrupting it")
             if (!scanners.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: a scan is still running at shutdown; it stops after its current region")
-            val left = queueSize
-            if (left > 0) warn("YuiAtlas map: $left dirty superchunks were not rendered before shutdown; the next scan will repair them")
+            val left = unrendered().size
+            if (left > 0) warn("YuiAtlas map: $left dirty superchunks were not rendered before shutdown; left for the next start")
             workers.shutdown()
             if (!workers.awaitTermination(10, TimeUnit.SECONDS)) warn("YuiAtlas map: worker threads are still finishing; not interrupting them")
         } catch (_: InterruptedException) {
@@ -204,7 +224,7 @@ class MapPipeline(
             Thread.currentThread().interrupt()
         } finally {
             workers.shutdown()
-            backoff.close()
+            synchronized(rendering) { parkedAtClose = backoff.close() }
         }
     }
 
@@ -245,11 +265,14 @@ class MapPipeline(
         val byWorld = LinkedHashMap<String, MutableList<SuperChunkData>>()
         val now = System.currentTimeMillis()
         for (s in states.values) s.recentLive.values.removeIf { now - it > liveProtectMillis }
-        queue.addAll(backoff.takeDue())
+        synchronized(rendering) { queue.addAll(backoff.takeDue()) } // one step for [unrendered]
+        var settled = false
         try {
             var processed = 0
             while (processed < maxPerFlush && !closing.get()) {
-                val drained = queue.drain(minOf(liveBatch, maxPerFlush - processed))
+                val drained = synchronized(rendering) {
+                    queue.drain(minOf(liveBatch, maxPerFlush - processed)).also { rendering += it }
+                }
                 if (drained.isEmpty()) break
                 processed += drained.size
                 // A new event during capture may be newer than the snapshot. Keep it for the next flush
@@ -263,12 +286,7 @@ class MapPipeline(
                     }
                 }
                 if (keys.isEmpty()) continue
-                try {
-                    renderLiveBatch(keys, captureTimeout, deferred, byWorld)
-                } catch (t: Throwable) {
-                    deferred += keys
-                    throw t
-                }
+                renderLiveBatch(keys, captureTimeout, deferred, byWorld)
             }
             for ((world, data) in byWorld) {
                 val s = states.getValue(world)
@@ -292,8 +310,15 @@ class MapPipeline(
                 notifyUpdated(world, result.changed)
                 if (result.changed.isNotEmpty() && !s.scanning.get()) s.store.autoCompact(result.changed)
             }
+            settled = true
         } finally {
             if (deferred.isNotEmpty()) queue.addAll(deferred)
+            synchronized(rendering) {
+                // An aborted flush also drops the batches rendered before the failure: queue everything it took
+                // again, except what is cooling down (a key waits in one place only).
+                if (!settled) queue.addAll(rendering - backoff.snapshot())
+                rendering.clear()
+            }
         }
     }
 

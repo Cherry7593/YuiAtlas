@@ -41,6 +41,9 @@ class DirtySuperChunkQueue {
         return out
     }
 
+    /** Queued entries without removing them. */
+    fun snapshot(): Set<Key> = worlds.values.flatMapTo(LinkedHashSet()) { it }
+
     /** Unmarks [key]. Its ticket stays behind and is skipped, or serves a later mark of the same key. */
     fun remove(key: Key): Boolean = worlds[key.world]?.remove(key) == true
 

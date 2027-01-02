@@ -17,6 +17,8 @@ class ActiveAtlas(
     val worlds: PaperWorldSet,
     val capture: ChunkSnapshotAdapter,
 ) {
+    internal val pending = PendingTarget(worlds.idByUuid + worlds.failedByUuid, worlds.nameById, worlds.disabled, runtime.pipeline)
+
     /** A delayed region task must not hold up either a reload or a disable. */
     fun close() {
         ShutdownSteps.run(listOf(
@@ -211,6 +213,10 @@ class PaperRuntimeHost(
     /** The published generation; a racy snapshot for read-only callers (listeners, tab completion). */
     val active: ActiveAtlas? get() = lifecycle.active
 
+    /** Dirty marks and interrupted scans that outlive a generation; the listener marks through it. */
+    internal val pendingWork = PendingWork(plugin.dataFolder.toPath().resolve("pending.json"),
+        { plugin.logger.warning(it) }) { active?.pending }
+
     /** Last parsed port, including during a handover. Never lazy-load Bukkit config from a region. */
     @Volatile
     internal var configuredPort = AtlasConfig.DEFAULT_PORT
@@ -315,11 +321,15 @@ class PaperRuntimeHost(
         firstPublication = null
         val log = plugin.logger
         val keys = next.worlds.worlds.keys
+        val interrupted = pendingWork.handOver(next.pending)
         if (serverStart && next.config.render.initialScanOnStart) {
             for (id in keys) {
                 if (!next.runtime.pipeline.scan(id)) log.warning("YuiAtlas initial scan of $id was not started")
             }
             log.info("YuiAtlas initial scan started for $keys")
+            for (name in interrupted.keys) log.warning("世界 $name 的全量扫描上次没有完成，本次启动已自动重新扫描")
+        } else {
+            for ((name, id) in interrupted) log.warning("世界 $name 的全量扫描上次没有完成，执行 /yuiatlas render $id 重新扫描")
         }
         val web = next.config.web
         if (web.enabled) log.info("YuiAtlas web map listening on ${web.bind}:${next.runtime.localPort}, worlds: $keys")
@@ -332,6 +342,7 @@ class PaperRuntimeHost(
         } catch (t: Throwable) {
             plugin.logger.log(Level.WARNING, "YuiAtlas failed to stop runtime generation ${old.generation}", t)
         }
+        pendingWork.collect(old.pending)
     }
 
     private inline fun closeQuietly(primary: Throwable, action: () -> Unit) {
@@ -359,8 +370,21 @@ class PaperRuntimeHost(
 
     fun prepareHotUnload(): CompletableFuture<Void> = drain.prepare()
 
-    /** Normal disable starts the same drain. Never hand a still-writing store to a replacement. */
-    fun shutdown() = drain.finish()
+    /**
+     * Normal disable starts the same drain. Never hand a still-writing store to a replacement. The pending work is
+     * saved last, so it includes marks made while a hot unload was draining; that wait is bounded.
+     */
+    fun shutdown() {
+        try {
+            drain.finish()
+        } finally {
+            pendingWork.saveWithin(PENDING_SAVE_MILLIS)
+        }
+    }
+
+    private companion object {
+        const val PENDING_SAVE_MILLIS = 5_000L
+    }
 }
 
 /**

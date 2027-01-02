@@ -127,6 +127,15 @@ class PaperDirtyListenerTest {
                 compare("12-block piston $face", { oldPiston(base, blocks, face, ::oldDirty) },
                     { piston(base, blocks, face) { pipeline.dirty(it) } })
             }
+            // The listener's route: counting the event and falling back to the next generation must cost nothing here.
+            val target = PendingTarget(emptyMap(), mapOf(w.id to "A"), emptySet(), pipeline)
+            val pending = PendingWork(root.resolve("pending.json"), {}) { target }
+            compare("12-block batch through pending work", { oldBatch(blocks, ::oldDirty) }, {
+                pending.marking { to ->
+                    val batch = PaperDirtyListener.DirtyBatch()
+                    for (p in blocks) batch.mark(p.world ?: continue, p.x, p.z) { pending.mark(to, it) }
+                }
+            })
             assertEquals(1, queue.size)
             assertEquals(1, pipeline.queueSize)
         }
