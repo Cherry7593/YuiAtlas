@@ -151,7 +151,7 @@ class AggregateCoordsRouteTest {
         assertEquals(304, p.exchange("GET", coordsUrl, mapOf("If-None-Match" to tag)).statusCode())
         assertEquals(412, p.exchange("GET", coordsUrl, mapOf("If-Match" to "\"stale\"")).statusCode())
         assertEquals(0, big.worlds.derivedCacheEntries, "large aggregates are never cached")
-        assertEquals(0, spooled())
+        awaitNoSpool()
     }
 
     @Test fun `shard replaced mid build retries on a fresh view in both paths`() {
@@ -169,7 +169,7 @@ class AggregateCoordsRouteTest {
             assertEquals(after, r.header("etag"), "served the fresh view, large=$large")
             assertEquals(sorted(initial + added), ycr1(r.body()), "large=$large")
             assertEquals(412, p.exchange("GET", coordsUrl, mapOf("If-Match" to before)).statusCode())
-            assertEquals(0, spooled(), "large=$large")
+            awaitNoSpool()
 
             // 请求之间换代：旧缓存不会被当成新代
             server.worlds.beforeAggregateShard = null
@@ -191,7 +191,7 @@ class AggregateCoordsRouteTest {
         assertEquals(503, r.statusCode())
         assertEquals("1", r.header("retry-after"))
         assertTrue("no-store" in r.header("cache-control"))
-        assertEquals(0, spooled())
+        awaitNoSpool()
         assertEquals(1, server.worlds.largeAggregateGate.availablePermits())
     }
 
@@ -219,7 +219,7 @@ class AggregateCoordsRouteTest {
             smallServer.worlds.largeAggregateGate.release()
         }
         assertEquals(length, ok(p.exchange("GET", coordsUrl), "after release").body().size)
-        assertEquals(0, spooled())
+        awaitNoSpool()
     }
 
     @Test fun `failure while building answers 500 frees the gate and deletes temp files`() {
@@ -231,10 +231,10 @@ class AggregateCoordsRouteTest {
             if (failed.compareAndSet(false, true)) throw IllegalStateException("disk exploded")
         }
         assertEquals(500, p.exchange("GET", coordsUrl, gz).statusCode())
-        assertEquals(0, spooled())
+        awaitNoSpool()
         assertEquals(1, server.worlds.largeAggregateGate.availablePermits())
         assertEquals(sorted(initial), ycr1(gunzip(ok(p.exchange("GET", coordsUrl, gz), "retry").body())))
-        assertEquals(0, spooled())
+        awaitNoSpool()
     }
 
     @Test fun `closing the server mid build still deletes temp files and frees the gate`() {
