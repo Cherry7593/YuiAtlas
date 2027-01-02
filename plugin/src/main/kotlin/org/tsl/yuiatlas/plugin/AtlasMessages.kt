@@ -25,7 +25,24 @@ object AtlasMessages {
     const val HELP_RENDER = "/yuiatlas render <世界|all> - 后台全量扫描地图"
     const val HELP_MARKER = "/yuiatlas marker add|remove|list - 管理网页地图地标"
     const val HELP_COMPACT = "/yuiatlas compact <世界|all> - 整理压缩地图归档"
+    const val HELP_EXPLORER = "/yuiatlas explorer status|scan|stop - 管理群系与结构索引"
     const val HELP_RELOAD = "/yuiatlas reload - 重载配置与资源包"
+
+    const val STARTING = "YuiAtlas 还没有启动完成，请稍后再试"
+    const val EXPLORER_DISABLED = "群系与结构搜索未开启，请在 config.yml 中启用 explorer.enabled 后重载"
+    const val EXPLORER_BUSY = "群系与结构索引正在扫描中，请稍后再试"
+    const val EXPLORER_STOPPED = "已停止索引扫描，已完成的部分会保留"
+    const val EXPLORER_IDLE = "当前没有进行中的索引扫描"
+    const val EXPLORER_STATUS_HEADER = "群系与结构索引状态"
+    const val EXPLORER_PAUSED = "自动更新已暂停，执行 /yuiatlas explorer scan 可继续"
+    const val EXPLORER_QUEUED = "  等待扫描"
+    const val EXPLORER_INCOMPLETE = "  首次扫描还没完成，目前只能搜到一部分"
+
+    fun explorerScanStarted(worldName: String) = "已开始后台建立世界 $worldName 的群系与结构索引，进度可通过 /yuiatlas explorer status 查看"
+    fun explorerWorld(worldName: String, regions: Int, structures: Long, structureTypes: Int, biomeTypes: Int) =
+        "· $worldName：已索引 $regions 个区域文件｜结构 $structures 处，共 $structureTypes 种｜群系 $biomeTypes 种"
+    fun explorerUnavailable(worldName: String) = "· $worldName：索引文件无法使用，请查看控制台日志"
+    fun explorerDamaged(regions: Int) = "  有 $regions 个区域文件存在读取出错的区块，已保留原有数据"
 
     /** Help lines in order; the first entry is the header, `link` is the only non-admin command. */
     fun help(admin: Boolean): List<String> = listOf(HELP_HEADER) + AtlasSubcommand.visible(admin).map { it.helpLine }
@@ -85,6 +102,7 @@ internal enum class AtlasSubcommand(val helpLine: String, val adminOnly: Boolean
     RENDER(AtlasMessages.HELP_RENDER),
     MARKER(AtlasMessages.HELP_MARKER),
     COMPACT(AtlasMessages.HELP_COMPACT),
+    EXPLORER(AtlasMessages.HELP_EXPLORER),
     RELOAD(AtlasMessages.HELP_RELOAD);
 
     val key = name.lowercase(Locale.ROOT)

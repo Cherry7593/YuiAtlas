@@ -93,6 +93,7 @@
   --pad-h: 100px; /* touch flight pad (two 44px rows) */
   --reserve: 112px; /* bottom-right zoom: drawers end above it */
   --tools-w: 100px; /* top-right tool bar; the top-left group stops short of it */
+  --explorer-w: 0px; /* the 群系与结构 button in that bar, while it is switched on */
   --ext-top: 0px; /* extra top clearance below an extension bar under the top row (set by ui/extClearance.ts) */
   --gap: 8px;
   font: 14px/1.5 var(--font);
@@ -137,6 +138,8 @@
 }
 /* The health pill widens the tool bar. */
 :root:has(#health-pill:not([hidden])) { --tools-w: 240px; }
+/* So does 群系与结构. */
+:root:has(#explorer-toggle:not([hidden])) { --explorer-w: 196px; }
 body, main { margin: 0; position: fixed; inset: 0; overflow: hidden; }
 body { -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
 [hidden] { display: none !important; }

@@ -10,7 +10,7 @@ description: Lightweight, high-definition 3D voxel web map for Minecraft servers
 commands:
   yuiatlas:
     description: YuiAtlas 3D 网页地图
-    usage: /yuiatlas <link|status|render|marker|compact|reload>
+    usage: /yuiatlas <link|status|render|marker|compact|explorer|reload>
     aliases: [atlas]
     permission: yuiatlas.use
     permission-message: 你没有权限执行该操作

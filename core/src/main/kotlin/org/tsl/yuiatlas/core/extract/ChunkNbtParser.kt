@@ -94,7 +94,7 @@ object ChunkNbtParser {
         else -> v.toString()
     }
 
-    private fun resourceId(tag: NbtTag): String? = when (tag) {
+    internal fun resourceId(tag: NbtTag): String? = when (tag) {
         is NbtString -> normalizeId(tag.value)
         is NbtCompound -> (tag.string("") ?: tag.string("id") ?: tag.string("Name") ?: tag.string("name"))?.let(::normalizeId)
         else -> null

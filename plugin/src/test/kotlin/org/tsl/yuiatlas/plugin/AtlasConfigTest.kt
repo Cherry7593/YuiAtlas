@@ -44,7 +44,7 @@ class AtlasConfigTest {
     @Test
     fun `bundled config contains exactly the documented keys`() {
         val root = yaml(Files.readString(Paths.get("src/main/resources/config.yml")))
-        assertEquals(setOf("web", "render", "resources", "live", "worlds"), root.getKeys(false))
+        assertEquals(setOf("web", "render", "resources", "live", "explorer", "worlds"), root.getKeys(false))
         assertEquals(
             setOf("enabled", "bind", "port", "public-url", "cors-origins", "api-token", "static-override-dir", "title",
                 "locale", "theme", "logo-url", "accent-color", "frame-ancestors", "features", "health"),
@@ -65,6 +65,8 @@ class AtlasConfigTest {
             setOf("avatar-url", "player-update-interval-ms", "hide-spectators", "hide-vanished"),
             root.getConfigurationSection("live")!!.getKeys(false),
         )
+        assertEquals(setOf("enabled", "hidden-structures", "force-include-structures", "hidden-biomes"),
+            root.getConfigurationSection("explorer")!!.getKeys(false))
     }
 
     @Test

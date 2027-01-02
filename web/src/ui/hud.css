@@ -2,6 +2,7 @@
 @import './hudBase.css';
 @import './hudLayout.css';
 @import './hudPanel.css';
+@import './hudExplorer.css';
 @import './hudOverlays.css';
 
 @media (any-pointer: coarse) {
@@ -10,9 +11,11 @@
   :where(.corner, .controls, .dock, .panel, .zoom, .hint, .notice, .toast, #flight, .ext-layer) :where(button) { min-height: 44px; min-width: 44px; }
   .seg button { min-height: 44px; min-width: 44px; }
   .panel .chips button, .panel .tabs button, .panel .switch { min-height: 44px; }
+  #explorer .ex-action, #explorer .ex-bar button, .ex-head button { min-height: 44px; min-width: 44px; }
+  #explorer .ex-pick { min-height: 48px; }
   .gs > button { min-height: 44px; min-width: 40px; }
-  .ext-copy, .ext-link, .ext-layer .close { min-height: 44px; min-width: 44px; }
-  .ext-copy, .ext-link { justify-content: center; }
+  .ext-copy, .ext-link, .ext-go, .ext-layer .close { min-height: 44px; min-width: 44px; }
+  .ext-copy, .ext-link, .ext-go { justify-content: center; }
   .ext-popup { padding-right: 46px; }
   .search { height: 44px; }
   .panel .panel-tabs button { min-height: 44px; }
@@ -28,6 +31,10 @@
   :root { --dock-w: 256px; }
   .seg button[aria-pressed=false] .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .seg button[aria-pressed=false] { padding-inline: 0; }
+}
+@media (max-width: 1100px) {
+  :root:has(#explorer-toggle:not([hidden])) { --explorer-w: 50px; }
+  #explorer-toggle .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 @media (max-width: 1020px) {
   :root:has(#health-pill:not([hidden])) { --tools-w: 196px; }
@@ -59,9 +66,13 @@
   .hint { max-width: calc(100% - var(--left) - var(--right)); }
   #panel-toggle .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   :root { --tools-w: 46px; }
+  /* No room in the top row: the button hangs below it, under the open sheets. */
+  :root:has(#explorer-toggle:not([hidden])) { --explorer-w: 0px; }
+  #explorer-toggle { position: absolute; top: calc(100% + var(--gap) + var(--ext-top)); right: -1px; width: var(--bar); height: var(--bar); border: 1px solid var(--line); background-color: var(--surface); box-shadow: var(--shadow); }
+  #explorer { width: auto; }
   :root:has(#health-pill:not([hidden])) { --tools-w: 156px; }
   /* The search folds into a square button and covers the whole top row while it is used. */
-  .corner { flex-wrap: nowrap; width: calc(100% - var(--left) - var(--right) - var(--tools-w) - var(--gap)); }
+  .corner { flex-wrap: nowrap; width: calc(100% - var(--left) - var(--right) - var(--tools-w) - var(--explorer-w) - var(--gap)); }
   .corner > .gs { flex: none; width: var(--bar); padding: 0; }
   .gs > svg { position: absolute; left: calc(50% - 9px); }
   .gs input { width: 100%; padding: 0 0 0 var(--bar); cursor: pointer; }
@@ -81,6 +92,7 @@
   .panel-tabs { margin-inline: 10px; }
   .pane { padding-inline: 12px; }
   .notice { max-width: calc(100% - var(--left) - var(--right)); }
+  :root:has(#explorer-toggle:not([hidden])) .notice { max-width: calc(100% - var(--left) - var(--right) - 2 * (var(--bar) + var(--gap))); }
   #coords { gap: 8px; font-size: 12px; }
   #coords .alt { padding-left: 8px; }
   .readout { padding: 0 10px 0 9px; }
@@ -125,7 +137,7 @@
   .compass::before { display: none; }
   .splash-bar i { background: Highlight; }
   :where(.controls, .dock, .panel) :where(button[aria-pressed=true], button[aria-expanded=true], button[aria-selected=true]) { forced-color-adjust: none; background: Highlight; color: HighlightText; box-shadow: none; outline: 1px solid CanvasText; }
-  .seg button[aria-pressed=true] svg, #panel-toggle[aria-expanded=true] svg, .panel-tabs button[aria-selected=true] svg, .panel .chips button[aria-pressed=true], .tabs button[aria-pressed=true] b, .panel-tabs b { color: HighlightText; }
+  .seg button[aria-pressed=true] svg, #panel-toggle[aria-expanded=true] svg, .panel-tabs button[aria-selected=true] svg, .panel .chips button[aria-pressed=true], .tabs button[aria-pressed=true] b, .panel-tabs b, #explorer-badge { color: HighlightText; }
   .tabs button[aria-pressed=true] b, .panel-tabs b { background: none; }
   .panel-tabs button[aria-selected=false] b { color: CanvasText; }
   .panel .chips button[aria-pressed=true] { background: Highlight; border-color: CanvasText; }
@@ -134,7 +146,7 @@
   .slider input { appearance: auto; -webkit-appearance: auto; }
   .search:focus-within { outline: 2px solid Highlight; outline-offset: 1px; }
   :where(.dock, .gs) :where(kbd) { border-color: CanvasText; background: Canvas; color: CanvasText; }
-  .avatar, #health-pill i, .region-row .level { forced-color-adjust: none; }
+  .avatar, #health-pill i, .region-row .level, .ex-mark { forced-color-adjust: none; }
   .gs-results { background: Canvas; }
   .gs-row[aria-selected=true] { outline: 2px solid Highlight; outline-offset: -2px; }
   .avatar::after { display: none; }

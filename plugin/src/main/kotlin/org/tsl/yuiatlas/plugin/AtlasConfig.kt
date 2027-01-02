@@ -107,6 +107,7 @@ data class AtlasConfig(
     val live: LiveSettings,
     val worldDefaults: WorldSettings,
     val worldOverrides: Map<String, WorldSettings>,
+    val explorer: ExplorerSettings = ExplorerSettings(),
 ) {
     /**
      * Effective settings for a Bukkit world name (exact match first, then case-insensitive).
@@ -238,7 +239,30 @@ data class AtlasConfig(
                 overrides[key] = r.world(sec, "worlds.$key", defaults, allowName = true)
             }
 
-            return AtlasConfig(web, render, resources, live, defaults, overrides)
+            return AtlasConfig(web, render, resources, live, defaults, overrides, explorer(root, r, warn))
+        }
+
+        /** Fails closed: a hiding rule that cannot be understood keeps the whole search off instead of leaking positions. */
+        private fun explorer(root: ConfigurationSection, r: ConfigReader, warn: (String) -> Unit): ExplorerSettings {
+            r.expectSection(root, "explorer")
+            if (!r.bool(root, "explorer.enabled", false)) return ExplorerSettings()
+            var valid = true
+            fun patterns(key: String): List<String> {
+                val path = "explorer.$key"
+                val raw = root.get(path)
+                if (raw != null && raw !is List<*> && raw !is String) {
+                    valid = false
+                    warn("配置 $path 需要字符串列表，为避免误公开位置，群系与结构搜索未开启")
+                    return emptyList()
+                }
+                return r.stringList(root, path).onEach {
+                    if (ExplorerVisibility.isPattern(it)) return@onEach
+                    valid = false
+                    warn("配置 $path 中的 $it 不是有效的 ID，为避免误公开位置，群系与结构搜索未开启")
+                }
+            }
+            val settings = ExplorerSettings(true, patterns("hidden-structures"), patterns("force-include-structures"), patterns("hidden-biomes"))
+            return if (valid) settings else ExplorerSettings()
         }
 
         private fun webUi(root: ConfigurationSection, r: ConfigReader, warn: (String) -> Unit): WebUi {

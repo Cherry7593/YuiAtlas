@@ -1,6 +1,6 @@
 /* ── Top-left: identity anchor (brand, live status, world picker) + search ── */
 /* Brand and search share one row; the search wraps below when an extension bar (--corner-max) or the tools leave too little room. */
-.corner { position: absolute; top: var(--top); left: var(--left); z-index: 2; display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--gap); width: min(var(--corner-max, 760px), calc(100% - var(--left) - var(--right) - var(--tools-w) - 12px)); pointer-events: none; }
+.corner { position: absolute; top: var(--top); left: var(--left); z-index: 2; display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--gap); width: min(var(--corner-max, 760px), calc(100% - var(--left) - var(--right) - var(--tools-w) - var(--explorer-w) - 12px)); pointer-events: none; }
 .corner:focus-within { z-index: 7; } /* results stay above the panel and notices */
 .corner > .glass { position: relative; pointer-events: auto; }
 .brand { display: flex; align-items: center; gap: 11px; min-width: 0; max-width: min(440px, 100%); min-height: var(--bar); padding: 0 12px 0 0; }
@@ -58,6 +58,9 @@
 #health-pill[data-level=warn] i { background: var(--warn); transform: rotate(45deg); }
 #health-pill[data-level=err] i { background: var(--err); border-radius: 50%; }
 #health-pill[data-level=err] b { color: var(--err-ink); }
+#explorer-toggle { padding-inline: 10px; font-size: 13px; font-weight: 600; }
+#explorer-toggle[aria-expanded=true] svg { color: var(--accent-on-block); }
+#explorer-badge { min-width: 18px; padding: 3px 4px; border-radius: 1px; background: var(--accent); color: var(--on-accent); font: 600 11px/1 var(--mono); }
 #panel-toggle { padding-inline: 10px 12px; font-size: 13px; font-weight: 600; }
 #panel-toggle[aria-expanded=true] svg { color: var(--accent-on-block); }
 

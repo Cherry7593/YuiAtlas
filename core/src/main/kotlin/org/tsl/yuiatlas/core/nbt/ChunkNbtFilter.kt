@@ -5,10 +5,16 @@ import java.io.IOException
 import java.io.InputStream
 
 /**
+ * Chunk fields a raw read keeps: entries named in [keep] at the root and inside `Level` (`Level` itself is always
+ * kept), minus every deeper entry named in [drop]. Names are matched exactly.
+ */
+class ChunkFields(val keep: Set<String>, val drop: Set<String> = emptySet())
+
+/**
  * Streaming chunk NBT filter (mirrored by `anvil/prune.rs` of the Rust scanner).
  *
- * Copies only the fields the map parser reads ([ChunkNbtParser.MAP_FIELDS], at the root and inside `Level`)
- * from a decompressed stream into memory. Everything else (block entities, entities, structures, heightmaps,
+ * Copies only the wanted [fields] (by default those the map parser reads, [ChunkNbtParser.MAP_FIELDS]) at the root
+ * and inside `Level` from a decompressed stream into memory. Everything else (block entities, entities, structures, heightmaps,
  * ...) is still validated structurally, but is dropped as it streams by, so a chunk holding a huge storage
  * hall costs no more memory than an empty one.
  *
@@ -17,7 +23,10 @@ import java.io.InputStream
  *
  * Local to one read operation, not thread-safe. [NbtReader] copies tag arrays, so the next slot reuses the buffers.
  */
-internal class ChunkNbtFilter(private val options: RegionReadOptions) {
+internal class ChunkNbtFilter(
+    private val options: RegionReadOptions,
+    private val fields: ChunkFields = MAP_ONLY,
+) {
     private enum class Scope { ROOT, LEVEL, INNER }
 
     private val buf = ByteArray(BUFFER)
@@ -183,7 +192,9 @@ internal class ChunkNbtFilter(private val options: RegionReadOptions) {
                 // Decoded like the parser does, so an overlong key can never be parsed but dropped here.
                 val key = decodeModifiedUtf8(buf, pos + 3, length, offset + 3)
                 level = scope == Scope.ROOT && key == ChunkNbtParser.LEVEL
-                keepEntry = level || key in ChunkNbtParser.MAP_FIELDS
+                keepEntry = level || key in fields.keep
+            } else if (filtering && keep && fields.drop.isNotEmpty()) {
+                keepEntry = decodeModifiedUtf8(buf, pos + 3, length, offset + 3) !in fields.drop
             } else {
                 validateUtf(pos + 3, length)
             }
@@ -198,6 +209,7 @@ internal class ChunkNbtFilter(private val options: RegionReadOptions) {
     }
 
     private companion object {
+        val MAP_ONLY = ChunkFields(ChunkNbtParser.MAP_FIELDS)
         /** Must hold one compound entry header: type byte, u16 length and a maximal (65535 byte) key. */
         const val BUFFER = 128 * 1024
         const val REUSED_OUTPUT = 256 * 1024

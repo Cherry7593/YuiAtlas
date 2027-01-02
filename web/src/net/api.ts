@@ -28,6 +28,8 @@ export interface WebFeatures {
   markers: boolean;
   healthMonitor: boolean;
   healthShowRegions: boolean;
+  /** Structure and biome search; the server sends this only while it is switched on. */
+  explorer: boolean;
 }
 
 export interface Meta {
@@ -139,6 +141,17 @@ export class Api {
   /** Raw server health report (validated by `ui/health`). 404 while monitoring is off. */
   health(signal?: AbortSignal): Promise<unknown> {
     return getJson<unknown>(this.fetchFn, apiUrl(this.base, 'api/v1/health'), { cache: 'no-store', signal });
+  }
+
+  /** Structures and biomes found in a world (raw; validated by `explorer/data`). 404 while the search is off or has no index. */
+  explorerCatalog(world: string, signal?: AbortSignal): Promise<unknown> {
+    return getJson<unknown>(this.fetchFn, apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/explorer`), { signal });
+  }
+
+  /** The `limit` positions of one structure or biome nearest to the block (x, z). */
+  explorerPositions(world: string, kind: 'structures' | 'biomes', id: string, at: { x: number; z: number; limit: number }, signal?: AbortSignal): Promise<unknown> {
+    const query = `id=${encodeURIComponent(id)}&x=${at.x}&z=${at.z}&limit=${at.limit}`;
+    return getJson<unknown>(this.fetchFn, apiUrl(this.base, `api/v1/worlds/${worldPath(world)}/explorer/${kind}?${query}`), { signal });
   }
 
   /** The query is a cache hint; only the response ETag identifies the returned body. */

@@ -30,7 +30,7 @@ private data class Weather(val time: Long, val raining: Boolean, val thundering:
  * [cancelled] is the generation token: once it (or [close]) fires, [start] stops at its next stage, nothing is
  * published to clients any more and the resource bake neither publishes nor writes the shared cache.
  */
-class AtlasRuntime(data: Path, private val version: String, private val serverName: String,
+class AtlasRuntime(private val data: Path, private val version: String, private val serverName: String,
                    private val worlds: Map<String, AtlasWorld>, threads: Int, flushSeconds: Long, compactRatio: Double,
                    capture: (String, Int, Int) -> CompletableFuture<ChunkData?>, vanilla: Path?, packs: List<Path>,
                    private val warn: (String) -> Unit,
@@ -40,6 +40,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
                    private val title: String = "",
                    private val ui: WebUi = WebUi(),
                    private val healthSource: HealthSource? = null,
+                   private val explorerSettings: ExplorerSettings = ExplorerSettings(),
                    private val cancelled: () -> Boolean = { false }) : AtlasApi, AutoCloseable {
     @Volatile private var closed = false
     private val json = com.google.gson.GsonBuilder().serializeNulls().create()
@@ -56,6 +57,8 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     /** Latest immutable report; null until the first sample. Only written by [healthMonitor]'s thread. */
     @Volatile private var health: ServerHealth? = null
     @Volatile private var healthMonitor: HealthMonitor? = null
+    /** Null unless `explorer.enabled`; then nothing is scanned, stored or served. */
+    @Volatile private var explorerService: ExplorerService? = null
     /** 2D 俯视瓦片：后台低优先级线程生成，缓存落在 `data/overview/<world>/` */
     private val overviewTiles = OverviewService(data.resolve("overview"), warn = warn)
     private val packWatch = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon().name("YuiAtlas-resources").factory())
@@ -85,6 +88,10 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         }
         checkLive("baking resources")
         resources.refresh(states.toSet())
+        if (explorerSettings.enabled) {
+            checkLive("opening the explorer index")
+            explorerService = ExplorerService(worlds, data.resolve("explorer"), explorerSettings, ExplorerLabels.load(data, warn), warn)
+        }
         checkLive("binding HTTP")
         if (enabled) {
             // Assigned before start() so close() always releases a bound port.
@@ -95,6 +102,7 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
         checkLive("starting the pipeline")
         extensions.attach(onMarkerSets)
         pipeline.start()
+        explorerService?.start()
         if (enabled && ui.features.healthMonitor && healthSource != null) {
             healthMonitor = HealthMonitor(ui.health.sampleIntervalSeconds, healthSource, warn, ::publishHealth).also { it.start() }
         }
@@ -205,12 +213,15 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
     override fun extManifest() = extensions.web.manifest()
     override fun extAsset(namespace: String, path: String) = extensions.web.asset(namespace, path)
     override fun overview() = overviewTiles
+    override fun explorer() = explorerService
     override fun players(): String = json.toJson(online)
     override fun health(): String? = currentHealth()?.let(json::toJson)
     private val featuresMeta = ui.features.run {
         mapOf("globalSearch" to globalSearch, "themeToggle" to themeToggle, "localeToggle" to localeToggle,
             "altitude" to altitude, "stats" to stats, "coordsCopy" to coordsCopy, "players" to players,
-            "markers" to markers, "healthMonitor" to healthMonitor, "healthShowRegions" to ui.health.showRegions)
+            "markers" to markers, "healthMonitor" to healthMonitor, "healthShowRegions" to ui.health.showRegions) +
+            // Left out while off, so nothing tells visitors that the server has such an index.
+            if (explorerSettings.enabled) mapOf("explorer" to true) else emptyMap()
     }
     override fun meta(): String = json.toJson(mapOf("version" to version, "serverName" to serverName,
         "title" to title, "avatarUrl" to avatarUrl, "locale" to ui.locale, "theme" to ui.theme,
@@ -241,10 +252,12 @@ class AtlasRuntime(data: Path, private val version: String, private val serverNa
             ShutdownSteps.Step("stop health monitor") { healthMonitor?.stop() },
             ShutdownSteps.Step("stop refresh") { packWatch.shutdown() },
             ShutdownSteps.Step("stop scans and captures") { pipeline.beginShutdown() },
+            ShutdownSteps.Step("stop explorer scan") { explorerService?.beginShutdown() },
             ShutdownSteps.Step("stop overview jobs") { overviewTiles.beginShutdown() },
             ShutdownSteps.Step("HTTP") { try { http?.close() } finally { http = null } },
             ShutdownSteps.Step("pipeline") { pipeline.close() },
             ShutdownSteps.Step("overview") { overviewTiles.close() },
+            ShutdownSteps.Step("explorer") { explorerService?.close() },
             ShutdownSteps.Step("health monitor") { healthMonitor?.close() },
             ShutdownSteps.Step("refresh drain") {
                 try {
