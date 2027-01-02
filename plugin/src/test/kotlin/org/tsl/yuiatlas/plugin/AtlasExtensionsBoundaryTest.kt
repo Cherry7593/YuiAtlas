@@ -2,6 +2,9 @@ package org.tsl.yuiatlas.plugin
 
 import org.tsl.yuiatlas.api.MarkerSetSpec
 import org.tsl.yuiatlas.api.PoiMarker
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -12,6 +15,31 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class AtlasExtensionsBoundaryTest {
+    @Test fun `providers already reading during close cannot expose the next enable`() {
+        val entered = CountDownLatch(2)
+        val resume = CountDownLatch(1)
+        fun awaitNextEnable() {
+            entered.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        val api = AtlasExtensions(
+            worlds = { awaitNextEnable(); setOf("new-world") },
+            url = { awaitNextEnable(); "https://next.example" },
+        )
+        Executors.newFixedThreadPool(2).use { workers ->
+            val ids = workers.submit<Set<String>> { api.worldIds() }
+            val url = workers.submit<String?> { api.publicUrl() }
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                api.close()
+            } finally {
+                resume.countDown()
+            }
+            assertTrue(ids.get(5, TimeUnit.SECONDS).isEmpty())
+            assertEquals(null, url.get(5, TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun `late detach cannot remove a replacement listener and disable is terminal`() {
         val api = AtlasExtensions()
         val calls = mutableListOf<String>()

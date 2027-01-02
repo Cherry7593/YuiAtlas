@@ -168,9 +168,13 @@ internal class WebExtensionRegistry {
  * 之后的写入抛 [IllegalStateException]，删除类调用静默无效。
  */
 class AtlasExtensions(
-    private val worlds: () -> Set<String> = { emptySet() },
-    private val url: () -> String? = { null },
+    worlds: () -> Set<String> = { emptySet() },
+    url: () -> String? = { null },
 ) : YuiAtlasApi {
+    // Both providers capture the plugin; a stale service handle must not follow a later enable.
+    @Volatile private var worlds = worlds
+    @Volatile private var url = url
+
     // null 表示重载间隙，可重新绑定；disabled 表示永久停用，不再接收迟到的运行代回调。
     private val disabled: (String) -> Unit = {}
     private val listener = AtomicReference<((String) -> Unit)?>()
@@ -184,12 +188,15 @@ class AtlasExtensions(
 
     fun close() {
         listener.set(disabled)
+        worlds = { emptySet() }
+        url = { null }
         markerSets.close()
         web.close()
     }
 
-    override fun worldIds(): Set<String> = worlds().toSet()
-    override fun publicUrl(): String? = url()?.takeIf { it.isNotBlank() }
+    // close() may have run while an already captured provider was looking up the host.
+    override fun worldIds(): Set<String> = worlds().toSet().takeUnless { listener.get() === disabled }.orEmpty()
+    override fun publicUrl(): String? = url()?.takeIf { it.isNotBlank() && listener.get() !== disabled }
     override fun putMarkerSet(world: String, setId: String, set: MarkerSetSpec) = markerSets.put(world, setId, set)
     override fun removeMarkerSet(world: String, setId: String) = markerSets.remove(world, setId)
     override fun clearMarkerSetsByOwner(owner: String) = markerSets.clearOwner(owner)
@@ -205,9 +212,9 @@ internal object AtlasServices {
     fun register(services: ServicesManager, plugin: Plugin, api: AtlasExtensions) =
         services.register(YuiAtlasApi::class.java, api, plugin, ServicePriority.Normal)
 
-    fun unregister(services: ServicesManager, plugin: Plugin, api: AtlasExtensions?) {
+    fun unregister(plugin: Plugin, api: AtlasExtensions?, services: () -> ServicesManager) {
         try {
-            services.unregisterAll(plugin)
+            services().unregisterAll(plugin)
         } finally {
             api?.close()
         }

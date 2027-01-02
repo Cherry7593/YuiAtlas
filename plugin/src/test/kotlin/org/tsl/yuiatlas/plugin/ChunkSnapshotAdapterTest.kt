@@ -3,7 +3,11 @@ package org.tsl.yuiatlas.plugin
 import io.papermc.paper.threadedregions.scheduler.RegionScheduler
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask
 import java.util.function.Consumer
+import net.kyori.adventure.text.Component
 import org.bukkit.Server
+import org.bukkit.block.Block
+import org.bukkit.command.BlockCommandSender
+import org.bukkit.command.ProxiedCommandSender
 import org.bukkit.World
 import org.bukkit.plugin.Plugin
 import org.tsl.yuiatlas.core.extract.ChunkData
@@ -27,6 +31,7 @@ import kotlin.test.assertTrue
 class ChunkSnapshotAdapterTest {
     private val regionTasks = ConcurrentLinkedQueue<Runnable>()
     private val chunkReads = AtomicInteger()
+    private var regionTarget: List<Any?> = emptyList()
 
     private val world: World = fake { name, _ ->
         when (name) {
@@ -40,6 +45,7 @@ class ChunkSnapshotAdapterTest {
     }
     private val scheduler: RegionScheduler = fake { name, args ->
         check(name == "run" && args.size == 5)
+        regionTarget = args.slice(1..3)
         @Suppress("UNCHECKED_CAST")
         val callback = args[4] as Consumer<ScheduledTask>
         lateinit var task: ScheduledTask
@@ -80,6 +86,53 @@ class ChunkSnapshotAdapterTest {
         assertTrue(!tasks.schedule { error("submitted after unload") })
     }
 
+    @Test
+    fun `round expiry cancels old and racing submissions without closing the next batch`() {
+        val tasks = PendingFoliaTasks()
+        val cancelled = AtomicInteger()
+        fun handle() = fake<ScheduledTask> { method, _ ->
+            if (method == "cancel") cancelled.incrementAndGet()
+            null
+        }
+        lateinit var late: () -> Boolean
+        assertTrue(tasks.schedule { done -> late = done; handle() })
+        assertTrue(!tasks.schedule { tasks.expire(); handle() })
+        assertEquals(2, cancelled.get())
+        assertTrue(!late())
+        assertTrue(tasks.schedule { done -> check(done()); check(!done()); handle() })
+        tasks.close()
+        tasks.expire()
+        assertTrue(tasks.isClosed)
+        assertTrue(!tasks.schedule { error("reopened after close") })
+        assertEquals(2, cancelled.get())
+    }
+
+    @Test
+    fun `failed reload retires a stalled capture once even without another round`() {
+        val rounds = LiveRounds<Long>()
+        val captures = PendingFoliaTasks()
+        val cancelled = AtomicInteger()
+        val id = java.util.UUID(1, 2)
+        val old = rounds.begin(1L, emptyList(), listOf(id), 0, Long.MAX_VALUE).round!!
+        assertTrue(!old.seal())
+        lateinit var late: () -> Boolean
+        assertTrue(captures.schedule { done ->
+            late = done
+            fake<ScheduledTask> { method, _ ->
+                if (method == "cancel") cancelled.incrementAndGet()
+                null
+            }
+        })
+        assertTrue(rounds.reset())
+        captures.expire()
+        assertTrue(!rounds.reset())
+        assertEquals(1, cancelled.get())
+        assertTrue(!late())
+        assertTrue(!rounds.publish(old) { _, _, _ -> error("old batch published") })
+        assertTrue(rounds.begin(2L, emptyList(), emptyList(), 1, 10).round!!.seal())
+        captures.close()
+    }
+
     private fun runRegionTasks(threadName: String = "Region Thread") {
         thread(name = threadName) { while (true) (regionTasks.poll() ?: break).run() }.join(5_000)
     }
@@ -98,6 +151,60 @@ class ChunkSnapshotAdapterTest {
             }
             for (i in 0 until 4096) assertEquals(if (i == firstChange) 2 else 13, light[i])
         }
+    }
+
+    @Test
+    fun `missing command block drops the reply without failing capture or dispatch`() {
+        val reads = AtomicInteger()
+        val sends = AtomicInteger()
+        val owner = fake<BlockCommandSender> { method, _ ->
+            if (method == "getBlock") { reads.incrementAndGet(); error("removed") }
+            null
+        }
+        val sender = fake<ProxiedCommandSender> { method, _ ->
+            when (method) {
+                "getCaller" -> owner
+                "sendMessage" -> sends.incrementAndGet()
+                else -> null
+            }
+        }
+        val reply = commandReply(sender, plugin, PendingFoliaTasks())
+        CompletableFuture.runAsync { reply(listOf(Component.text("done"))) }.get(5, TimeUnit.SECONDS)
+        assertEquals(1, reads.get())
+        assertEquals(0, sends.get())
+        assertTrue(regionTasks.isEmpty())
+    }
+
+    @Test
+    fun `proxied command block replies capture the region before leaving the caller thread`() {
+        val caller = Thread.currentThread()
+        val messages = ConcurrentLinkedQueue<Any?>()
+        val block = fake<Block> { method, _ ->
+            check(Thread.currentThread() === caller)
+            when (method) { "getWorld" -> world; "getX" -> -17; "getZ" -> 31; else -> null }
+        }
+        val owner = fake<BlockCommandSender> { method, _ ->
+            check(Thread.currentThread() === caller && method == "getBlock")
+            block
+        }
+        val sender = fake<ProxiedCommandSender> { method, args ->
+            when (method) {
+                "getCaller" -> { check(Thread.currentThread() === caller); owner }
+                "sendMessage" -> { check(Thread.currentThread().name == "Region Thread"); messages.add(args.single()) }
+                else -> null
+            }
+        }
+        val pending = PendingFoliaTasks()
+        val reply = commandReply(sender, plugin, pending)
+        val lines = listOf(Component.text("one"), Component.text("two"))
+        CompletableFuture.runAsync { reply(lines) }.get(5, TimeUnit.SECONDS)
+        assertEquals(listOf<Any?>(world, -2, 1), regionTarget)
+        assertTrue(messages.isEmpty())
+        runRegionTasks()
+        assertEquals(lines, messages.toList())
+        reply(lines)
+        pending.close()
+        assertTrue(regionTasks.isEmpty())
     }
 
     @Test

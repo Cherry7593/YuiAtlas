@@ -1,6 +1,6 @@
 /** Per-client HTTP state: negotiated pin mode, rejected ranges, response limits and retry policy. */
 import { HttpError, type FetchFn } from './api';
-import { retryDelay } from './retry';
+import { retryAfterMs, retryDelay } from './retry';
 import { parseManifest, strongTag, type ShardManifest } from './shards';
 import { CancelledError, StaleSnapshotError, checked, deferred } from './vmapProtocol';
 
@@ -117,8 +117,7 @@ export class VmapTransport {
         checked(signal);
         if (r.status === 404) { supported(false); return null; }
         if (r.status !== 200) {
-          const retry = Number(r.headers.get('Retry-After'));
-          if (retry > 0) delay = Math.min(10, retry) * 1000;
+          delay = Math.min(10_000, retryAfterMs(r.headers) ?? delay);
           throw new HttpError(r.status, `shards: expected 200, got ${r.status}`);
         }
         const manifest = parseManifest(await r.json());
@@ -156,8 +155,7 @@ export class VmapTransport {
           throw new RangeRejected();
         }
         if (r.status !== 206) {
-          const retry = Number(r.headers.get('Retry-After'));
-          delay = Number.isFinite(retry) && retry > 0 ? Math.min(10, retry) * 1000 : retryDelay(attempt + 1, 1000, 8000, 1);
+          delay = Math.min(10_000, retryAfterMs(r.headers) ?? retryDelay(attempt + 1, 1000, 8000, 1));
           throw new HttpError(r.status, `expected 206, got ${r.status}`);
         }
         const tag = r.headers.get('ETag');
@@ -210,8 +208,7 @@ export class VmapTransport {
         const tag = r.headers.get('ETag');
         if ([204, 400, 404, 405, 412, 501].includes(r.status) || (r.status === 200 && tag !== etag)) return { status: r.status, tag, bytes: null };
         if (r.status !== 200) {
-          const retry = Number(r.headers.get('Retry-After'));
-          if (retry > 0) delay = Math.min(10, retry) * 1000;
+          delay = Math.min(10_000, retryAfterMs(r.headers) ?? delay);
           throw new HttpError(r.status, `${label}: expected 200, got ${r.status}`);
         }
         const cl = r.headers.get('Content-Length'), coding = r.headers.get('Content-Encoding');

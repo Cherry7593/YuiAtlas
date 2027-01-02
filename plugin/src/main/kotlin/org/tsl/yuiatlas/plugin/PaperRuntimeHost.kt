@@ -211,8 +211,9 @@ class PaperRuntimeHost(
     /** The published generation; a racy snapshot for read-only callers (listeners, tab completion). */
     val active: ActiveAtlas? get() = lifecycle.active
 
+    /** Last parsed port, including during a handover. Never lazy-load Bukkit config from a region. */
     @Volatile
-    var lastError: String? = null
+    internal var configuredPort = AtlasConfig.DEFAULT_PORT
         private set
 
     /**
@@ -253,6 +254,7 @@ class PaperRuntimeHost(
             plugin.saveDefaultConfig()
             plugin.reloadConfig()
             val config = AtlasConfig.parse(plugin.config, data, warn)
+            configuredPort = config.web.port
             token.check("opening world stores")
             val worlds = PaperWorldSet.build(infos, config, data, warn, token)
             if (worlds.worlds.isEmpty()) log.warning("没有启用任何世界，地图将为空")
@@ -293,7 +295,6 @@ class PaperRuntimeHost(
             if (t is GenerationCancelledException) {
                 log.info("YuiAtlas generation $gen was cancelled while starting (${t.message})")
             } else {
-                lastError = t.message ?: t.javaClass.simpleName
                 log.log(Level.SEVERE, "YuiAtlas failed to start", t)
             }
             val shuttingDown = lifecycle.isShutdown
@@ -309,7 +310,6 @@ class PaperRuntimeHost(
 
     /** Runs on the lifecycle thread right after [next] was published. */
     private fun announce(next: ActiveAtlas, serverStart: Boolean) {
-        lastError = null
         firstPublication?.invoke()
         firstPublication = null
         val log = plugin.logger

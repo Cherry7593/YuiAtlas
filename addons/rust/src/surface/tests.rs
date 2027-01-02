@@ -1336,3 +1336,25 @@ fn nether_and_end_never_carry_underlay_records() {
             .all(|g| !g.underlay.is_empty())
     );
 }
+
+#[test]
+fn outermost_section_heights_extract_and_encode_without_overflow() {
+    for dim in [DIM_OVERWORLD, DIM_NETHER, DIM_END] {
+        for y in [i16::MIN, i16::MAX] {
+            let section = Section {
+                states: vec![Name::from("minecraft:stone")],
+                ..Default::default()
+            };
+            let chunks = HashMap::from([((-4, -4), Chunk::from([(y, section)]))]);
+            let s = extract((-1, -1), dim, &chunks);
+            let top = (i32::from(y) << 4) + 15;
+            // The Nether ceiling cut hides everything above it.
+            let shown = dim != DIM_NETHER || top < 120;
+            assert_eq!(s.sections.len(), usize::from(shown), "dim {dim} y {y}");
+            if shown {
+                assert_eq!(s.lods[0].heights[0], top);
+            }
+            crate::vmap::encode((-1, -1), &s, &mut crate::vmap::Palette::default()).unwrap();
+        }
+    }
+}

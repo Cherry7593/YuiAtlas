@@ -3,6 +3,7 @@ package org.tsl.yuiatlas.plugin
 import org.bukkit.configuration.ConfigurationSection
 import org.tsl.yuiatlas.core.extract.Dimension
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
 /** Optional map page modules (`web.features`); published in `/api/v1/meta` as `features`. */
@@ -55,7 +56,10 @@ data class WebSettings(
     /** CSP `frame-ancestors` sources, validated and never empty. */
     val frameAncestors: List<String> = AtlasConfig.DEFAULT_FRAME_ANCESTORS,
     val ui: WebUi = WebUi(),
-)
+) {
+    // AtlasConfig's generated toString delegates here; never include credentials or URLs.
+    override fun toString() = "WebSettings(enabled=$enabled, port=$port, apiToken=<redacted>)"
+}
 
 data class RenderSettings(
     val workerThreads: Int,
@@ -151,6 +155,12 @@ data class AtlasConfig(
             checkFiles: Boolean = true,
         ): AtlasConfig {
             val r = ConfigReader(warn)
+            fun resolve(key: String, raw: String): Path? = try {
+                dataFolder.resolve(raw).normalize()
+            } catch (_: InvalidPathException) {
+                warn("配置 $key 路径无效，已忽略")
+                null
+            }
 
             val web = WebSettings(
                 enabled = r.bool(root, "web.enabled", true),
@@ -158,15 +168,15 @@ data class AtlasConfig(
                 port = r.long(root, "web.port", DEFAULT_PORT.toLong(), 0L..65535L).toInt(),
                 publicUrl = r.string(root, "web.public-url", "").trimEnd('/').let { url ->
                     if (url.isEmpty() || PUBLIC_URL.matches(url)) url
-                    else "".also { warn("配置 web.public-url=$url 无效，需以 http:// 或 https:// 开头，已改为未配置") }
+                    else "".also { warn("配置 web.public-url 无效，需以 http:// 或 https:// 开头，已改为未配置") }
                 },
                 corsOrigins = if (root.get("web.cors-origins") == null) DEFAULT_CORS_ORIGINS
                 else r.stringList(root, "web.cors-origins"),
                 apiToken = r.string(root, "web.api-token", ""),
                 staticOverrideDir = r.string(root, "web.static-override-dir", "").takeIf { it.isNotBlank() }?.let { raw ->
-                    val p = resolve(dataFolder, raw)
+                    val p = resolve("web.static-override-dir", raw) ?: return@let null
                     if (!checkFiles || Files.isDirectory(p)) p
-                    else null.also { warn("web.static-override-dir 指向的目录不存在：$p，已改用内置前端") }
+                    else null.also { warn("web.static-override-dir 指向的目录不存在，已改用内置前端") }
                 },
                 title = r.string(root, "web.title", "").replace(LINE_BREAKS, " ").trim().let { title ->
                     val length = title.codePointCount(0, title.length)
@@ -190,14 +200,14 @@ data class AtlasConfig(
 
             val resources = ResourceSettings(
                 vanillaJar = r.string(root, "resources.vanilla-jar", "").takeIf { it.isNotBlank() }?.let { raw ->
-                    val p = resolve(dataFolder, raw)
+                    val p = resolve("resources.vanilla-jar", raw) ?: return@let null
                     if (!checkFiles || Files.isRegularFile(p)) p
-                    else null.also { warn("resources.vanilla-jar 指向的文件不存在：$p，方块模型将不可用") }
+                    else null.also { warn("resources.vanilla-jar 指向的文件不存在，方块模型将不可用") }
                 },
                 resourcePacks = r.stringList(root, "resources.resource-packs").mapNotNull { raw ->
-                    val p = resolve(dataFolder, raw)
+                    val p = resolve("resources.resource-packs", raw) ?: return@mapNotNull null
                     if (!checkFiles || Files.exists(p)) p
-                    else null.also { warn("resources.resource-packs 中的资源包不存在，已跳过：$p") }
+                    else null.also { warn("resources.resource-packs 中的资源包不存在，已跳过") }
                 },
             )
 
@@ -246,7 +256,7 @@ data class AtlasConfig(
                 },
                 accentColor = r.string(root, "web.accent-color", "").let { color ->
                     if (color.isEmpty() || ACCENT_COLOR.matches(color)) color.lowercase()
-                    else "".also { warn("配置 web.accent-color=$color 无效，格式为 #RRGGBB，已改为未配置") }
+                    else "".also { warn("配置 web.accent-color 无效，格式为 #RRGGBB，已改为未配置") }
                 },
                 features = WebFeatures(
                     globalSearch = feature("global-search", features.globalSearch),
@@ -283,7 +293,7 @@ data class AtlasConfig(
                     source.trim('\'') == "self" -> "'self'"
                     source.trim('\'') == "none" -> "'none'"
                     isFrameOrigin(source) -> source
-                    else -> null.also { warn("配置 $path 中的 $item 无效，只支持 'self'、'none' 或 http(s)://域名[:端口]，已忽略") }
+                    else -> null.also { warn("配置 $path 中的条目无效，只支持 'self'、'none' 或 http(s)://域名[:端口]，已忽略") }
                 }
             }.distinct()
             return if (sources.isEmpty() || "'none'" in sources) listOf("'none'") else sources
@@ -302,11 +312,6 @@ data class AtlasConfig(
             val port = match.groupValues.last()
             return port.isEmpty() || port.toInt() in 1..65535
         }
-
-        private fun resolve(base: Path, raw: String): Path {
-            val p = Path.of(raw.trim())
-            return (if (p.isAbsolute) p else base.resolve(p)).normalize()
-        }
     }
 }
 
@@ -318,14 +323,14 @@ private class ConfigReader(private val warn: (String) -> Unit) {
             else -> when (v.toString().trim().lowercase()) {
                 "true", "yes", "on" -> true
                 "false", "no", "off" -> false
-                else -> def.also { invalid(label, v, def) }
+                else -> def.also { invalid(label, def) }
             }
         }
     }
 
     fun string(sec: ConfigurationSection, path: String, def: String): String {
         val v = sec.get(path) ?: return def
-        if (v is ConfigurationSection || v is List<*>) return def.also { invalid(path, v, def) }
+        if (v is ConfigurationSection || v is List<*>) return def.also { invalid(path, def) }
         return v.toString().trim()
     }
 
@@ -334,7 +339,7 @@ private class ConfigReader(private val warn: (String) -> Unit) {
         val raw = string(sec, path, def).ifEmpty { return def }
         val key = raw.replace('_', '-')
         return options.firstOrNull { it.equals(key, ignoreCase = true) } ?: def.also {
-            warn("配置 $path=$raw 无效，可选 ${options.joinToString("、")}，已改用 $def")
+            warn("配置 $path 无效，可选 ${options.joinToString("、")}，已改用 $def")
         }
     }
 
@@ -351,7 +356,7 @@ private class ConfigReader(private val warn: (String) -> Unit) {
             else -> v.toString().trim().toLongOrNull()
         }
         if (n == null || n !in range) {
-            warn("配置 $label=$v 无效，取值范围 ${range.first}~${range.last}，已改用 $def")
+            warn("配置 $label 无效，取值范围 ${range.first}~${range.last}，已改用 $def")
             return def
         }
         return n
@@ -361,7 +366,7 @@ private class ConfigReader(private val warn: (String) -> Unit) {
         val v = sec.get(path) ?: return def
         val d = (v as? Number)?.toDouble() ?: v.toString().trim().toDoubleOrNull()
         if (d == null || d.isNaN() || d <= 0.0 || d > 1.0) {
-            warn("配置 $path=$v 无效，需大于 0 且不超过 1，已改用 $def")
+            warn("配置 $path 无效，需大于 0 且不超过 1，已改用 $def")
             return def
         }
         return d
@@ -385,10 +390,10 @@ private class ConfigReader(private val warn: (String) -> Unit) {
             "overworld", "normal" -> Dimension.OVERWORLD
             "nether", "the_nether" -> Dimension.NETHER
             "end", "the_end" -> Dimension.END
-            else -> base.dimension.also { warn("配置 $label.dimension=$dimRaw 无效，可选 auto、overworld、nether、end") }
+            else -> base.dimension.also { warn("配置 $label.dimension 无效，可选 auto、overworld、nether、end") }
         }
         val name = if (allowName) {
-            sec.get("display-name")?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.take(64) ?: base.displayName
+            sec.get("display-name")?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.takeLabel(64) ?: base.displayName
         } else base.displayName
         return WorldSettings(
             enabled = bool(sec, "enabled", base.enabled, "$label.enabled"),
@@ -401,7 +406,7 @@ private class ConfigReader(private val warn: (String) -> Unit) {
         )
     }
 
-    private fun invalid(path: String, value: Any, def: Any) = warn("配置 $path=$value 无效，已改用 $def")
+    private fun invalid(path: String, def: Any) = warn("配置 $path 无效，已改用 $def")
 }
 
 /** Safe, collision-free map identifiers and `.vmap` locations under `<data>/maps`. */
@@ -454,11 +459,5 @@ object AtlasPaths {
     }
 
     /** `<data>/maps/<id>.vmap`; rejects ids that are not plain slugs or would escape the maps folder. */
-    fun storePath(data: Path, id: String): Path {
-        require(isValidId(id)) { "invalid map id: $id" }
-        val dir = mapsDir(data)
-        val file = dir.resolve("$id.vmap").normalize()
-        require(file.parent == dir) { "map path escapes maps dir: $file" }
-        return file
-    }
+    fun storePath(data: Path, id: String): Path = shardDir(data, id).resolveSibling("$id.vmap")
 }

@@ -1,5 +1,6 @@
 import type { Marker, Player } from '../net/api';
 import type { Vec3 } from '../render/math';
+import { el, setText } from './dom';
 import { searchPlaces } from './globalSearch';
 import { t, type MessageKey } from './i18n';
 import { PlaceIndex, type Place, type PlaceKind as Kind } from './placeIndex';
@@ -9,11 +10,6 @@ const PAGE = 50, MAX_PINS = 120, DEG = Math.PI / 180;
 const EMPTY: Record<Kind, MessageKey> = { player: 'playersEmpty', marker: 'markersEmpty' };
 const NO_MATCH: Record<Kind, MessageKey> = { player: 'playersNoMatch', marker: 'markersNoMatch' };
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ''): HTMLElementTagNameMap[K] {
-  const n = document.createElement(tag); n.className = className; if (text) n.textContent = text; return n;
-}
-function setText(node: Element, text: string): void { if (node.textContent !== text) node.textContent = text; }
-
 function initial(name: string): string { return (Array.from(name.trim())[0] ?? '?').toUpperCase(); }
 
 /** Screen rotation (deg, clockwise from up) of a Minecraft facing, relative to the camera heading. */
@@ -22,10 +18,13 @@ function headingOnScreen(playerYawDeg: number, cameraYaw: number): number {
   return Math.round(((deg % 360) + 360) % 360);
 }
 
+/** `encodeURIComponent` throws on lone surrogates; a malformed name must not stop the render loop. */
+const encodeName = (name: string) => encodeURIComponent(name.replace(/\p{Surrogate}/gu, '\ufffd'));
+
 export function avatarSrc(template: string, uuid: string, name: string): string {
   const compact = uuid.replaceAll('-', '');
   const dashed = compact.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
-  return template.replaceAll('{uuid}', compact).replaceAll('{uuid-dashed}', dashed).replaceAll('{name}', encodeURIComponent(name));
+  return template.replaceAll('{uuid}', compact).replaceAll('{uuid-dashed}', dashed).replaceAll('{name}', encodeName(name));
 }
 
 /** Bound the sort workspace to two pages of pins, preserving input order for ties. */

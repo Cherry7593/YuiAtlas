@@ -1,5 +1,6 @@
 import type { MarkerSetSpec } from '../ext/markerSets';
 import type { Vec3 } from '../render/math';
+import { byId, el, setText } from './dom';
 import { headline, healthLevel, msptLevel, parseHealth, percent, REGION_Y, regionLayer, regionRows, tpsLevel, type RegionHealth, type ServerHealth } from './health';
 import { t, type MessageKey } from './i18n';
 import { localStore, readStored, writeStored } from './settings';
@@ -15,11 +16,6 @@ interface Options { enabled: boolean; showRegions: boolean; players: boolean }
 type Row = { el: HTMLButtonElement; name: HTMLElement; at: HTMLElement; load: HTMLElement };
 
 const REGIONS_KEY = 'yuiatlas.healthRegions';
-const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = ''): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag); node.className = className; return node;
-}
-function setText(node: Element, text: string): void { if (node.textContent !== text) node.textContent = text; }
 
 /** The 监控 pane, the pill in the tool bar and the region layer, all fed from one report. */
 export class HealthPanel {
@@ -154,7 +150,8 @@ export class HealthPanel {
     const button = el('button', 'region-row'), text = el('span', 'name'), name = el('span', 'label'), at = el('small'), load = el('span', 'load');
     button.type = 'button';
     text.append(name, at); button.append(el('i', 'level'), text, load);
-    button.addEventListener('click', () => this.host?.go(world, [centerX, REGION_Y, centerZ]), { signal: this.signal });
+    // Not addEventListener with the page's signal: Folia regions come and go all day, and it would collect a listener per row.
+    button.onclick = () => { if (!this.signal.aborted) this.host?.go(world, [centerX, REGION_Y, centerZ]); };
     return { el: button, name, at, load };
   }
 

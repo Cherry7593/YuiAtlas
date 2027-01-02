@@ -342,6 +342,14 @@ class AtlasConfigTest {
     }
 
     @Test
+    fun `world display name never ends in half a character`() {
+        val prefix = "地".repeat(63)
+        val (cfg, warnings) = parse("worlds:\n  w:\n    display-name: '${prefix}\uD840\uDC00'")
+        assertEquals(prefix, cfg.world("w").displayName)
+        assertTrue(warnings.isEmpty())
+    }
+
+    @Test
     fun `default section ignores display-name`() {
         val (cfg, _) = parse(
             """
@@ -351,6 +359,44 @@ class AtlasConfigTest {
             """,
         )
         assertNull(cfg.world("world").displayName)
+    }
+
+    @Test
+    fun `invalid paths are skipped independently even before checking file existence`() {
+        val root = yaml("").apply {
+            set("web.static-override-dir", "bad\u0000path")
+            set("resources.vanilla-jar", "bad\u0000path")
+            set("resources.resource-packs", listOf("a.zip", "bad\u0000path", "sub/../b.zip"))
+        }
+        val warnings = mutableListOf<String>()
+        val config = AtlasConfig.parse(root, data, warnings::add, checkFiles = false)
+        assertNull(config.web.staticOverrideDir)
+        assertNull(config.resources.vanillaJar)
+        assertEquals(listOf(data.resolve("a.zip"), data.resolve("b.zip")), config.resources.resourcePacks)
+        assertEquals(3, warnings.size)
+        assertTrue(warnings.none { "bad" in it })
+    }
+
+    @Test
+    fun `configuration diagnostics name fields without echoing secrets or malformed values`() {
+        val (cfg, warnings) = parse(
+            """
+            web:
+              api-token: [private-value]
+              public-url: 'https://map.example/?token=private-value'
+              frame-ancestors: ['https://user:private-value@map.example']
+              port: "private-value\ninvalid"
+            """,
+        )
+        assertEquals("", cfg.web.apiToken)
+        for (field in listOf("api-token", "public-url", "frame-ancestors", "port")) {
+            assertEquals(1, warnings.count { "web.$field" in it })
+        }
+        assertTrue(warnings.none { "private-value" in it || '\n' in it })
+        val valid = parse("web:\n  api-token: private-value").first
+        assertEquals("private-value", valid.web.apiToken)
+        assertFalse("private-value" in valid.toString())
+        assertFalse("private-value" in valid.web.toString())
     }
 
     @Test
@@ -432,8 +478,10 @@ class AtlasConfigTest {
     fun `store paths stay inside the maps folder`() {
         val base = Path.of("/srv/data")
         assertEquals(Path.of("/srv/data/maps/world.vmap"), AtlasPaths.storePath(base, "world"))
+        assertEquals(Path.of("/srv/data/maps/world"), AtlasPaths.shardDir(base, "world"))
         for (bad in listOf("../world", "a/b", "", "World", ".hidden", "con", "a".repeat(AtlasPaths.MAX_ID_LENGTH + 1))) {
             assertFailsWith<IllegalArgumentException>(bad) { AtlasPaths.storePath(base, bad) }
+            assertFailsWith<IllegalArgumentException>(bad) { AtlasPaths.shardDir(base, bad) }
         }
     }
 }

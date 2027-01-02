@@ -70,6 +70,12 @@ export function retryDelay(failures: number, base = RETRY_BASE_MS, max = RETRY_M
   return Math.round(cap * (0.5 + 0.5 * Math.min(1, Math.max(0, rnd))));
 }
 
+/** `Retry-After` in ms; null when it is missing, not positive or an HTTP date (callers then use their own back-off). */
+export function retryAfterMs(headers: Headers): number | null {
+  const seconds = Number(headers.get('Retry-After'));
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null;
+}
+
 /** `navigator.onLine` and the window `online` event, or null outside a browser. */
 export function browserOnline(): OnlineSource | null {
   if (typeof window === 'undefined' || typeof navigator === 'undefined' || typeof window.addEventListener !== 'function') return null;

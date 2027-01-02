@@ -1,6 +1,9 @@
 package org.tsl.yuiatlas.plugin
 
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -40,6 +43,61 @@ class LiveRoundsTest {
         assertSame(gen, p.gen)
         assertEquals(world, p.worlds)
         assertEquals(listOf(player(alice, 1.0)), p.players)
+    }
+
+    @Test
+    fun `seal is independent of participant ids and an unfinished round cannot be published`() {
+        val rounds = LiveRounds<Gen>()
+        val zero = UUID(0, 0)
+        val round = rounds.begin(Gen("g"), world, listOf(zero), 0, stale).round!!
+        assertFalse(round.seal())
+        assertFalse(rounds.publish(round, sink))
+        assertTrue(round.report(zero, player(zero)))
+        assertFalse(round.seal())
+        assertTrue(rounds.publish(round, sink))
+        assertEquals(listOf(player(zero)), out.single().players)
+    }
+
+    @Test
+    fun `racing reports and expiry freeze exactly one result`() {
+        val rounds = LiveRounds<Gen>()
+        val gen = Gen("g")
+        Executors.newFixedThreadPool(3).use { workers ->
+            repeat(50) { i ->
+                val round = rounds.begin(gen, world, listOf(alice), i.toLong(), 0).round!!
+                round.seal()
+                val start = CountDownLatch(1)
+                val attempts = listOf(player(alice, 1.0), player(alice, 2.0), null).map { result ->
+                    workers.submit<Boolean> {
+                        start.await()
+                        if (result == null) round.finish() else round.report(alice, result)
+                    } to result
+                }
+                start.countDown()
+                val winner = attempts.single { it.first.get(2, TimeUnit.SECONDS) }.second
+                assertTrue(rounds.publish(round, sink))
+                assertEquals(listOfNotNull(winner), out.last().players)
+            }
+        }
+    }
+
+    @Test
+    fun `delayed quit does not erase a reconnect in a newer round`() {
+        val rounds = LiveRounds<Gen>()
+        val gen = Gen("g")
+        val old = rounds.begin(gen, world, listOf(alice), 0, stale).round!!
+        old.report(alice, player(alice))
+        old.seal()
+        val through = rounds.latestRoundId
+        val next = rounds.begin(gen, world, listOf(alice), 1, stale).round!!
+        assertFalse(rounds.quit(alice, sink, through))
+        assertTrue(rounds.publish(old, sink))
+        assertTrue(out.single().players.isEmpty())
+        next.report(alice, player(alice, 7.0))
+        next.seal()
+        assertTrue(rounds.publish(next, sink))
+        assertFalse(rounds.quit(alice, sink, through))
+        assertEquals(listOf(player(alice, 7.0)), out.last().players)
     }
 
     @Test

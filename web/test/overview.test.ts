@@ -45,6 +45,7 @@ class Source implements OverviewSource {
   pending = new Map<string, (v: OverviewTileBody | undefined) => void>();
   auto = true;
   answer: 'image' | '404' | '503' = 'image';
+  retryAfterMs = 5000;
   /** ETag the server claims to have served (default: the requested one). */
   served: ((etag: string) => string) | null = null;
   overviewMembers(level: number, x: number, z: number) { return members(level, x, z); }
@@ -52,7 +53,7 @@ class Source implements OverviewSource {
     const k = tileKey(level, x, z);
     this.fetches.push(k);
     if (this.answer === '404') { this.overviewSupported = false; return Promise.resolve(undefined); }
-    if (this.answer === '503') return Promise.reject(Object.assign(new HttpError(503, 'busy'), { retryAfterMs: 5000 }));
+    if (this.answer === '503') return Promise.reject(Object.assign(new HttpError(503, 'busy'), { retryAfterMs: this.retryAfterMs }));
     const body = { body: new Blob([new Uint8Array(4)]), etag: this.served ? this.served(etag) : etag };
     if (this.auto) { this.overviewSupported = true; return Promise.resolve(body); }
     return new Promise((resolve, reject) => {
@@ -174,6 +175,42 @@ describe('planning', () => {
         // nearest first, and nearer tiles are never coarser than farther ones by more than one level
         for (let i = 1; i < wanted.length; i++) expect(wanted[i]!.priority).toBeGreaterThanOrEqual(wanted[i - 1]!.priority);
       }
+    }
+  });
+});
+
+describe('planning outside the map', () => {
+  const plan = (x: number, z: number) => {
+    const c = new Camera();
+    c.jumpTo([x, 64, z], 3000);
+    return planOverview(viewOfCamera(c, W, H, 64), () => true);
+  };
+
+  it('returns at once for finite coordinates no tile index can count (marker or extension at 1e300)', () => {
+    for (const p of [1e300, -1e300, 2 ** 80]) {
+      expect(plan(p, 0)).toEqual([]);
+      expect(plan(0, p)).toEqual([]);
+    }
+  });
+
+  it('bounds the candidates of an absurd flight height', () => {
+    const c = new Camera();
+    c.jumpTo([0, 64, 0], 3000);
+    expect(c.restore({ ...c.capture(), mode: 'fly', flyPos: [0, 1e300, 0], pitch: -1.5 })).toBe(true);
+    let asked = 0;
+    const tiles = planOverview(viewOfCamera(c, W, H, 64), () => { asked++; return true; });
+    expect(tiles.length).toBeLessThanOrEqual(OVERVIEW_MAX_TILES);
+    expect(asked).toBeLessThan(10_000);
+  });
+
+  it('still covers both ends of the superchunk range', () => {
+    const edge = 2 ** 31 * 64;
+    for (const p of [-edge + 100, edge - 100]) {
+      const tiles = plan(p, p);
+      expect(tiles.some(t => {
+        const size = tileBlocks(t.level);
+        return t.x * size <= p && p < (t.x + 1) * size && t.z * size <= p && p < (t.z + 1) * size;
+      })).toBe(true);
     }
   });
 });
@@ -395,6 +432,21 @@ describe('OverviewLayer: versions, backoff and draw bound', () => {
     expect(perTile()).toBe(1);
     await settle(l, c, 6000, 10);
     expect(perTile()).toBe(2);
+  });
+
+  it('caps an absurd Retry-After so a tile is asked for again within a minute', async () => {
+    const source = new Source();
+    source.answer = '503';
+    source.retryAfterMs = 86_400_000;
+    const { layer: l } = layer(source);
+    const c = camera(30_000);
+    await settle(l, c, 0, 5);
+    const first = source.fetches.length;
+    expect(first).toBeGreaterThan(0);
+    await settle(l, c, 30_000, 3);
+    expect(source.fetches.length).toBe(first);
+    await settle(l, c, 61_000, 3);
+    expect(source.fetches.length).toBeGreaterThan(first);
   });
 
   it('never draws more than twice the tile cap, even after panning around and zooming out', async () => {

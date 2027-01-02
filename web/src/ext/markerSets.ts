@@ -4,6 +4,7 @@
  * string that reaches the DOM is plain text and every URL is a same-origin extension path or an image data URL.
  */
 import { apiUrl } from '../net/api';
+import { finite as num, record } from '../net/guards';
 import type { Vec3 } from '../render/math';
 
 interface Base { id: string; label: string; detail: string | null; minDistance: number; maxDistance: number; listed: boolean; link: string | null }
@@ -37,8 +38,6 @@ const HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const RGBA = /^rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(0|1|0?\.\d{1,6}|1\.0{1,6})\s*\)$/;
 const MAX_MARKERS = 20_000, MAX_POINTS = 200_000, MAX_LABEL = 128, MAX_DETAIL = 4000, MAX_ICON = 64 * 1024;
 
-const record = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x);
-const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 const text = (x: unknown, max: number, multiline = false): x is string => typeof x === 'string' && x.length <= max &&
   !(multiline ? /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/ : /[\u0000-\u001f\u007f-\u009f]/).test(x);
 const unit = (x: unknown, fallback: number) => x === undefined ? fallback : num(x) && x >= 0 && x <= 1 ? x : NaN;

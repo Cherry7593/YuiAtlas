@@ -74,6 +74,9 @@ const K_TURN = 16;
 const K_FLING = 4.2;
 const SETTLED = 1e-4;
 
+/** Heights a typed or linked coordinate may focus: far above or below the world there is nothing to look at. */
+export const focusHeight = (y: number): number => clamp(y, -128, 700);
+
 function easeInOut(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 }

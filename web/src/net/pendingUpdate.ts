@@ -1,5 +1,6 @@
 /** Coalesces `map_updated` events during the reload cooldown without losing any of them. */
 import type { ShardMeta } from './api';
+import { coordKey } from './shards';
 
 export interface PendingUpdate {
   worldId: string;
@@ -27,9 +28,9 @@ export function mergeUpdate(
   p.etag = etag;
   p.tags.add(etag);
   if (!coords.length) { p.reset = true; p.coords.clear(); }
-  else if (!p.reset) for (const [x, z] of coords) p.coords.set(`${x}:${z}`, [x, z]);
+  else if (!p.reset) for (const [x, z] of coords) p.coords.set(coordKey(x, z), [x, z]);
   if (!shards) p.shards = null;
-  else if (p.shards) for (const s of shards) p.shards.set(`${s.x}:${s.z}`, s);
+  else if (p.shards) for (const s of shards) p.shards.set(coordKey(s.x, s.z), s);
   if (paletteEtag !== undefined) p.paletteEtag = paletteEtag;
   return p;
 }

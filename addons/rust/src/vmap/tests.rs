@@ -965,3 +965,54 @@ fn valid_crc_but_invalid_payload_is_rejected() {
     let err = verify(dir).unwrap_err();
     assert!(format!("{err:#}").contains("out of range"), "{err:#}");
 }
+
+#[test]
+fn damaged_payloads_are_errors_but_never_panic() {
+    let mut p = Palette::default();
+    let tile = encode((0, 0), &surface("minecraft:stone", 70), &mut p).unwrap();
+    let table = p.encode().unwrap();
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut random = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let mut rejected = 0;
+    for i in 0..6000 {
+        let lod = i % 6;
+        let mut raw = tile.lods.get(lod).unwrap_or(&table).clone();
+        for _ in 0..=random(3) {
+            let at = random(raw.len());
+            raw[at] = random(256) as u8;
+        }
+        if random(4) == 0 {
+            let len = random(raw.len());
+            raw.truncate(len);
+        }
+        let result = match lod {
+            0 => decode_sections(&raw, p.state_count(), p.biome_count()).map(drop),
+            5 => Palette::decode(&raw).map(drop),
+            _ => decode_grid(lod, &raw, p.state_count(), p.biome_count()).map(drop),
+        };
+        rejected += usize::from(result.is_err());
+    }
+    assert!(rejected > 3000, "{rejected} rejected");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restricted_shard_is_never_more_open_while_it_is_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = build(tmp.path());
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let palette = load_global(tmp.path(), 0).unwrap();
+    for old in [0o600, 0o400] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(old)).unwrap();
+        let writer = Writer::start(&path, 0, 3, &palette, &BTreeSet::new()).unwrap();
+        assert_eq!(mode(writer.out.get_ref().path()), 0o600);
+        writer.finish(&palette).unwrap();
+        assert_eq!(mode(&path), old);
+    }
+}

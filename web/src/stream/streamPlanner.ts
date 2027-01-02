@@ -128,8 +128,10 @@ export function firstViewPlan(camera: Camera, options: WorldStreamOptions = {}, 
     if (options.maxMacroLod !== undefined && lod > options.maxMacroLod) return;
     found.push({ lod, span, mx, mz, priority: forwardPriority(eye, fwd, fl, mx * size, mz * size, size, d) });
   };
-  const a0 = Math.floor((cx - radius) / MACRO_GROUP), a1 = Math.floor((cx + radius) / MACRO_GROUP);
-  const b0 = Math.floor((cz - radius) / MACRO_GROUP), b1 = Math.floor((cz + radius) / MACRO_GROUP);
+  // Superchunk indices are i32; past them (a restored view at 1e300) the counters below would never advance.
+  const limit = 2 ** 31 * SUPER_CHUNK / MACRO_GROUP;
+  const a0 = Math.max(-limit, Math.floor((cx - radius) / MACRO_GROUP)), a1 = Math.min(limit - 1, Math.floor((cx + radius) / MACRO_GROUP));
+  const b0 = Math.max(-limit, Math.floor((cz - radius) / MACRO_GROUP)), b1 = Math.min(limit - 1, Math.floor((cz + radius) / MACRO_GROUP));
   for (let a = a0; a <= a1; a++) {
     for (let b = b0; b <= b1; b++) {
       if (rectDistance(cx, cz, 0, a * MACRO_GROUP, b * MACRO_GROUP, MACRO_GROUP) > radius) continue;

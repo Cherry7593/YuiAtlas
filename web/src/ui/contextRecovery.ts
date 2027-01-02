@@ -15,6 +15,7 @@
  *
  * Everything degrades to the old behaviour when `sessionStorage` is unavailable (private mode, blocked storage).
  */
+import { finite as num } from '../net/guards';
 import { isViewMode, type CameraPose } from '../render/camera';
 
 /** A second context loss this soon after the previous one stops the automatic reloads. */
@@ -47,8 +48,7 @@ const write = (store: KeyValue | null, key: string, value: string | null): void 
   } catch { /* full or blocked storage: this visit goes without */ }
 };
 
-const vec = (v: unknown): v is [number, number, number] => Array.isArray(v) && v.length === 3 && v.every(n => typeof n === 'number' && Number.isFinite(n));
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const vec = (v: unknown): v is [number, number, number] => Array.isArray(v) && v.length === 3 && v.every(num);
 
 function parsePose(text: string | null): SavedPose | null {
   if (!text) return null;

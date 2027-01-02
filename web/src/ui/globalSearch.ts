@@ -1,3 +1,4 @@
+import { byId, el, setText } from './dom';
 import { t, type MessageKey } from './i18n';
 import type { Place, PlaceIndex, PlaceKind } from './placeIndex';
 
@@ -45,11 +46,6 @@ interface SearchHost {
   leave(): void;
 }
 type Result = { key: string; kind: MessageKey; name: string; detail: string; run(): void };
-
-const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ''): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag); node.className = className; if (text) node.textContent = text; return node;
-}
 
 /** The search box next to the world picker (an ARIA combobox). Names are only ever written as text. */
 export class GlobalSearch {
@@ -135,8 +131,7 @@ export class GlobalSearch {
       }));
     }
     this.list.querySelectorAll('.at').forEach((at, i) => {
-      const detail = this.results[i]!.detail;
-      if (at.textContent !== detail) at.textContent = detail;
+      setText(at, this.results[i]!.detail);
     });
     this.list.hidden = !this.results.length;
     this.empty.hidden = this.results.length > 0;

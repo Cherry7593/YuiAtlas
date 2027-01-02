@@ -64,6 +64,8 @@ it('expands repeated UUID placeholders and encodes names as URL components', () 
   expect(avatarSrc('https://host/{uuid}/{uuid-dashed}/{uuid}?n={name}', uuid, 'a /&猫'))
     .toBe('https://host/' + compact + '/' + uuid + '/' + compact + '?n=a%20%2F%26%E7%8C%AB');
   expect(avatarSrc('{uuid-dashed}', compact, 'Steve')).toBe(uuid);
+  // Malformed UTF-16 must not throw: this runs inside the render loop.
+  expect(avatarSrc('https://host/{name}', compact, 'a\ud800b')).toBe('https://host/a%EF%BF%BDb');
 });
 
 it('preserves stable nearest-first selection on a crowded marker layer without mutating the search index', () => {

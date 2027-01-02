@@ -28,9 +28,7 @@ object AtlasMessages {
     const val HELP_RELOAD = "/yuiatlas reload - 重载配置与资源包"
 
     /** Help lines in order; the first entry is the header, `link` is the only non-admin command. */
-    fun help(admin: Boolean): List<String> =
-        if (admin) listOf(HELP_HEADER, HELP_LINK, HELP_STATUS, HELP_RENDER, HELP_MARKER, HELP_COMPACT, HELP_RELOAD)
-        else listOf(HELP_HEADER, HELP_LINK)
+    fun help(admin: Boolean): List<String> = listOf(HELP_HEADER) + AtlasSubcommand.visible(admin).map { it.helpLine }
 
     fun webStatus(running: Boolean, port: Int, wsCount: Int, queueSize: Int): String =
         "网页服务 ${if (running) WEB_RUNNING else WEB_STOPPED}｜监听端口 $port｜在线观看 $wsCount 人｜待更新超区块 $queueSize 个"
@@ -71,4 +69,28 @@ object AtlasMessages {
     }
 
     private fun floor(v: Double): Long = Math.floor(v).toLong()
+}
+
+/** Keep a UTF-16 length budget without splitting a supplementary character. */
+internal fun String.takeLabel(limit: Int): String {
+    if (length <= limit) return this
+    val splitPair = limit > 0 && this[limit - 1].isHighSurrogate() && this[limit].isLowSurrogate()
+    return take(if (splitPair) limit - 1 else limit)
+}
+
+/** Declaration order is the help and tab-completion order. Unknown commands show help. */
+internal enum class AtlasSubcommand(val helpLine: String, val adminOnly: Boolean = true) {
+    LINK(AtlasMessages.HELP_LINK, adminOnly = false),
+    STATUS(AtlasMessages.HELP_STATUS),
+    RENDER(AtlasMessages.HELP_RENDER),
+    MARKER(AtlasMessages.HELP_MARKER),
+    COMPACT(AtlasMessages.HELP_COMPACT),
+    RELOAD(AtlasMessages.HELP_RELOAD);
+
+    val key = name.lowercase(Locale.ROOT)
+
+    companion object {
+        fun parse(arg: String?) = entries.firstOrNull { it.key == arg?.lowercase(Locale.ROOT) }
+        fun visible(admin: Boolean) = entries.filter { !it.adminOnly || admin }
+    }
 }

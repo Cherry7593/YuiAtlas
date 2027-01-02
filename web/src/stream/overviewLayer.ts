@@ -40,6 +40,8 @@ export const OVERVIEW_BUDGET_BYTES = 96 * 1024 * 1024;
 const OVERVIEW_REFRESH_MS = 20_000;
 /** Shortest time between two plans (loads finishing re-run the display selection at once). */
 export const OVERVIEW_PLAN_MS = 100;
+/** Farthest planning reach in blocks. Only a flight millions of blocks up exceeds it; the tile scan grows with its square. */
+const OVERVIEW_MAX_REACH = 2 ** 23;
 /** Ground plane height per dimension (the 2D map is drawn flat at this Y). */
 export const OVERVIEW_PLANE_Y: Record<string, number> = { overworld: 64, nether: 40, end: 60 };
 
@@ -88,8 +90,9 @@ export function viewOfCamera(camera: Camera, width: number, height: number, plan
  */
 export function planOverview(view: OverviewView, exists: (level: number, x: number, z: number) => boolean,
   max = OVERVIEW_MAX_TILES): OverviewTile[] {
-  const { eye, planeY, reach, ortho, focus } = view;
-  if (![...eye, planeY, reach].every(Number.isFinite)) return [];
+  const { eye, planeY, ortho, focus } = view;
+  if (![...eye, planeY, view.reach].every(Number.isFinite)) return [];
+  const reach = Math.min(OVERVIEW_MAX_REACH, view.reach);
   const vp = mat4(), proj = mat4(), rot = mat4();
   const aspect = Math.max(1e-3, view.width / Math.max(1, view.height));
   multiply(vp, blendedProjection(proj, view.fov, aspect, blendedNear(1, focus, ortho, reach), reach * 4, focus, ortho), viewRotation(rot, [view.forward[0], view.forward[1], view.forward[2]]));
@@ -105,13 +108,17 @@ export function planOverview(view: OverviewView, exists: (level: number, x: numb
     return Math.hypot(hx, dy, hz);
   };
   const top = OVERVIEW_MAX_LEVEL, size = tileBlocks(top);
+  // Superchunk indices are i32. Without this bound a finite but absurd focus (a marker at 1e300) never advances `x++`.
+  const limit = 2 ** 31 * 64 / size;
   const heap: OverviewTile[] = [];
   const push = (level: number, x: number, z: number) => {
     if (!inView(level, x, z) || !exists(level, x, z)) return;
     heap.push({ key: tileKey(level, x, z), level, x, z, priority: distance(level, x, z) });
   };
-  for (let x = Math.floor((eye[0] - reach) / size); x <= Math.floor((eye[0] + reach) / size); x++) {
-    for (let z = Math.floor((eye[2] - reach) / size); z <= Math.floor((eye[2] + reach) / size); z++) push(top, x, z);
+  const first = (v: number) => Math.max(-limit, Math.floor((v - reach) / size));
+  const last = (v: number) => Math.min(limit - 1, Math.floor((v + reach) / size));
+  for (let x = first(eye[0]); x <= last(eye[0]); x++) {
+    for (let z = first(eye[2]); z <= last(eye[2]); z++) push(top, x, z);
   }
   if (heap.length > max) heap.sort((a, b) => a.priority - b.priority).length = max;
   const wanted: OverviewTile[] = [];
@@ -405,10 +412,10 @@ export class OverviewLayer {
 
   private failed(key: string, e: unknown): void {
     const count = (this.failures.get(key)?.count ?? 0) + 1;
-    // 503: the server is still generating (honour Retry-After); other failures back off up to a minute.
+    // 503: the server is still generating (honour Retry-After); every wait is at most a minute.
     const retryAfter = e instanceof HttpError && 'retryAfterMs' in e && typeof e.retryAfterMs === 'number' ? e.retryAfterMs : 1000;
-    const wait = e instanceof HttpError && e.status === 503 ? Math.max(retryAfter, 1000 * Math.min(4, count)) : Math.min(60_000, 2000 * 2 ** (count - 1));
-    this.failures.set(key, { count, until: this.now + wait });
+    const wait = e instanceof HttpError && e.status === 503 ? Math.max(retryAfter, 1000 * Math.min(4, count)) : 2000 * 2 ** (count - 1);
+    this.failures.set(key, { count, until: this.now + Math.min(60_000, wait) });
   }
 
   private install(r: Resident): void {
