@@ -10,6 +10,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.HexFormat
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 
 /** Super-chunks per shard edge: shard (sx, sz) holds scX in [sx*SHARD_SPAN, (sx+1)*SHARD_SPAN). */
@@ -49,6 +50,14 @@ data class WorldView(
     /** Constant-time lookup by shard coordinates; contains no frame directories. */
     val shards: Map<Pair<Int, Int>, ShardMeta>,
 )
+
+/** An existing file of a world store could not be read or validated while opening the store; [file] is left untouched. */
+class VmapOpenException(val file: Path, cause: Exception) :
+    IllegalArgumentException("$file: ${cause.message ?: cause.javaClass.simpleName}", cause)
+
+/** Names the [file] being validated: most format checks only know the bytes they were given. */
+internal inline fun <T> openingVmap(file: Path, block: () -> T): T =
+    try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { throw VmapOpenException(file, e) }
 
 /**
  * Directory of independent [VmapStore] shard files plus one append-only global palette ([PALETTE_FILE], a VMAP with
@@ -98,7 +107,7 @@ class ShardedVmapStore @JvmOverloads constructor(
         for ((k, path) in found) {
             checkOpening()
             val shard = Shard(keyX(k), keyZ(k), path, VmapStore.exclusive(path, dimension)).also { handles[k] = it }
-            val e = describe(shard, palette.palette)
+            val e = openingVmap(path) { describe(shard, palette.palette) }
             entries[e.key] = e
             derived = Math.addExact(derived, e.meta.generation + 1)
         }

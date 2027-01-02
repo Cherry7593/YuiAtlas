@@ -28,7 +28,7 @@ internal class ShardPalette(private val dir: Path, private val dimension: Dimens
             check(!hasShards) { "Shards exist but $path is missing; refusing to rebuild the global palette" }
             write(VmapPalette(emptyList(), emptyList()))
         }
-        durable = read()
+        durable = openingVmap(path) { read() }
         durable.palette.blockStates.forEach(names.states::id)
         durable.palette.biomes.forEach(names.biomes::id)
     }

@@ -52,7 +52,7 @@ private object LegacyMigration {
         if (Files.notExists(staging, NOFOLLOW_LINKS)) {
             if (Files.notExists(legacy)) { Files.createDirectories(dir); return }
             check(Files.notExists(backup, NOFOLLOW_LINKS)) { "Refusing to migrate $legacy: $backup already exists" }
-            try { stage(legacy, staging, dimension) } catch (e: Throwable) {
+            try { openingVmap(legacy) { stage(legacy, staging, dimension) } } catch (e: Throwable) {
                 runCatching { discard(staging) }.exceptionOrNull()?.let(e::addSuppressed)
                 throw e
             }

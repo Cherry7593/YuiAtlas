@@ -256,8 +256,8 @@ class PaperRuntimeHost(
             val config = AtlasConfig.parse(plugin.config, data, warn)
             configuredPort = config.web.port
             token.check("opening world stores")
-            val worlds = PaperWorldSet.build(infos, config, data, warn, token)
-            if (worlds.worlds.isEmpty()) log.warning("没有启用任何世界，地图将为空")
+            val worlds = PaperWorldSet.build(infos, config, data, warn, { text, t -> log.log(Level.SEVERE, text, t) }, token)
+            if (worlds.worlds.isEmpty() && worlds.failedByUuid.isEmpty()) log.warning("没有启用任何世界，地图将为空")
 
             token.check("starting chunk capture")
             val adapter = ChunkSnapshotAdapter(plugin, config.render.workerThreads, resolveWorld = { id ->
