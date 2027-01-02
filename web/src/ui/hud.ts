@@ -5,6 +5,7 @@ import type { Quality } from '../render/renderer';
 import type { Vec3 } from '../render/math';
 import { copyText } from './clipboard';
 import { formatCoords, GlobalSearch, type Coords } from './globalSearch';
+import { ExplorerPanel, type ExplorerHost } from './explorerPanel';
 import { HealthPanel, type HealthHost } from './healthPanel';
 import { localized, onLocale, t } from './i18n';
 import { MapInput, type MapPress, type observeViewport } from './input';
@@ -29,6 +30,7 @@ interface Callbacks {
   toggleTheme?(): void;
   toggleLocale?(): void;
   health?: HealthHost;
+  explorer?: ExplorerHost;
   /** Hardware-detected fallback quality used on first visit (when no saved preference exists). */
   defaultQuality?: Quality;
 }
@@ -96,6 +98,7 @@ export class Hud {
   private features: WebFeatures = DEFAULT_FEATURES;
   private readonly search: GlobalSearch;
   private readonly health: HealthPanel;
+  private readonly explorer: ExplorerPanel | null;
   private title = '';
   private link: LiveStatus = 'connecting';
   /** The socket was open or failed before: a new attempt is a reconnect. */
@@ -122,6 +125,15 @@ export class Hud {
       ...callbacks.health,
       go: (world, point) => { if (compact()) this.setPanel(false); callbacks.health!.go(world, point); this.canvas.focus({ preventScroll: true }); },
     }, signal);
+    this.explorer = callbacks.explorer ? new ExplorerPanel(callbacks.explorer, {
+      view: () => {
+        const [x, , z] = camera.mode === 'fly' ? camera.flyPos : camera.target;
+        return { x, z, distance: camera.distance };
+      },
+      go: (x, y, z, distance) => this.visit(x, y, z, distance),
+      toast: text => this.toast(text),
+      opened: () => { if (this.open) this.setPanel(false); },
+    }, signal) : null;
     for (const button of this.modes) {
       const mode = button.dataset.mode;
       if (isViewMode(mode)) button.addEventListener('click', () => this.setMode(mode), { signal });
@@ -142,7 +154,11 @@ export class Hud {
       if (e.target instanceof HTMLInputElement && e.target.type === 'search' && e.target.value) return;
       this.setPanel(false); this.toggle.focus();
     }, { signal });
-    this.canvas.addEventListener('pointerdown', () => { if (compact() && this.open) this.setPanel(false); }, { signal });
+    this.canvas.addEventListener('pointerdown', () => {
+      if (!compact()) return;
+      if (this.open) this.setPanel(false);
+      this.explorer?.setOpen(false);
+    }, { signal });
 
     this.world.addEventListener('change', () => { this.places.live([], [], this.world.value); callbacks.world(this.world.value); }, { signal });
     byId('spawn').addEventListener('click', () => { if (compact()) this.setPanel(false); callbacks.spawn(); this.canvas.focus({ preventScroll: true }); }, { signal });
@@ -231,8 +247,22 @@ export class Hud {
     this.health.configure({ enabled: features.healthMonitor, showRegions: features.healthShowRegions, players: features.players });
     this.tabs.setHidden('health', !features.healthMonitor);
     this.tabs.setHidden('find', !features.players && !features.markers);
+    this.explorer?.setEnabled(features.explorer);
     this.syncHint();
   }
+
+  /** Flies to a structure or a spot in a biome patch; an unknown height keeps the current one. */
+  visit(x: number, y: number | null, z: number, distance: number): void {
+    if (compact()) this.explorer?.setOpen(false);
+    this.camera.flyTo([x, focusHeight(y ?? this.camera.focus()[1]), z], distance);
+    this.canvas.focus({ preventScroll: true });
+  }
+
+  /** Every tick: search results follow the view. */
+  followView(now: number): void { this.explorer?.session.follow(now); }
+
+  /** The live connection was (re)established: the server may have been reloaded with other rules. */
+  reconnected(): void { this.explorer?.session.revalidate(); }
 
   /** Latest report from the live socket (raw; ignored while monitoring is off). */
   healthReport(raw: unknown): void { this.health.update(raw); }
@@ -243,7 +273,7 @@ export class Hud {
     this.setPanelTitle();
     this.setCopied(this.copy.dataset.done === 'true');
     this.syncTheme(); this.syncHint(); this.showTime();
-    this.places.refreshText(); this.search.refresh(); this.health.render();
+    this.places.refreshText(); this.search.refresh(); this.health.render(); this.explorer?.refreshText();
     this.statsAt = -Infinity;
   }
 
@@ -291,6 +321,7 @@ export class Hud {
     this.world.replaceChildren(...options); this.world.value = next; this.world.disabled = !list.length;
     byId<HTMLButtonElement>('spawn').disabled = !list.length;
     this.health.setWorld(next || null);
+    this.explorer?.session.setWorld(next || null);
   }
 
   status(s: LiveStatus): void {
@@ -381,6 +412,7 @@ export class Hud {
 
   private setPanel(open: boolean): void {
     this.open = open;
+    if (open) this.explorer?.setOpen(false);
     this.statsAt = -Infinity;
     this.panelEl.dataset.open = String(open);
     this.panelEl.inert = !open;

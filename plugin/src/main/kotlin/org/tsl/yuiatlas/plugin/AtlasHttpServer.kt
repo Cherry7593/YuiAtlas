@@ -56,6 +56,7 @@ class AtlasHttpServer(
     private val state = AtomicInteger(NEW)
     private val running = { state.get() == RUNNING }
     internal val worlds = HttpWorldRoutes(api, limits, running)
+    private val explorer = HttpExplorerRoutes(api, running)
     private val workers = Thread.ofVirtual().inheritInheritableThreadLocals(false).name("YuiAtlas-http-", 0).factory()
 
     /** 正在处理的 HTTP 请求数（已收到请求首字节、响应未结束；升级为 WebSocket 后不再计入） */
@@ -171,6 +172,7 @@ class AtlasHttpServer(
                 for (c in connections) c.abort()
                 reaper?.shutdownNow()
                 worlds.close()
+                explorer.close()
                 statics.close()
                 awaitUntil(tail) {
                     acceptor?.isAlive != true && !reaperRunning && liveWorkers.get() == 0 && wsWriters.get() == 0
@@ -380,6 +382,8 @@ class AtlasHttpServer(
             }
             path == listOf("resources", "baked.json") -> serveBaked(ex)
             path.size == 3 && path[0] == "resources" && path[1] == "atlas" -> serveAtlas(ex, path[2])
+            path.size >= 3 && path[0] == "worlds" && path[1].isNotEmpty() && path[2] == "explorer" ->
+                explorer.serve(ex, path[1], path.subList(3, path.size))
             path.size >= 3 && path[0] == "worlds" && path[1].isNotEmpty() -> worlds.serve(ex, path[1], path.subList(2, path.size))
             path == listOf("ext", "manifest.json") -> ex.sendJson(api.extManifest(), CACHE_REVALIDATE, etag = true)
             path.size >= 3 && path[0] == "ext" -> serveExtAsset(ex, path[1], path.subList(2, path.size))

@@ -231,6 +231,33 @@ describe('structures and biome regions', () => {
     expect([popup().hidden, popup().textContent.includes('TPS 18.0'), one('ext-xyz').textContent]).toEqual([false, true, '3 ~ 4']);
   });
 
+  it('offers flying there and its own wording only for the built-in layer it was told about', async () => {
+    overlay.dispose(); created = [];
+    const go = vi.fn();
+    overlay = new ExtOverlay(store, () => {}, toast, { layer: 'built-in', go });
+    store.addClient('built-in', { label: 'B', markers: [flat('patch', square(0, 0, 64), { detail: 'https://x.example/id' })] });
+    store.addClient('built-in2', { label: 'O', markers: [flat('other', square(100, 0, 10))] });
+    update();
+    overlay.area(down(5.5, 6.5));
+    expect([one('ext-go').hidden, one('ext-go').textContent, (one('ext-link')).hidden]).toEqual([false, '定位过去', true]);
+    click(one('ext-go'));
+    expect(go.mock.calls.map(([m, at]) => [m.id, at])).toEqual([['patch', [5.5, 200, 6.5]]]);
+    setLocale('en', null);
+    click(one('ext-copy')); await tick();
+    writeText.mockRejectedValue(new Error('denied'));
+    click(one('ext-copy')); await tick();
+    expect(toast.mock.calls.flat()).toEqual(['Copied 5 ~ 6', 'Copy failed, please note the coordinates 5 ~ 6']);
+    overlay.area(down(105, 5)); expect(one('ext-go').hidden).toBe(true);
+    await overlay.ground(async () => [1, 2, 3]); expect(one('ext-go').hidden).toBe(true);
+
+    // Neither side can use up the other's share of the pins.
+    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ type: 'poi', id: `p${i}`, label: 'p', x: i, y: 64, z: 0 }));
+    store.addClient('ext', { label: 'E', markers: many(450) });
+    store.addClient('built-in', { label: 'B', sorting: 50, markers: many(400) });
+    update();
+    expect(one('ext-pins').find('ext-poi')).toHaveLength(800);
+  });
+
   it('opens a listed region by id on its anchor and stays there when it is redrawn', () => {
     const zone = (s: number) => store.addClient('z', { label: 'Z', markers: [flat('zone', square(0, 0, s), { maxDistance: 1 })] });
     zone(10); expect(overlay.openById('client:z/zone')).toBe(true);

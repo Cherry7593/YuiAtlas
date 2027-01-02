@@ -48,6 +48,9 @@
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/shards` | 无 | `no-cache` + 强 ETag（世界 ETag） | 分片世界的分片清单 JSON，可 gzip，见 5.7 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/palette` | 无 | `no-cache, no-transform` + 强 ETag（调色板 ETag） | 分片世界共享调色板帧，见 5.7 |
 | `GET`/`HEAD` | `/api/v1/worlds/{world}/overview` | 无 | `no-cache` + 强 ETag（复合 ETag） | 分片世界的 2D 俯视瓦片图片（JPEG/PNG），见 5.8 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/explorer` | 无 | `no-cache` + 强 ETag | 结构与群系目录，默认关闭（`404`），可 gzip，见 5.9 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/explorer/structures?id=` | 无 | `no-cache` + 强 ETag | 一种结构的坐标，可 gzip，见 5.9 |
+| `GET`/`HEAD` | `/api/v1/worlds/{world}/explorer/biomes?id=` | 无 | `no-cache` + 强 ETag | 一种群系的分布网格，可 gzip，见 5.9 |
 | `GET` | `/ws/v1/live` | 无 Bearer；校验 `Origin` | — | 升级为 WebSocket |
 | `OPTIONS` | 任意已解析路径，或 `*` | 无 | — | CORS 预检或 `Allow` |
 
@@ -150,6 +153,7 @@ WebSocket 不受浏览器 CORS 预检约束。若请求带了 `Origin`，必须�
 - `logoUrl`：HTTP(S) 地址，或以 `./`、`/` 开头的同源路径；空字符串表示未配置。
 - `accentColor`：小写 `#rrggbb`；空字符串表示未配置。
 - `features`：网页模块开关，对应 `web.features.*`。除 `players` 与 `healthMonitor` 外只影响前端展示，服务端路由不变。`healthShowRegions` 是 `web.health.show-regions` 的配置值，仅在 `healthMonitor` 为 `true` 时有意义。
+  - `features.explorer`：群系与结构搜索（5.9）开启时为 `true`；关闭时没有这个字段，网页不显示入口，也不请求 5.9 的接口。它对应 `explorer.enabled`，不在 `web.features.*` 里。
 - `healthEnabled`：与 `features.healthMonitor` 相同。
 - `onlinePlayers`：已公开的玩家数；`features.players` 为 `false` 时恒为 `0`。
 - 以上新增字段在旧服务端缺失，客户端应按示例中的默认值处理。
@@ -581,6 +585,78 @@ ETag: "…"
 - 条件请求与版本缓存同 5.6：`If-Match` / `v=…&if-match=v` 不符 `412`；`If-None-Match` 命中 `304`；`v` 等于当前复合 ETag（去引号）时 `Cache-Control: public, max-age=604800, immutable, no-transform`，否则 `no-cache`。不支持 Range。
 - 生成在后台有界线程池里进行（不碰游戏线程），结果按内容寻址落盘缓存，插件重载、服务器重启后直接复用；增量更新只让变动超区块所在的 level 0 瓦片及其祖先重新生成。还没生成好的瓦片回 `503` + `Retry-After: 1`（颜色表尚未就绪时为 `Retry-After: 2`），客户端退避重试即可，期间可先显示上层或已缓存的瓦片。
 
+### 5.9 群系与结构搜索 `/api/v1/worlds/{world}/explorer`
+
+查询世界里已生成的结构和群系，网页、脚本和 AI 都用这组接口。由 `config.yml` 的 `explorer.enabled` 开启，**默认关闭**；关闭时服务端不扫描、不建索引，以下路由全部 `404`。
+
+数据来自服务端对 region 文件的后台索引：只含完整生成的区块，不含未探索地形；新区块在服务器存盘后的下一轮更新（约 5 分钟一轮）才会出现。世界坐标单位均为方块。
+
+通用约定：
+
+- `404`：功能未开启、世界未知或其索引不可用、ID 不存在、**ID 被服主隐藏**。几种情况的响应完全相同。隐藏项不会出现在任何响应里，包括数量。
+- `400`：参数不合法。`503` + `Retry-After: 1`：查询繁忙或索引正在更新，稍后重试。
+- `Cache-Control: no-cache`，强 ETag 随索引内容、隐藏规则、显示名和查询参数变化；`If-None-Match` 命中回 `304`。接受 gzip 时 `Content-Encoding: gzip`（ETag 不变），`Vary: Accept-Encoding`。不支持 Range，也不支持 `v=` 长期缓存，避免隐藏后旧内容仍留在中间缓存。
+- CORS、连接数上限和错误体同第 1、3 节，不鉴权。
+
+#### 5.9.1 目录 `GET /api/v1/worlds/{world}/explorer`
+
+| 参数 | 取值 | 默认 |
+|---|---|---|
+| `kind` | `structures` \| `biomes`，只要其中一类（另一类返回 `[]`） | 两类都要 |
+| `source` | `all` \| `vanilla` \| `datapack` | `all` |
+| `q` | 关键词，不分大小写，匹配 ID 或显示名的一部分，最长 64 字符 | 不过滤 |
+
+```json
+{
+  "world": "world",
+  "complete": true,
+  "gridBlocks": 64,
+  "structures": [
+    {"id": "minecraft:village_plains", "name": "平原村庄", "source": "vanilla", "count": 12},
+    {"id": "mypack:sky_tower", "name": "Sky Tower", "source": "datapack", "count": 3}
+  ],
+  "biomes": [
+    {"id": "minecraft:plains", "name": "平原", "source": "vanilla", "count": 845}
+  ]
+}
+```
+
+- 两个数组按 `id` 升序。`id` 是完整注册表 ID，可能含 `/` 和 `.`。
+- `source`：命名空间为 `minecraft` 记为 `vanilla`，其余记为 `datapack`。
+- `name`：服主自定义名称优先，其次内置中文名，都没有时由 ID 末段转写。接口不区分语言；内置网页的英文界面遇到含汉字的名称（内置的或服主写的）会改用 ID 末段转写，不含汉字的自定义名称两种界面都显示。
+- `count`：结构为起点个数，群系为网格数。
+- `complete`：首次全量扫描是否已完成。为 `false` 时没搜到不代表不存在。
+
+#### 5.9.2 位置 `GET /api/v1/worlds/{world}/explorer/{structures|biomes}`
+
+| 参数 | 取值 | 默认 |
+|---|---|---|
+| `id` | 完整 ID，必填，建议百分号编码 | — |
+| `x`、`z` | 整数方块坐标，`-30000000..30000000` | `0` |
+| `limit` | `1..50000` | `1000` |
+
+结果按到 (`x`, `z`) 的水平距离由近到远排列，只返回前 `limit` 条；`total` 是总数，`truncated` 表示还有更远的没返回。要查别处就换 `x`/`z` 再请求。
+
+```json
+{"world": "world", "kind": "structures", "id": "minecraft:village_plains", "name": "平原村庄", "source": "vanilla",
+ "total": 12, "truncated": true, "points": [[120, 71, -340], [-512, 68, 96]]}
+```
+
+```json
+{"world": "world", "kind": "biomes", "id": "minecraft:plains", "name": "平原", "source": "vanilla",
+ "total": 845, "truncated": true, "gridBlocks": 64, "cells": [[0, 0], [-1, 0]]}
+```
+
+- `points`：`[x, y, z]`，结构全部部件外包盒的中心。
+- `cells`：`[cx, cz]`，覆盖方块 `X ∈ [cx·gridBlocks, (cx+1)·gridBlocks)`，Z 同理；中心为 `cx·gridBlocks + gridBlocks/2`。格内至少一个区块属于该群系就会列出，所以同一格可能出现在多个群系里。主世界与末地取地表附近的主要群系，另含洞穴群系；下界计入所有高度。
+
+示例：找离出生点最近的 3 个村庄。
+
+```bash
+curl "https://map.example.com/api/v1/worlds/world/explorer?kind=structures&q=village"
+curl "https://map.example.com/api/v1/worlds/world/explorer/structures?id=minecraft%3Avillage_plains&x=0&z=0&limit=3"
+```
+
 ## 6. WebSocket `GET /ws/v1/live`
 
 握手要求 `GET`、`Upgrade: websocket`、`Connection` 含 `upgrade`、`Sec-WebSocket-Version: 13`、`Sec-WebSocket-Key` 为 16 字节的标准 Base64。不协商扩展和子协议。不接受 URL token。
@@ -690,7 +766,7 @@ https://map.example.com/?world=world_nether&x=-13&y=64&z=200
 - 除 `/api/v1/status` 外，任何路由（含 WebSocket 与 VMAP）都不会校验 Bearer。token 不是地图内容的访问控制。
 - 响应、错误体、WebSocket 文本和 `resourcePacks` 都不含服务器绝对路径。不要解析日志或自造缓存 URL。
 - `/status`、`/players` 与 `/health` 不可用条件请求缓存。`/meta` 的 ETag 会随在线人数、`timeMs` 和世界快照变化。
-- 内置静态资源、`baked.json`、`/index`、`/coords`、`/shards` 与 `/marker-sets` 可协商 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。`/overview` 是已压缩的图片，不做传输压缩。
+- 内置静态资源、`baked.json`、`/index`、`/coords`、`/shards`、`/marker-sets` 与 `/explorer` 可协商 gzip；`map.vmap`、`/palette`、`/frame` 与 `/macro` 永远 identity，对 VMAP 再压缩会破坏 Range 与 CRC。`/overview` 是已压缩的图片，不做传输压缩。
 - 分片世界里，世界 ETag、分片 ETag 和调色板 ETag 是三个不同的校验器；只有 `/frame`、`/macro` 同时接受分片与世界 ETag，其余路由只认自己那一个。
 - `superChunkCount`、`generation`、`fileSize` 不能代替带 `If-Match` 的字节读取。
 

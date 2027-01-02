@@ -3,7 +3,7 @@ import type { Meta, WebFeatures } from '../net/api';
 /** Defaults of docs/http-api-v1.md §4.1; older servers send none of these fields. */
 export const DEFAULT_FEATURES: Readonly<WebFeatures> = Object.freeze({
   globalSearch: true, themeToggle: true, localeToggle: true, altitude: false, stats: true, coordsCopy: true,
-  players: true, markers: true, healthMonitor: false, healthShowRegions: true,
+  players: true, markers: true, healthMonitor: false, healthShowRegions: true, explorer: false,
 });
 
 /** Module switches from `/meta`: missing or malformed entries keep their default; health needs `healthEnabled`. */

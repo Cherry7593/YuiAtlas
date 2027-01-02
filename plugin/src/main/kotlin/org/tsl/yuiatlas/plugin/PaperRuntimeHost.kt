@@ -274,6 +274,7 @@ class PaperRuntimeHost(
                 healthSource = if (config.web.enabled && config.web.ui.features.healthMonitor) {
                     PaperHealthSource(plugin, worlds.idByUuid, config.web.ui.health.showRegions, warn)
                 } else null,
+                explorerSettings = config.explorer,
                 worlds = worlds.worlds,
                 threads = config.render.workerThreads,
                 flushSeconds = config.render.flushIntervalSeconds,

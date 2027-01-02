@@ -1,0 +1,10 @@
+# 结构与群系在网页上显示的名称
+# 原版内容已自带中文名，这里只需填写想修改的，或数据包里还没有中文名的
+# 左边是完整 ID，右边是显示名；保存后执行 /yuiatlas reload 生效
+#
+# 示例（去掉行首的 # 即可使用）：
+# structures:
+#   minecraft:igloo: 雪屋
+#   mypack:sky_tower: 天空之塔
+# biomes:
+#   mypack:crystal_forest: 水晶森林

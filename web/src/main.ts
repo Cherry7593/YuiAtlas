@@ -17,6 +17,8 @@ import { clearContextFallback, contextFallback, noteContextLoss, sessionStore, t
 import { copyText } from './ui/clipboard';
 import { buildDeepLink, pageBase, parseDeepLink, withOverrides } from './ui/deeplink';
 import { watchClearance } from './ui/extClearance';
+import { EXPLORER_LAYER, rectView } from './explorer/data';
+import { STRUCTURE_VIEW } from './ui/explorerPanel';
 import { HEALTH_LAYER } from './ui/health';
 import { Hud, savedQuality } from './ui/hud';
 import { locale, onLocale, parseLocale, resolveLocale, setLocale, t, type MessageKey } from './ui/i18n';
@@ -131,6 +133,11 @@ async function start() {
         if (world?.id === id) camera.flyTo(point);
       },
     },
+    explorer: {
+      layer: spec => { if (spec) layers.addClient(EXPLORER_LAYER, spec); else layers.removeClient(EXPLORER_LAYER); },
+      catalog: (id, signal) => api.explorerCatalog(id, signal),
+      positions: (id, kind, entry, at, signal) => api.explorerPositions(id, kind, entry, at, signal),
+    },
     defaultQuality,
     quality: q => {
       guard.onManualQuality(performance.now());
@@ -152,7 +159,10 @@ async function start() {
   const syncLive = coalesced(() => { if (world && !stopped) hud.live(live.players, live.markers.get(world.id) ?? NO_MARKERS, world.id, overlay.listed()); });
   // Plugin marker sets (server, per world) and page-local client layers; see docs/http-api-v1.md §9.
   const layers = new LayerStore(api.base);
-  const overlay = new ExtOverlay(layers, syncLive, text => hud.toast(text));
+  const overlay = new ExtOverlay(layers, syncLive, text => hud.toast(text), {
+    layer: EXPLORER_LAYER,
+    go: (m, [x, y, z]) => m.type === 'shape' ? hud.visit(x, null, z, rectView(m.box[3]! - m.box[0]!, m.box[5]! - m.box[2]!)) : hud.visit(x, y, z, STRUCTURE_VIEW),
+  });
   watchClearance(overlay.root, document.querySelector<HTMLElement>('.brand')!, session.signal);
   const ext = createBridge({
     camera, layers,
@@ -162,12 +172,15 @@ async function start() {
     project: p => renderer.project(p),
     overlayRoot: () => overlay.root,
   });
+  /** Socket snapshots received, and how many of them the search has been checked for (see `refresh`). */
+  let snapshots = 0, searchChecked = 0;
   const live = new LiveSocket(api.liveUrl(), {
     status: s => hud.status(s), players: syncLive, markers: syncLive,
     health: report => hud.healthReport(report),
     markerSets: id => { if (world?.id === id) void loadMarkerSets?.(); },
     snapshot: missed => {
       syncLive();
+      snapshots++;
       // The first page load fetched before the socket existed: every snapshot re-validates (cheap 304).
       void loadMarkerSets?.();
       if (missed) view?.client.open('reset').catch(report);
@@ -251,6 +264,7 @@ async function start() {
   };
   async function refresh(initial = false) {
     const observed = view?.client, reconcile = observed?.metaReconciler();
+    const connected = snapshots;
     const load = <T>(run: () => Promise<T>) => initial ? patient(run) : run();
     if (initial) splash.setStage('connect');
     const meta = await load(() => {
@@ -268,6 +282,9 @@ async function start() {
     applyLook(); hud.syncTheme();
     applyLogo(document, safeLogoUrl(meta.logoUrl, base));
     hud.configure(resolveFeatures(meta));
+    // Only now: a reloaded server may have switched the search off, and then nothing may be asked any more.
+    // An answer from before the latest reconnect does not count, its own refresh is already queued.
+    if (connected === snapshots && searchChecked !== connected) { searchChecked = connected; hud.reconnected(); }
     if (initial) {
       hud.setAvatarUrl(meta.avatarUrl ?? '');
       worlds = meta.worlds;
@@ -388,6 +405,7 @@ async function start() {
     }
     hud.updateInput(dt);
     camera.update(now);
+    hud.followView(now);
     const stream = view?.stream;
     const drawDim = world?.dimension ?? 'overworld';
     const { width, height } = renderer.overviewViewport;

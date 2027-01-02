@@ -21,6 +21,8 @@ dependencies {
     testImplementation(paperApi)
     testImplementation(kotlin("test-junit5"))
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    // Paper/Folia 服务端自带同一驱动，只供测试使用，不打进 Jar
+    testRuntimeOnly("org.xerial:sqlite-jdbc:3.49.1.0")
 }
 
 tasks.test {

@@ -30,6 +30,7 @@ class AtlasMessagesTest {
                 "/yuiatlas render <世界|all> - 后台全量扫描地图",
                 "/yuiatlas marker add|remove|list - 管理网页地图地标",
                 "/yuiatlas compact <世界|all> - 整理压缩地图归档",
+                "/yuiatlas explorer status|scan|stop - 管理群系与结构索引",
                 "/yuiatlas reload - 重载配置与资源包",
             ),
             AtlasMessages.help(admin = true),
@@ -44,7 +45,7 @@ class AtlasMessagesTest {
     fun `dispatch help and completion use the same command and permission table`() {
         assertEquals(listOf("link"), AtlasSubcommand.visible(false).map { it.key })
         val commands = AtlasSubcommand.visible(true)
-        assertEquals(listOf("link", "status", "render", "marker", "compact", "reload"), commands.map { it.key })
+        assertEquals(listOf("link", "status", "render", "marker", "compact", "explorer", "reload"), commands.map { it.key })
         for (sub in commands) {
             assertEquals(sub, AtlasSubcommand.parse(sub.key.uppercase()))
             assertEquals(sub.key, sub.helpLine.split(' ')[1])
@@ -73,6 +74,20 @@ class AtlasMessagesTest {
         assertEquals("已移除地标「出生点」（编号 ab12cd34）", AtlasMessages.markerRemoved("出生点", "ab12cd34"))
         assertEquals("未找到编号为 ab12cd34 的地标", AtlasMessages.markerNotFound("ab12cd34"))
         assertEquals("已提交 world 的地图压缩整理任务", AtlasMessages.compactQueued("world"))
+    }
+
+    @Test
+    fun `explorer copy matches the final wording`() {
+        assertEquals("/yuiatlas explorer status|scan|stop - 管理群系与结构索引", AtlasMessages.HELP_EXPLORER)
+        assertEquals("群系与结构搜索未开启，请在 config.yml 中启用 explorer.enabled 后重载", AtlasMessages.EXPLORER_DISABLED)
+        assertEquals("已开始后台建立世界 主世界 的群系与结构索引，进度可通过 /yuiatlas explorer status 查看",
+            AtlasMessages.explorerScanStarted("主世界"))
+        assertEquals("群系与结构索引正在扫描中，请稍后再试", AtlasMessages.EXPLORER_BUSY)
+        assertEquals("已停止索引扫描，已完成的部分会保留", AtlasMessages.EXPLORER_STOPPED)
+        assertEquals("当前没有进行中的索引扫描", AtlasMessages.EXPLORER_IDLE)
+        assertEquals("· 主世界：已索引 12 个区域文件｜结构 340 处，共 20 种｜群系 15 种", AtlasMessages.explorerWorld("主世界", 12, 340, 20, 15))
+        assertEquals("  有 2 个区域文件存在读取出错的区块，已保留原有数据", AtlasMessages.explorerDamaged(2))
+        assertEquals("· 下界：索引文件无法使用，请查看控制台日志", AtlasMessages.explorerUnavailable("下界"))
     }
 
     @Test

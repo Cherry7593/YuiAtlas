@@ -48,6 +48,14 @@ YuiAtlas replaces millions of pre-baked tile files with compact, Zstd-compressed
 
 Set `web.title` for a custom page title. `live.avatar-url` accepts an HTTP(S) template with `{uuid}`, `{uuid-dashed}` or `{name}`; browsers contact that host directly. Leave it empty for initials.
 
+## Structures & Biomes Search
+
+Off by default. Set `explorer.enabled: true` in `plugins/YuiAtlas/config.yml` and run `/yuiatlas reload`; the map then gets a **Structures & Biomes** button that finds every indexed structure and biome, data packs included, by name or ID and marks them on the map.
+
+- **Turning it on makes positions public**: anyone who can open the map can see where structures and biomes are. Keep single ones private with `hidden-structures` and `hidden-biomes` (`*` wildcards); hidden entries never leave the server.
+- **Only generated areas can be searched.** The first index is built in the background (`/yuiatlas explorer status`), new chunks follow a few minutes after the server saved them.
+- **Names**: vanilla content and some popular data packs come with Chinese names. Add or change names in `plugins/YuiAtlas/explorer-translations.yml`, then `/yuiatlas reload`; anything without a name shows its readable ID. The English page shows readable IDs instead of names in Chinese characters.
+
 ## Commands
 
 | Command | Permission | Description |
@@ -56,6 +64,7 @@ Set `web.title` for a custom page title. `live.avatar-url` accepts an HTTP(S) te
 | `/yuiatlas status` | `yuiatlas.admin` | Show web server status, world shard sizes, and scan progress |
 | `/yuiatlas render <world\|all>` | `yuiatlas.admin` | Start a background scan for one world or all enabled worlds |
 | `/yuiatlas compact <world\|all>` | `yuiatlas.admin` | Compact dead space in `.vmap` shards |
+| `/yuiatlas explorer <status\|scan\|stop>` | `yuiatlas.admin` | Show, refresh or pause the structure and biome index |
 | `/yuiatlas marker <add\|remove\|list>` | `yuiatlas.admin` | Manage persistent map markers |
 | `/yuiatlas reload` | `yuiatlas.admin` | Reload `config.yml` and re-bake vanilla/resource-pack assets |
 

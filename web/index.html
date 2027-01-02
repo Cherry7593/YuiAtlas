@@ -39,6 +39,8 @@
     <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c5 5 5 12 0 17-5-5-5-12 0-17z"/></symbol>
     <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.5 9.7a2.5 2.5 0 1 1 3.6 2.2c-.8.4-1.1.9-1.1 1.8M12 16v1.2"/></symbol>
     <symbol id="pulse" viewBox="0 0 24 24"><path d="M2.5 12.5h4.5l3-7.5 4 14 3-6.5h4.5"/></symbol>
+    <symbol id="fort" viewBox="0 0 24 24"><path d="M4 20.5V8.5h3v3h3.5v-3h3v3H17v-3h3v12zM10 20.5v-5h4v5M12 8.5v-5h5l-1.5 1.7L17 7h-5"/></symbol>
+    <symbol id="copy-icon" viewBox="0 0 24 24"><path d="M8.5 8.5h11v11h-11zM15.5 8.5v-4h-11v11h4"/></symbol>
     <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
   </defs></svg>
   <main aria-label="YuiAtlas 3D 地图">
@@ -73,6 +75,7 @@
 
     <nav class="controls glass" data-i18n-aria="toolsLabel" aria-label="地图工具">
       <button id="health-pill" class="health-pill" type="button" aria-controls="panel" data-level="waiting" hidden><i aria-hidden="true"></i><span><b id="health-pill-tps">—</b><span class="unit"> TPS</span></span><span class="mspt"><b id="health-pill-mspt">—</b> ms</span></button>
+      <button id="explorer-toggle" type="button" aria-controls="explorer" aria-expanded="false" data-i18n-title="explorerTitle" title="群系与结构" hidden><svg aria-hidden="true"><use href="#fort"/></svg><span class="label" data-i18n="explorerTitle">群系与结构</span><b id="explorer-badge" hidden></b></button>
       <button id="panel-toggle" aria-controls="panel" aria-expanded="false" title="展开面板"><svg aria-hidden="true"><use href="#panel-icon"/></svg><span class="label" data-i18n="panelLabel">面板</span></button>
     </nav>
 
@@ -145,6 +148,24 @@
         <button id="lang-toggle" type="button" data-i18n-title="langToggleTitle" title="Switch to English"><svg aria-hidden="true"><use href="#globe"/></svg><span class="label" data-i18n="langButton">EN</span></button>
         <button id="hint-toggle" type="button" aria-controls="hint" aria-expanded="false" aria-keyshortcuts="?" data-i18n-title="help" title="操作说明"><svg aria-hidden="true"><use href="#help"/></svg><span class="label" data-i18n="help">操作说明</span></button>
       </div>
+    </aside>
+
+    <aside id="explorer" class="panel glass" aria-labelledby="explorer-title" data-open="false" inert>
+      <header class="ex-head"><h2 id="explorer-title" data-i18n="explorerTitle">群系与结构</h2><button id="explorer-close" type="button" data-i18n-title="close" title="关闭" data-i18n-aria="close" aria-label="关闭"><svg aria-hidden="true"><use href="#x"/></svg></button></header>
+      <section id="explorer-main" class="pane places">
+        <div class="tabs" role="group" aria-labelledby="explorer-title"><button id="explorer-structures" type="button" aria-pressed="true"><span data-i18n="explorerStructures">结构</span> <b id="explorer-structures-count"></b></button><button id="explorer-biomes" type="button" aria-pressed="false"><span data-i18n="explorerBiomes">生物群系</span> <b id="explorer-biomes-count"></b></button></div>
+        <label class="search"><svg aria-hidden="true"><use href="#search"/></svg><span class="sr-only" data-i18n="explorerSearch">搜索名称或 ID</span><input id="explorer-search" type="search" data-i18n-placeholder="explorerSearch" placeholder="搜索名称或 ID" maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-describedby="explorer-hint"></label>
+        <div class="chips" role="group" aria-labelledby="explorer-title"><button id="explorer-all" type="button" aria-pressed="true" data-i18n="explorerAll">全部</button><button id="explorer-vanilla" type="button" aria-pressed="false" data-i18n="explorerVanilla">原版</button><button id="explorer-datapack" type="button" aria-pressed="false" data-i18n="explorerDatapack">数据包</button></div>
+        <div class="ex-bar"><span id="explorer-picked" role="status">未选择</span><button id="explorer-select-all" type="button" data-i18n="explorerSelectAll" disabled>全选</button><button id="explorer-clear" type="button" data-i18n="explorerClear" disabled>清空</button></div>
+        <div id="explorer-notes" class="ex-notes" role="status"></div>
+        <div class="list"><ul id="explorer-list"></ul><p id="explorer-empty" class="empty" role="status" hidden></p><button id="explorer-reload" class="more" type="button" data-i18n="explorerRetry" hidden>重试</button><button id="explorer-more" class="more" type="button" data-i18n="showMore" hidden>显示更多</button></div>
+        <p id="explorer-hint" class="ex-hint" data-i18n="explorerGenerated">只能搜到已经生成的区域</p>
+      </section>
+      <section id="explorer-detail" class="pane places" aria-labelledby="explorer-name" hidden>
+        <div class="ex-title"><button id="explorer-back" type="button"><span aria-hidden="true">‹</span><span data-i18n="explorerBack">返回</span></button><div class="name"><h3 id="explorer-name" class="label"></h3><small id="explorer-id"></small></div></div>
+        <div class="ex-notes"><p id="explorer-detail-note" hidden></p></div>
+        <div class="list"><ol id="explorer-places"></ol><button id="explorer-more-places" class="more" type="button" data-i18n="showMore" hidden>显示更多</button></div>
+      </section>
     </aside>
 
     <div id="notice" class="notice glass" role="status" hidden></div>

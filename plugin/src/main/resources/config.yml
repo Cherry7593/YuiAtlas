@@ -84,6 +84,16 @@ live:
   # 不显示被隐身插件隐藏的玩家
   hide-vanished: true
 
+explorer:
+  # 群系与结构搜索，默认关闭；开启后任何能访问地图的人都能看到结构和群系的位置
+  enabled: false
+  # 不在网页上显示的结构 ID，支持 * 通配，例如 ['minecraft:village*', 'minecraft:buried_treasure']
+  hidden-structures: []
+  # 即使匹配上面的隐藏规则也照常显示的结构 ID
+  force-include-structures: []
+  # 不在网页上显示的群系 ID，支持 * 通配
+  hidden-biomes: []
+
 # 世界设置；default 对所有世界生效，按世界名单独覆盖
 worlds:
   default:

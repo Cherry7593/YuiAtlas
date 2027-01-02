@@ -137,9 +137,9 @@ describe('panel markup', () => {
     for (const t of ['""', '"0"', '"6000"', '"12000"', '"18000"']) expect(display).toContain(`data-time=${t}`);
   });
 
-  it('moves view modes to the bottom dock and keeps only the health pill and the panel button top-right', () => {
+  it('moves view modes to the bottom dock and keeps only the health pill and the panel buttons top-right', () => {
     const controls = html.match(/<nav class="controls[\s\S]*?<\/nav>/)![0];
-    expect([...controls.matchAll(/<button id="([\w-]+)"/g)].map(m => m[1])).toEqual(['health-pill', 'panel-toggle']);
+    expect([...controls.matchAll(/<button id="([\w-]+)"/g)].map(m => m[1])).toEqual(['health-pill', 'explorer-toggle', 'panel-toggle']);
     expect(controls).not.toContain('data-mode');
     const dock = html.match(/<nav class="dock[\s\S]*?<\/nav>/)![0];
     expect([...dock.matchAll(/data-mode="(\w+)"/g)].map(m => m[1])).toEqual(['orbit', 'top', 'fly', 'diorama']);

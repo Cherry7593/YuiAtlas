@@ -6,6 +6,7 @@ import org.tsl.yuiatlas.core.extract.SuperChunkData
 import org.tsl.yuiatlas.core.nbt.NbtByte
 import org.tsl.yuiatlas.core.nbt.NbtCompound
 import org.tsl.yuiatlas.core.nbt.NbtInt
+import org.tsl.yuiatlas.core.nbt.NbtIntArray
 import org.tsl.yuiatlas.core.nbt.NbtList
 import org.tsl.yuiatlas.core.nbt.NbtString
 import org.tsl.yuiatlas.core.nbt.NbtTag
@@ -53,8 +54,22 @@ object TestRegions {
         }
     }
 
-    /** [payloads] keyed by absolute chunk position; raw NBT bytes stored with compression 3 (none). */
-    fun writeRegion(dir: Path, rx: Int, rz: Int, payloads: Map<Pair<Int, Int>, ByteArray>): Path {
+    /** A full chunk with one biome and structure starts (`id` to a one-block piece at x, y, z). */
+    fun explorerChunk(biome: String, vararg structures: Pair<String, Triple<Int, Int, Int>>): ByteArray {
+        val starts = structures.associate { (id, p) ->
+            val piece = NbtCompound.of("BB" to NbtIntArray(intArrayOf(p.first, p.second, p.third, p.first, p.second, p.third)))
+            id to NbtCompound.of("id" to NbtString(id), "Children" to NbtList.of(piece))
+        }
+        val section = NbtCompound.of("Y" to NbtByte(4), "biomes" to NbtCompound.of("palette" to NbtList.ofStrings(listOf(biome))))
+        return encode(NbtCompound.of("Status" to NbtString("minecraft:full"), "sections" to NbtList.of(section),
+            "structures" to NbtCompound.of("starts" to NbtCompound(starts))))
+    }
+
+    /**
+     * [payloads] keyed by absolute chunk position; raw NBT bytes stored with compression 3 (none).
+     * [times] are last-write times in epoch seconds (0 when missing).
+     */
+    fun writeRegion(dir: Path, rx: Int, rz: Int, payloads: Map<Pair<Int, Int>, ByteArray>, times: Map<Pair<Int, Int>, Int> = emptyMap()): Path {
         Files.createDirectories(dir)
         val header = ByteBuffer.allocate(8192)
         val body = ByteArrayOutputStream()
@@ -66,6 +81,7 @@ object TestRegions {
             body.write(entry)
             body.write(ByteArray(sectors * 4096 - entry.size))
             header.putInt(((pos.first and 31) + (pos.second and 31) * 32) * 4, (sector shl 8) or sectors)
+            header.putInt(4096 + ((pos.first and 31) + (pos.second and 31) * 32) * 4, times[pos] ?: 0)
             sector += sectors
         }
         val file = dir.resolve("r.$rx.$rz.mca")
@@ -103,6 +119,7 @@ object TestRegions {
             is NbtByte -> out.writeByte(tag.value.toInt())
             is NbtInt -> out.writeInt(tag.value)
             is NbtString -> out.writeUTF(tag.value)
+            is NbtIntArray -> { out.writeInt(tag.value.size); tag.value.forEach(out::writeInt) }
             is NbtList -> {
                 out.writeByte(tag.elementType)
                 out.writeInt(tag.value.size)

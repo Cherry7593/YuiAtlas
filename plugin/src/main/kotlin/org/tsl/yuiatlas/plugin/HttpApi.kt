@@ -26,6 +26,9 @@ interface AtlasApi {
 
     /** 2D overview tile generator (`/overview`); null disables the route (404). */
     fun overview(): OverviewService? = null
+
+    /** Structure and biome search; null while it is switched off (404). */
+    fun explorer(): ExplorerService? = null
 }
 
 /** An immutable response body with its quoted strong ETag and Content-Type header value. */

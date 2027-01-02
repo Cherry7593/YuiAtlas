@@ -28,7 +28,7 @@
 .ext-xyz b + b { margin-left: 6px; }
 .ext-xyz b::before { content: attr(data-axis); margin-right: 5px; color: var(--muted); }
 .ext-foot { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px -24px 0 0; }
-.ext-layer :where(.ext-copy, .ext-link) { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px; border: 1px solid var(--line-control); border-radius: var(--r); color: var(--ink); font-size: 12.5px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.ext-layer :where(.ext-copy, .ext-link, .ext-go) { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px; border: 1px solid var(--line-control); border-radius: var(--r); color: var(--ink); font-size: 12.5px; font-weight: 600; text-decoration: none; white-space: nowrap; }
 .ext-layer .ext-copy { border-color: var(--block); background: var(--block); color: var(--on-block); }
 .ext-layer .ext-copy:not(:disabled):hover, .ext-layer .ext-copy:not(:disabled):active { background: var(--block-hover); }
 @media (hover: hover) { .ext-link:hover { border-color: var(--line-strong); } }

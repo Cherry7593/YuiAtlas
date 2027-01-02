@@ -24,7 +24,7 @@ import java.util.logging.Level
  * Threading:
  * - Bukkit state (player world / position, world lookup by name) is read on the calling thread, which on
  *   Folia is the sender's own region thread (global region thread for the console).
- * - Commands that act on a generation (`render`, `compact`, `marker`) run on the host's lifecycle thread
+ * - Commands that act on a generation (`render`, `compact`, `marker`, `explorer scan|stop`) run on the host's lifecycle thread
  *   via [PaperRuntimeHost.withActive]; they resolve the world against the generation active *there*, so
  *   they never write through a generation that a reload has already replaced (e.g. an old
  *   `markers.json` overwriting what the new generation loaded). Read-only `status` uses the async
@@ -61,6 +61,7 @@ class PaperCommands(
             AtlasSubcommand.RELOAD -> reload(sender)
             AtlasSubcommand.RENDER, AtlasSubcommand.COMPACT -> worldAction(sender, args.drop(1), render = sub == AtlasSubcommand.RENDER)
             AtlasSubcommand.MARKER -> marker(sender, args.drop(1))
+            AtlasSubcommand.EXPLORER -> explorer(sender, args.drop(1))
         }
         return true
     }
@@ -170,6 +171,60 @@ class PaperCommands(
         }
     }
 
+    private fun explorer(sender: CommandSender, args: List<String>) {
+        when (args.firstOrNull()?.lowercase(Locale.ROOT)) {
+            "status" -> async(sender) { withExplorer(host.active) { _, explorer -> explorerStatus(explorer) } }
+            "scan" -> {
+                val arg = args.getOrNull(1) ?: ALL
+                val target = WorldRef.byArg(arg, plugin.server.getWorld(arg)?.uid)
+                onGeneration(sender) { generation ->
+                    withExplorer(generation) { active, explorer ->
+                        val ids = resolveWorlds(active, target)
+                        when {
+                            ids.isEmpty() -> listOf(errorLine(AtlasMessages.worldNotFound(arg)))
+                            explorer.scan(ids) -> ids.map { successLine(AtlasMessages.explorerScanStarted(worldName(active, it))) }
+                            else -> listOf(errorLine(AtlasMessages.EXPLORER_BUSY))
+                        }
+                    }
+                }
+            }
+            "stop" -> onGeneration(sender) { generation ->
+                withExplorer(generation) { _, explorer ->
+                    listOf(if (explorer.stop()) successLine(AtlasMessages.EXPLORER_STOPPED) else infoLine(AtlasMessages.EXPLORER_IDLE))
+                }
+            }
+            else -> help(sender)
+        }
+    }
+
+    private fun withExplorer(active: ActiveAtlas?, action: (ActiveAtlas, ExplorerService) -> List<Component>): List<Component> {
+        if (active == null) return listOf(errorLine(AtlasMessages.STARTING))
+        val explorer = active.runtime.explorer() ?: return listOf(errorLine(AtlasMessages.EXPLORER_DISABLED))
+        return action(active, explorer)
+    }
+
+    private fun explorerStatus(explorer: ExplorerService): List<Component> {
+        val lines = mutableListOf<Component>(Component.text(AtlasMessages.EXPLORER_STATUS_HEADER, NamedTextColor.AQUA))
+        for (s in explorer.status()) {
+            val totals = s.totals
+            if (totals == null) {
+                lines += errorLine(AtlasMessages.explorerUnavailable(s.world))
+                continue
+            }
+            lines += infoLine(AtlasMessages.explorerWorld(s.world, totals.regions, totals.structures, totals.structureTypes, totals.biomeTypes))
+            when (s.state) {
+                ExplorerWorldStatus.State.SCANNING -> lines += infoLine(AtlasMessages.scanProgress(s.regionsDone, s.regionsTotal,
+                    if (s.regionsTotal == 0) 0.0 else s.regionsDone * 100.0 / s.regionsTotal))
+                ExplorerWorldStatus.State.QUEUED -> lines += infoLine(AtlasMessages.EXPLORER_QUEUED)
+                ExplorerWorldStatus.State.IDLE -> {}
+            }
+            if (!s.complete) lines += infoLine(AtlasMessages.EXPLORER_INCOMPLETE)
+            if (totals.damagedRegions > 0) lines += errorLine(AtlasMessages.explorerDamaged(totals.damagedRegions))
+        }
+        if (explorer.paused) lines += infoLine(AtlasMessages.EXPLORER_PAUSED)
+        return lines
+    }
+
     private fun marker(sender: CommandSender, args: List<String>) {
         when (args.firstOrNull()?.lowercase(Locale.ROOT)) {
             "add" -> markerAdd(sender, args.drop(1))
@@ -251,6 +306,8 @@ class PaperCommands(
             args.size == 1 -> AtlasSubcommand.visible(admin).map { it.key }
             !admin -> emptyList()
             args.size == 2 && (sub == AtlasSubcommand.RENDER || sub == AtlasSubcommand.COMPACT) -> worldIds + ALL
+            args.size == 2 && sub == AtlasSubcommand.EXPLORER -> listOf("status", "scan", "stop")
+            args.size == 3 && sub == AtlasSubcommand.EXPLORER && action == "scan" -> worldIds + ALL
             args.size == 2 && sub == AtlasSubcommand.MARKER -> listOf("add", "remove", "list")
             args.size == 3 && sub == AtlasSubcommand.MARKER && action == "list" -> worldIds
             args.size == 3 && sub == AtlasSubcommand.MARKER && action == "remove" && active != null -> {

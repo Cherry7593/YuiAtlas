@@ -89,6 +89,41 @@ class RegionReader(
     }
 
     /**
+     * Streams the raw NBT of selected slots, limited to [fields], proto-chunks included. Slots are `lx + lz * 32`.
+     *
+     * [wanted] is asked once for each of the 1024 slots, before any chunk is read, with the slot's location entry
+     * (0 = no chunk stored) and its last-write time in epoch seconds. [action] then gets each wanted, stored slot with
+     * either its root or the problem that made it unreadable; anything [action] throws aborts the read.
+     * A file without a complete header throws [RegionFormatException]. Does not touch [errors].
+     */
+    fun forEachNbt(
+        fields: ChunkFields,
+        wanted: (slot: Int, location: Int, timestamp: Int) -> Boolean,
+        action: (slot: Int, root: NbtCompound?, problem: Exception?) -> Unit,
+    ) {
+        openRegion().use { ch ->
+            if (ch.size() < HEADER_BYTES) throw RegionFormatException("region file shorter than header (${ch.size()} bytes)")
+            val tables = ByteBuffer.allocate(HEADER_BYTES)
+            tableReads.incrementAndGet()
+            readFully(ch, tables, 0)
+            val header = IntArray(1024) { tables.getInt(it * 4) }
+            val slots = (0 until 1024).filter { wanted(it, header[it], tables.getInt(SECTOR + it * 4)) && header[it] != 0 }
+            val scratch = ChunkNbtFilter(options, fields)
+            for (slot in slots) {
+                var problem: Exception? = null
+                val root = try {
+                    readEntry(ch, header, slot and 31, slot shr 5, scratch)
+                } catch (e: IOException) {
+                    problem = e; null
+                } catch (e: RuntimeException) {
+                    problem = e; null
+                }
+                action(slot, root, problem)
+            }
+        }
+    }
+
+    /**
      * Outcome of [readSelected]. Keys are region-local `(lx, lz)` slots. [failures] holds unreadable slots
      * (`"<ExceptionName>: <message>"`); [headerProblem] is set when the whole file is unusable (shorter than
      * the location table), in which case every requested slot is unreadable. Absent slots, empty slots and
